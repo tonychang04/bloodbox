@@ -105,16 +105,27 @@ impl FakeOrchestrator {
             }
             Request::ListFiles { path } => {
                 let folder = format!("{}/", path.trim_end_matches('/'));
-                let entries = files
+                // The same folder can hold many files, so a map lists it once.
+                let entries: BTreeMap<_, _> = files
                     .iter()
-                    .filter_map(|(name, body)| {
-                        Some(FileEntry {
-                            name: name.strip_prefix(&folder)?.to_owned(),
-                            is_dir: false,
-                            bytes: body.len() as u64,
-                        })
+                    .filter_map(|(path, body)| {
+                        let rest = path.strip_prefix(&folder)?;
+                        let (name, is_dir) = match rest.split_once('/') {
+                            Some((name, _)) => (name.to_owned(), true),
+                            None => (rest.to_owned(), false),
+                        };
+                        let bytes = if is_dir { 0 } else { body.len() as u64 };
+                        Some((
+                            name.clone(),
+                            FileEntry {
+                                name,
+                                is_dir,
+                                bytes,
+                            },
+                        ))
                     })
                     .collect();
+                let entries = entries.into_values().collect();
                 (Response::Files { entries }, Vec::new())
             }
         }

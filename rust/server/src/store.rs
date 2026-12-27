@@ -350,6 +350,23 @@ impl Store {
         .await
     }
 
+    /// Moves sandboxes that have expired to `stopping`. This is a single statement, so a sandbox that
+    /// was just extended is never stopped.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn stop_expired(&self, now: String) -> Result<(), StoreError> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE sandboxes SET state = ?2, reason = ''
+                 WHERE state IN (?3, ?4) AND expires_at <> '' AND expires_at <= ?1",
+                params![now, State::Stopping, State::Running, State::Failed],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Returns `None` if the sandbox isn't running.
     ///
     /// # Errors

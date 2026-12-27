@@ -1,8 +1,10 @@
 //! Reads, writes and lists files.
 
 use std::io;
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustix::fs::OFlags;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
@@ -10,9 +12,16 @@ use crate::protocol::{FileEntry, MAX_FILE_BYTES, Reply, Response};
 
 const MAX_ENTRIES: usize = 1000;
 
+/// Gives every temporary file its own name.
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub async fn read(path: &str) -> io::Result<Reply> {
-    let file = fs::File::open(path).await?;
-    // Reading a pipe or a device could block forever.
+    // Without NONBLOCK, opening a pipe that nobody writes to would wait forever.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .await?;
     if !file.metadata().await?.is_file() {
         return Err(invalid("not a regular file"));
     }
@@ -29,17 +38,36 @@ pub async fn read(path: &str) -> io::Result<Reply> {
     })
 }
 
-/// Creates missing folders and replaces an existing file.
+/// Creates missing folders and replaces an existing file. If something goes wrong, such as a full
+/// disk, the existing file stays as it was.
 pub async fn write(path: &str, body: &[u8]) -> io::Result<Reply> {
-    if let Ok(found) = fs::metadata(path).await
-        && !found.is_file()
-    {
+    // Follows links, so the file they point to is replaced and not the link.
+    let path = fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| PathBuf::from(path));
+    let existing = fs::metadata(&path).await.ok();
+    if existing.as_ref().is_some_and(|found| !found.is_file()) {
         return Err(invalid("not a regular file"));
     }
-    if let Some(folder) = Path::new(path).parent() {
-        fs::create_dir_all(folder).await?;
+    let (Some(folder), Some(_)) = (path.parent(), path.file_name()) else {
+        return Err(invalid("not a file name"));
+    };
+    fs::create_dir_all(folder).await?;
+
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = folder.join(format!(".bloodbox-{}-{count}", std::process::id()));
+    let replace = async {
+        fs::write(&temporary, body).await?;
+        if let Some(existing) = existing {
+            fs::set_permissions(&temporary, existing.permissions()).await?;
+        }
+        fs::rename(&temporary, &path).await
+    };
+    if let Err(error) = replace.await {
+        // It may not exist, so failing is fine.
+        let _ = fs::remove_file(&temporary).await;
+        return Err(error);
     }
-    fs::write(path, body).await?;
     Ok(Reply {
         response: Response::Written,
         body: Vec::new(),

@@ -84,9 +84,11 @@ systemctl daemon-reload
 systemctl enable --quiet bloodbox-network bloodbox
 systemctl restart bloodbox-network bloodbox
 
+port=$(sed -n 's/^BLOODBOX_PORT=//p' /etc/bloodbox/bloodbox.env | tail -1)
+url=http://127.0.0.1:${port:-8080}
 for _ in $(seq 50); do
-  if curl -fs -m 2 -o /dev/null http://127.0.0.1:8080/healthz; then
-    echo "bloodbox is running on http://127.0.0.1:8080"
+  if systemctl is-active --quiet bloodbox && curl -fs -m 2 -o /dev/null "$url/healthz"; then
+    echo "bloodbox is running on $url"
     echo "Your API key is in /etc/bloodbox/bloodbox.env"
     exit 0
   fi

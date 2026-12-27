@@ -4,7 +4,7 @@
 //! is weaker than a microVM's. Use it for development, not for code you don't trust.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,19 +16,22 @@ use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 /// Images are Docker images with this name, and sandbox images are their tags.
 const IMAGE: &str = "bloodbox";
 const NETWORK: &str = "bloodbox";
-const LABEL: &str = "bloodbox=sandbox";
 const PREFIX: &str = "bloodbox-";
 const AGENT: &str = "/usr/local/bin/bloodbox-agent";
 const TIMEOUT: Duration = Duration::from_mins(1);
 
 pub struct Docker {
     agent_path: PathBuf,
+    /// Marks this server's containers, so servers that share a Docker daemon leave each other alone.
+    label: String,
 }
 
 impl Docker {
+    /// The database tells servers apart.
+    ///
     /// # Errors
     /// Fails if Docker isn't running or the agent is missing.
-    pub async fn new(agent_path: PathBuf) -> Result<Self, VmError> {
+    pub async fn new(agent_path: PathBuf, db_path: &Path) -> Result<Self, VmError> {
         let agent_path = agent_path
             .canonicalize()
             .map_err(|error| VmError(format!("agent {}: {error}", agent_path.display())))?;
@@ -37,7 +40,12 @@ impl Docker {
             let option = "com.docker.network.bridge.enable_icc=false";
             docker(&["network", "create", "--opt", option, NETWORK]).await?;
         }
-        Ok(Self { agent_path })
+        let database = std::path::absolute(db_path)
+            .map_err(|error| VmError(format!("database path: {error}")))?;
+        Ok(Self {
+            agent_path,
+            label: format!("bloodbox={}", database.display()),
+        })
     }
 }
 
@@ -61,7 +69,7 @@ impl Orchestrator for Docker {
             "--name",
             &name,
             "--label",
-            LABEL,
+            &self.label,
             "--hostname",
             "sandbox",
             "--cpus",
@@ -100,7 +108,7 @@ impl Orchestrator for Docker {
     }
 
     async fn list(&self) -> Result<Vec<String>, VmError> {
-        let filter = format!("label={LABEL}");
+        let filter = format!("label={}", self.label);
         let names = docker(&["ps", "--filter", &filter, "--format", "{{.Names}}"]).await?;
         Ok(names
             .lines()
