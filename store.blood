@@ -1,0 +1,42 @@
+/// Sandbox records in SQLite.
+namespace bloodbox
+
+pub const MAX_SANDBOXES: i64 = 5
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS sandboxes(id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Sandbox {
+    pub id: str,
+    pub name: str,
+    pub state: str,
+    pub reason: str,
+    pub created_at: str,
+}
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+/// Records a `starting` sandbox. Returns false when the limit is reached.
+/// The count is part of the insert, so two requests can't both take the last slot.
+fn insert_sandbox(id: str, name: str, created_at: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let added = sql"INSERT INTO sandboxes(id, name, state, created_at) SELECT $id, $name, 'starting', $created_at WHERE (SELECT count(*) FROM sandboxes) < $MAX_SANDBOXES".exec()?
+    added == 1
+}
+
+fn set_state(id: str, state: str, reason: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sandboxes SET state = $state, reason = $reason WHERE id = $id".exec()?
+}
+
+fn get_sandbox(id: str) -> Option<Sandbox> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, state, reason, created_at FROM sandboxes WHERE id = $id".query_opt<Sandbox>()?
+}
+
+fn list_sandboxes() -> Vec<Sandbox> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY created_at, id".query_as<Sandbox>()?
+}
+
+fn remove_sandbox(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sandboxes WHERE id = $id".exec()?
+}

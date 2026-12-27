@@ -1,0 +1,119 @@
+/// The HTTP API.
+namespace bloodbox
+
+@derive(std.Json)
+pub struct CreateRequest { pub name: str = "" }
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/healthz"),
+        http.post_route("/v1/sandboxes").with_status(201),
+        http.get_route("/v1/sandboxes"),
+        http.get_route("/v1/sandboxes/{id}"),
+        http.delete_route("/v1/sandboxes/{id}"),
+    ]
+}
+
+fn authorized(req: http.Request, api_key: str) -> bool {
+    let .Some(given) = req.bearer() else { return false }
+    std.crypto.ct_eq(given, api_key)
+}
+
+/// Empty means no name. Otherwise 1 to 40 lowercase letters, digits or hyphens.
+fn valid_name(name: str) -> bool {
+    if name.len() > 40 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Logs the cause, but keeps it out of the answer.
+fn internal_error(cause: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbox: $cause")
+    http.Response.error_json(500, "internal", "something went wrong")
+}
+
+fn not_found() -> http.Response {
+    http.Response.error_json(404, "not_found", "sandbox not found")
+}
+
+fn create(body: [u8]) -> http.Response
+    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let input = if body.len() == 0 { CreateRequest {} } else {
+        std.json.decode_bytes<CreateRequest>(body) catch {
+            bad => return http.Response.error_json(400, "invalid_json", bad.format_in(body)),
+        }
+    }
+    if !valid_name(input.name) {
+        return http.Response.error_json(400, "invalid_name", "name must be 1 to 40 lowercase letters, digits or hyphens")
+    }
+    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !insert_sandbox(id, input.name, created_at)? {
+        return http.Response.error_json(409, "limit_reached", "delete a sandbox before creating another")
+    }
+    try { Orchestrator.start(id)? } catch {
+        VmError { reason } => {
+            set_state(id, "failed", reason)?
+            return http.Response.error_json(502, "start_failed", "sandbox $id could not start: $reason")
+        }
+    }
+    set_state(id, "running", "")?
+    let .Some(made) = get_sandbox(id)? else { return not_found() }
+    http.Response.json(201, made)
+}
+
+fn delete(id: str) -> http.Response needs { sql.Db, Orchestrator } fails { sql.Error } {
+    if get_sandbox(id)? is .None { return http.Response.no_content() }
+    set_state(id, "stopping", "")?
+    try { Orchestrator.stop(id)? } catch {
+        VmError { reason } => {
+            set_state(id, "stopping", reason)?
+            return http.Response.error_json(502, "stop_failed", "sandbox $id could not be stopped, try again: $reason")
+        }
+    }
+    remove_sandbox(id)?
+    http.Response.no_content()
+}
+
+fn dispatch(req: http.Request) -> http.Response
+    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    match req.route_id() {
+        1u32 => create(req.body_bytes())?,
+        2u32 => http.Response.json(200, list_sandboxes()?),
+        3u32 => {
+            match get_sandbox(req.param(0) ?? "")? {
+                .Some(found) => http.Response.json(200, found),
+                .None => not_found(),
+            }
+        },
+        4u32 => delete(req.param(0) ?? "")?,
+        _ => not_found(),
+    }
+}
+
+pub layer Api(move api_key: str): http.App needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let all = routes()
+        for i in 0..all.len() { b.add_endpoint(all[i], i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 0u32 { return http.Response.text(200, move "ok\n") }
+        if !authorized(req, api_key) {
+            return http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <key>")
+        }
+        try { dispatch(req)? } catch {
+            std.os.Errno { code } => internal_error("random bytes failed with errno $code"),
+            err => internal_error("database: ${std.text.show(err)}"),
+        }
+    }
+}

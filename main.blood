@@ -1,0 +1,37 @@
+/// The bloodbox control plane.
+namespace bloodbox
+
+const PORT: u16 = 8080
+const MIN_KEY_LEN: u64 = 32
+
+fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbox: $message")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let api_key = std.sys.Env.var("BLOODBOX_API_KEY") ?? ""
+        if api_key.len() < MIN_KEY_LEN {
+            return fatal("set BLOODBOX_API_KEY to at least $MIN_KEY_LEN characters")
+        }
+        let db_path = std.sys.Env.var("BLOODBOX_DB") ?? "bloodbox.db"
+        try {
+            provide { sql.sqlite.Open(db_path, .{}), Orchestrator.Fake } {
+                init_db()?
+                provide { Api(move api_key) } {
+                    std.sys.Stdio.eprintln("bloodbox: http://127.0.0.1:$PORT (fake orchestrator, no VMs are started)")
+                    try {
+                        http.serve(PORT)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { kind, .. } => fatal("could not serve on port $PORT: ${std.text.show(kind)}"),
+                        err => fatal("invalid routes: ${std.text.show(err)}"),
+                    }
+                }
+            }
+        } catch {
+            err => fatal("could not open $db_path: ${std.text.show(err)}"),
+        }
+    }
+}
