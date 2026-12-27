@@ -8,9 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 bloodbox-agent.workspace = true
 getrandom = "0.4.4"
+maud = { version = "0.28.0", features = ["axum"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix.workspace = true
 serde.workspace = true

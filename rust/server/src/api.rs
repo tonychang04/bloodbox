@@ -45,6 +45,43 @@ type Id = Result<Path<String>, PathRejection>;
 type FilePath = Result<Query<PathQuery>, QueryRejection>;
 type Body = Result<Bytes, BytesRejection>;
 
+impl Error {
+    pub(crate) fn status(&self) -> StatusCode {
+        match self {
+            Self::Invalid { .. } => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::LimitReached(_) | Self::NoCapacity(_) | Self::Conflict { .. } => {
+                StatusCode::CONFLICT
+            }
+            Self::StartFailed { .. } | Self::StopFailed { .. } | Self::Backend(_) => {
+                StatusCode::BAD_GATEWAY
+            }
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid { code, .. } | Self::Conflict { code, .. } => code,
+            Self::NotFound(_) => "not_found",
+            Self::LimitReached(_) => "limit_reached",
+            Self::NoCapacity(_) => "no_capacity",
+            Self::StartFailed { .. } => "start_failed",
+            Self::StopFailed { .. } => "stop_failed",
+            Self::Backend(_) => "backend_failed",
+            Self::Internal(_) => "internal",
+        }
+    }
+
+    /// Hides the cause of internal errors.
+    pub(crate) fn public_message(&self) -> String {
+        match self {
+            Self::Internal(_) => "something went wrong".into(),
+            error => error.to_string(),
+        }
+    }
+}
+
 /// Builds the API. Only `/healthz` works without the key.
 pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
     let files = get(read_file::<O>)
@@ -264,22 +301,9 @@ impl IntoResponse for ApiError {
             }
             Self::Sandbox(error) => error,
         };
-        let (status, code) = match &error {
-            Error::Invalid { code, .. } => (StatusCode::BAD_REQUEST, *code),
-            Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            Error::LimitReached(_) => (StatusCode::CONFLICT, "limit_reached"),
-            Error::NoCapacity(_) => (StatusCode::CONFLICT, "no_capacity"),
-            Error::Conflict { code, .. } => (StatusCode::CONFLICT, *code),
-            Error::StartFailed { .. } => (StatusCode::BAD_GATEWAY, "start_failed"),
-            Error::StopFailed { .. } => (StatusCode::BAD_GATEWAY, "stop_failed"),
-            Error::Backend(_) => (StatusCode::BAD_GATEWAY, "backend_failed"),
-            // The cause is logged, but kept out of the answer.
-            Error::Internal(cause) => {
-                eprintln!("bloodbox: {cause}");
-                let status = StatusCode::INTERNAL_SERVER_ERROR;
-                return answer(status, "internal", "something went wrong");
-            }
-        };
-        answer(status, code, &error.to_string())
+        if let Error::Internal(cause) = &error {
+            eprintln!("bloodbox: {cause}");
+        }
+        answer(error.status(), error.code(), &error.public_message())
     }
 }

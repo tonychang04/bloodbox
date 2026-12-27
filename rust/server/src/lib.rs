@@ -7,3 +7,4 @@ pub mod firecracker;
 pub mod orchestrator;
 pub mod sandboxes;
 pub mod store;
+pub mod web;

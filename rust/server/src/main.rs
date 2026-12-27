@@ -3,13 +3,13 @@ use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox::api::router;
 use bloodbox::config::Config;
 use bloodbox::docker::Docker;
 use bloodbox::firecracker::Firecracker;
 use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator};
 use bloodbox::sandboxes::Sandboxes;
 use bloodbox::store::Store;
+use bloodbox::{api, web};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
@@ -85,7 +85,9 @@ async fn serve(
         "bloodbox: http://127.0.0.1:{} ({backend} backend)",
         config.port
     );
-    axum::serve(listener, router(sandboxes.clone(), config.key))
+    let site = web::router(sandboxes.clone(), config.key.clone());
+    let app = api::router(sandboxes.clone(), config.key).merge(site);
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
