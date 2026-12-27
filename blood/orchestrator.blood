@@ -7,7 +7,8 @@ pub struct VmError { pub reason: str }
 pub service Orchestrator {
     fn start(id: str) fails { VmError }
 
-    /// Succeeds if the VM is already gone, so a failed delete can be retried.
+    /// Succeeds if the VM is already gone, so a failed delete can be retried. Two deletes may call
+    /// this at the same time for the same sandbox.
     fn stop(id: str) fails { VmError }
 }
 

@@ -54,7 +54,7 @@ fn not_found() -> http.Response {
 }
 
 fn create(body: [u8]) -> http.Response
-    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error, std.os.Errno }
 {
     let input = if body.len() == 0 { CreateRequest {} } else {
@@ -76,7 +76,9 @@ fn create(body: [u8]) -> http.Response
             return http.Response.error_json(502, "start_failed", "sandbox $id could not start: $reason")
         }
     }
-    let _ = finish_start(id, "running", "")?
+    if !finish_start(id, "running", "")? {
+        return internal_error("sandbox $id changed while starting")
+    }
     let .Some(made) = get_sandbox(id)? else { return not_found() }
     http.Response.json(201, made)
 }
@@ -97,7 +99,7 @@ fn delete(id: str) -> http.Response needs { sql.Db, Orchestrator } fails { sql.E
 }
 
 fn dispatch(req: http.Request) -> http.Response
-    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error, std.os.Errno }
 {
     match req.route_id() {

@@ -177,3 +177,21 @@ test "a finished start never overwrites another state" {
         assert list_sandboxes()?[0].state == "stopping"
     }
 }
+
+/// Changes the record while the VM starts, like another process would.
+layer Orchestrator.Racing: Orchestrator needs { sql.Db } {
+    fn start(id: str) fails { VmError } {
+        let _ = finish_start(id, "failed", "changed elsewhere") ?? false
+    }
+    fn stop(id: str) fails { VmError } { let _ = id }
+}
+
+test "create reports an error if the record changed while starting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Orchestrator.Racing } {
+        init_db()?
+        provide { Api(move KEY.clone()) } {
+            assert create_named("demo").status == 500
+        }
+        assert list_sandboxes()?[0].state == "failed"
+    }
+}
