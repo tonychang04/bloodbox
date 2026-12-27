@@ -37,8 +37,10 @@ printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' >"$work/root/etc/resolv.conf"
 printf '127.0.0.1 localhost sandbox\n' >"$work/root/etc/hosts"
 echo sandbox >"$work/root/etc/hostname"
 
-quote() { # for sh
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+quote() { # for sh. The dot keeps line breaks at the end, which $() would remove.
+  local escaped
+  escaped=$(printf '%s.' "$1" | sed "s/'/'\\\\''/g")
+  printf "'%s'" "${escaped%.}"
 }
 # Keep the Dockerfile's ENV and WORKDIR. The init script reads these files.
 {
