@@ -12,6 +12,7 @@ The full plan is in [docs/SPEC.md](docs/SPEC.md).
 You need [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer.
 
 ```sh
+cd blood
 export BLOODBOX_API_KEY="$(openssl rand -hex 32)"
 blood pkg fetch
 blood run
@@ -30,6 +31,7 @@ Records are kept in `bloodbox.db`. Set `BLOODBOX_DB` to use another file.
 ## Test it
 
 ```sh
+cd blood
 blood pkg fetch && blood check && blood test
 ```
 

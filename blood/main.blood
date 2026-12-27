@@ -18,6 +18,7 @@ pub fn main() -> u8 {
         try {
             provide { sql.sqlite.Open(db_path, .{}), Orchestrator.Fake } {
                 init_db()?
+                recover_interrupted()?
                 provide { Api(move api_key) } {
                     std.sys.Stdio.eprintln("bloodbox: http://127.0.0.1:$PORT (fake orchestrator, no VMs are started)")
                     try {
@@ -30,7 +31,7 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            err => fatal("could not open $db_path: ${std.text.show(err)}"),
+            err => fatal("could not open or set up $db_path: ${std.text.show(err)}"),
         }
     }
 }

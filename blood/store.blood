@@ -25,8 +25,27 @@ fn insert_sandbox(id: str, name: str, created_at: str) -> bool needs { sql.Db } 
     added == 1
 }
 
-fn set_state(id: str, state: str, reason: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE sandboxes SET state = $state, reason = $reason WHERE id = $id".exec()?
+/// Moves a sandbox out of `starting`. Returns false if it was in another state.
+fn finish_start(id: str, state: str, reason: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = sql"UPDATE sandboxes SET state = $state, reason = $reason WHERE id = $id AND state = 'starting'".exec()?
+    changed == 1
+}
+
+/// Moves a sandbox to `stopping`. Returns false if it's missing or still starting:
+/// removing a record before its VM is up would lose track of the VM.
+fn begin_stop(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = sql"UPDATE sandboxes SET state = 'stopping', reason = '' WHERE id = $id AND state <> 'starting'".exec()?
+    changed == 1
+}
+
+fn record_stop_failure(id: str, reason: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sandboxes SET reason = $reason WHERE id = $id AND state = 'stopping'".exec()?
+}
+
+/// Nothing can still be starting when the server starts, so mark leftovers from a crash as
+/// failed. They can then be deleted, which also stops the VM if it did start.
+pub fn recover_interrupted() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sandboxes SET state = 'failed', reason = 'the server stopped while this was starting' WHERE state = 'starting'".exec()?
 }
 
 fn get_sandbox(id: str) -> Option<Sandbox> needs { sql.Db } fails { sql.Error } {

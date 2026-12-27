@@ -78,6 +78,7 @@ test "create works with no body and refuses bad input" {
         provide { Api(move KEY.clone()) } {
             assert http.call(.Post, "/v1/sandboxes", AUTH).status == 201
             assert http.call(.Post, "/v1/sandboxes", AUTH, "{nope").status == 400
+            assert http.call(.Post, "/v1/sandboxes", AUTH, "{\"timeout_minutes\":5}").status == 400
             assert create_named("Not Valid").status == 400
             assert create_named("a2345678901234567890123456789012345678901").status == 400
             assert create_named("a234567890123456789012345678901234567890").status == 201
@@ -117,7 +118,7 @@ test "a sandbox that can't stop is kept" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Orchestrator.Down } {
         init_db()?
         assert insert_sandbox("abc", "demo", "2026-12-27T00:00:00Z")?
-        set_state("abc", "running", "")?
+        assert finish_start("abc", "running", "")?
         provide { Api(move KEY.clone()) } {
             assert http.call(.Delete, "/v1/sandboxes/abc", AUTH).status == 502
         }
@@ -148,5 +149,31 @@ test "unknown routes and methods answer in JSON" {
             assert wrong.status == 405
             assert wrong.content_type.contains("json")
         }
+    }
+}
+
+test "a sandbox can't be deleted while it's starting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Orchestrator.Fake } {
+        init_db()?
+        assert insert_sandbox("abc", "demo", "2026-12-27T00:00:00Z")?
+        provide { Api(move KEY.clone()) } {
+            assert http.call(.Delete, "/v1/sandboxes/abc", AUTH).status == 409
+            assert list_sandboxes()?[0].state == "starting"
+            recover_interrupted()?
+            assert list_sandboxes()?[0].state == "failed"
+            assert http.call(.Delete, "/v1/sandboxes/abc", AUTH).status == 204
+        }
+        assert list_sandboxes()?.len() == 0
+    }
+}
+
+test "a finished start never overwrites another state" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        assert insert_sandbox("abc", "demo", "2026-12-27T00:00:00Z")?
+        assert finish_start("abc", "running", "")?
+        assert begin_stop("abc")?
+        assert !finish_start("abc", "running", "")?
+        assert list_sandboxes()?[0].state == "stopping"
     }
 }

@@ -90,7 +90,9 @@ Errors are JSON with a stable code and a readable message:
 `starting -> running -> stopping -> deleted`
 
 A sandbox that can't start becomes `failed`. The record is saved as `starting` before the VM
-starts, so a crash can't leave a VM that nobody knows about. Deleting removes the record.
+starts, so a crash can't leave a VM that nobody knows about. Deleting removes the record. A sandbox
+that is still `starting` can't be deleted yet (409). When the server starts, it marks sandboxes left in
+`starting` by a crash as `failed`, so they can be deleted.
 
 ## 5. Limits
 

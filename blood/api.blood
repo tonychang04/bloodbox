@@ -2,6 +2,7 @@
 namespace bloodbox
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct CreateRequest { pub name: str = "" }
 
 pub fn routes() -> Vec<http.Endpoint> {
@@ -71,21 +72,23 @@ fn create(body: [u8]) -> http.Response
     }
     try { Orchestrator.start(id)? } catch {
         VmError { reason } => {
-            set_state(id, "failed", reason)?
+            let _ = finish_start(id, "failed", reason)?
             return http.Response.error_json(502, "start_failed", "sandbox $id could not start: $reason")
         }
     }
-    set_state(id, "running", "")?
+    let _ = finish_start(id, "running", "")?
     let .Some(made) = get_sandbox(id)? else { return not_found() }
     http.Response.json(201, made)
 }
 
 fn delete(id: str) -> http.Response needs { sql.Db, Orchestrator } fails { sql.Error } {
-    if get_sandbox(id)? is .None { return http.Response.no_content() }
-    set_state(id, "stopping", "")?
+    if !begin_stop(id)? {
+        if get_sandbox(id)? is .None { return http.Response.no_content() }
+        return http.Response.error_json(409, "still_starting", "sandbox $id is still starting, try again")
+    }
     try { Orchestrator.stop(id)? } catch {
         VmError { reason } => {
-            set_state(id, "stopping", reason)?
+            record_stop_failure(id, reason)?
             return http.Response.error_json(502, "stop_failed", "sandbox $id could not be stopped, try again: $reason")
         }
     }
