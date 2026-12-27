@@ -15,6 +15,11 @@ pub fn main() -> u8 {
             return fatal("set BLOODBOX_API_KEY to at least $MIN_KEY_LEN visible ASCII characters, with no spaces or line breaks")
         }
         let db_path = std.sys.Env.var("BLOODBOX_DB") ?? "bloodbox.db"
+        // Take the port first. If another copy is running, this fails before touching its records.
+        let listener = http.listen_on(http.LOOPBACK, PORT) catch {
+            std.sys.IoError { kind, .. } => return fatal("could not listen on port $PORT: ${std.text.show(kind)}"),
+        }
+        defer std.sys.Net.close_quiet(move listener)
         try {
             provide { sql.sqlite.Open(db_path, .{}), Orchestrator.Fake } {
                 init_db()?
@@ -22,7 +27,9 @@ pub fn main() -> u8 {
                 provide { Api(move api_key) } {
                     std.sys.Stdio.eprintln("bloodbox: http://127.0.0.1:$PORT (fake orchestrator, no VMs are started)")
                     try {
-                        http.serve(PORT)?
+                        let signals = std.sys.Signals.open([.Int, .Term])?
+                        defer signals.close() ?? ()
+                        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
                         0u8
                     } catch {
                         std.sys.IoError { kind, .. } => fatal("could not serve on port $PORT: ${std.text.show(kind)}"),
