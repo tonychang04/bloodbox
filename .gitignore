@@ -5,3 +5,4 @@
 *.db-*
 /blood/bloodbox
 *.o
+/rust/target/
