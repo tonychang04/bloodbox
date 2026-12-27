@@ -22,7 +22,7 @@ status() { api "$@" -o /dev/null -w '%{http_code}'; }
 create() { # JSON; prints the ID
   local made
   made=$(api POST /sandboxes -d "$1")
-  jq -er .id <<<"$made" || { echo "create failed: $made" >&2; exit 1; }
+  jq -er .id <<<"$made" | tee -a "$work/created" || { echo "create failed: $made" >&2; exit 1; }
 }
 run() { # ID, command; prints stdout, then the exit code
   api POST "/sandboxes/$1/exec" -d "$(jq -n --arg command "$2" '{$command, timeout_seconds: 30}')" |
@@ -33,10 +33,20 @@ wait_for() { # ID, state
   for _ in $(seq 40); do [ "$(state "$1")" = "$2" ] && break; sleep 1; done
   state "$1"
 }
-remove_all() { for id in $(api GET /sandboxes | jq -r '.[].id'); do status DELETE "/sandboxes/$id" >/dev/null; done; }
+remove_created() {
+  while read -r id; do status DELETE "/sandboxes/$id" >/dev/null; done <"$work/created"
+}
+# shellcheck disable=SC2329 # The trap below calls it.
+clean_up() {
+  remove_created
+  if [ -n "${web:-}" ]; then kill "$web" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
 
 [ "$(api GET /sandboxes | jq length)" = 0 ] || { echo "the server already has sandboxes" >&2; exit 1; }
-trap remove_all EXIT
+work=$(mktemp -d)
+touch "$work/created"
+trap clean_up EXIT
 
 started=$(date +%s%N)
 first=$(create '{"name":"first"}')
@@ -50,9 +60,14 @@ check "commands don't run as root" $'1000\nexit 0' "$(run "$first" 'id -u')"
 check "a sandbox has one CPU" $'1\nexit 0' "$(run "$first" "$([ "$backend" = docker ] && echo 'cut -d" " -f1 /sys/fs/cgroup/cpu.max | xargs -I{} expr {} / 100000' || echo nproc)")"
 check "a slow command is stopped" true "$(api POST "/sandboxes/$first/exec" -d '{"command":"sleep 30","timeout_seconds":1}' | jq .timed_out)"
 
-head -c 3000000 /dev/urandom >/tmp/bloodbox-e2e
-check "a file can be written" 204 "$(status PUT "/sandboxes/$first/files?path=/work/data/file" --data-binary @/tmp/bloodbox-e2e)"
-check "the file is read back unchanged" "$(sha256sum </tmp/bloodbox-e2e)" "$(api GET "/sandboxes/$first/files?path=/work/data/file" | sha256sum)"
+run "$first" 'mkfifo /work/pipe' >/dev/null
+check "a named pipe can't be read" invalid_request "$(api GET "/sandboxes/$first/files?path=/work/pipe" | jq -r .code)"
+api POST "/sandboxes/$first/exec" -d '{"command":"timeout 60 sleep 61","timeout_seconds":1}' >/dev/null
+check "and so is everything it started" "exit 1" "$(run "$first" 'pgrep -f "sleep 6[1]"')"
+
+head -c 3000000 /dev/urandom >"$work/file"
+check "a file can be written" 204 "$(status PUT "/sandboxes/$first/files?path=/work/data/file" --data-binary "@$work/file")"
+check "the file is read back unchanged" "$(sha256sum <"$work/file")" "$(api GET "/sandboxes/$first/files?path=/work/data/file" | sha256sum)"
 check "files are listed" 3000000 "$(api GET "/sandboxes/$first/files/list?path=/work/data" | jq '.[0].bytes')"
 check "a system file can't be changed" invalid_request "$(api PUT "/sandboxes/$first/files?path=/etc/passwd" -d x | jq -r .code)"
 check "sandboxes don't share files" 404 "$(status GET "/sandboxes/$second/files?path=/work/data/file")"
@@ -79,8 +94,8 @@ check "deleting it works" 204 "$(status DELETE "/sandboxes/$offline")"
 if [ "$backend" = firecracker ]; then
   address() { run "$1" "ip -4 -o addr show eth0 | awk '{print \$4}' | cut -d/ -f1" | head -1; }
   # The runner itself answers here, so a block is really the firewall's work.
-  empty=$(mktemp -d)
-  python3 -m http.server 9123 --bind 0.0.0.0 --directory "$empty" >/dev/null 2>&1 &
+  mkdir "$work/empty"
+  python3 -m http.server 9123 --bind 0.0.0.0 --directory "$work/empty" >/dev/null 2>&1 &
   web=$!
   sleep 1
   gateway=$(address "$first" | awk -F. '{print $1"."$2"."$3"."$4-1}')
@@ -89,6 +104,7 @@ if [ "$backend" = firecracker ]; then
   check "a sandbox can't reach the server" blocked "$(reach "$first" "http://$gateway:9123/")"
   check "nor through its other address" blocked "$(reach "$first" "http://$own:9123/")"
   kill "$web"
+  web=
   check "a sandbox can't reach cloud metadata" blocked "$(reach "$first" http://169.254.169.254/)"
   run "$second" 'nohup python3 -m http.server 9124 >/dev/null 2>&1 & sleep 1' >/dev/null
   check "a sandbox can reach itself" reached "$(reach "$second" "http://$(address "$second"):9124/")"
@@ -111,12 +127,12 @@ if [ "$backend" = firecracker ]; then
   check "a restart stops running sandboxes" failed "$(state "$first")"
 fi
 
-remove_all
+remove_created
 check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
 if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
   check "no disk is left" "" "$(ls /var/lib/bloodbox/vms)"
 else
-  check "no container is left" "" "$(docker ps -aq --filter label=bloodbox=sandbox)"
+  check "no container is left" "" "$(docker ps -aq --filter label=bloodbox)"
 fi
 exit "$failed"

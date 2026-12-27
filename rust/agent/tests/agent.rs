@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)] // A failed unwrap is a failed test.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use bloodbox_agent::protocol::{
@@ -140,6 +141,74 @@ async fn files_can_be_written_read_and_listed() {
         ),
         ("b.bin", false, 4)
     );
+}
+
+#[tokio::test]
+async fn a_failed_write_keeps_the_old_file_and_leaves_nothing_behind() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("file");
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let request = Request::WriteFile {
+        path: path.to_str().unwrap().into(),
+    };
+    let (response, _) = ask(request.clone(), b"new").await;
+    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(response, Response::Error { .. }));
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = folder.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let request = Request::WriteFile {
+        path: link.to_str().unwrap().into(),
+    };
+    assert_eq!(ask(request, b"new").await.0, Response::Written);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn reading_a_pipe_without_a_writer_fails_right_away() {
+    let folder = tempfile::tempdir().unwrap();
+    let pipe = folder.path().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let request = Request::ReadFile {
+        path: pipe.to_str().unwrap().into(),
+    };
+    let asking = tokio::time::timeout(Duration::from_secs(2), ask(request, b""));
+    assert!(matches!(
+        asking.await.unwrap().0,
+        Response::Error {
+            kind: ErrorKind::Invalid,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_child_in_its_own_group_is_killed_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let late = folder.path().join("late");
+    let script = format!("timeout 30 sh -c 'sleep 2; touch {}'", late.display());
+    let answer = run(Command {
+        timeout_seconds: 1,
+        ..command(&script)
+    })
+    .await;
+    assert!(answer.1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!late.exists(), "the child kept running");
 }
 
 #[tokio::test]

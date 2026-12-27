@@ -522,23 +522,19 @@ impl<O: Orchestrator> Sandboxes<O> {
         let alive: HashSet<_> = orchestrator.list().await?.into_iter().collect();
         let after = store.list().await?;
 
-        for sandbox in &before {
-            let id = &sandbox.id;
-            let Some(_busy) = self.mark_busy(id) else {
+        for sandbox in before {
+            let id = sandbox.id;
+            let Some(_busy) = self.mark_busy(&id) else {
                 continue;
             };
             match sandbox.state {
                 State::Starting => {
                     let reason = "the server stopped while this was starting";
-                    store.fail(id.clone(), State::Starting, reason).await?;
+                    store.fail(id, State::Starting, reason).await?;
                 }
-                State::Running if !alive.contains(id) => {
+                State::Running if !alive.contains(&id) => {
                     store
-                        .fail(
-                            id.clone(),
-                            State::Running,
-                            "the sandbox stopped unexpectedly",
-                        )
+                        .fail(id, State::Running, "the sandbox stopped unexpectedly")
                         .await?;
                 }
                 _ => {}
@@ -555,10 +551,11 @@ impl<O: Orchestrator> Sandboxes<O> {
                 orchestrator.stop(id).await?;
             }
         }
-        let now = timestamp(OffsetDateTime::now_utc())?;
-        for sandbox in after {
-            let expired = !sandbox.expires_at.is_empty() && sandbox.expires_at <= now;
-            if expired || sandbox.state == State::Stopping {
+        store
+            .stop_expired(timestamp(OffsetDateTime::now_utc())?)
+            .await?;
+        for sandbox in store.list().await? {
+            if sandbox.state == State::Stopping {
                 match self.delete(&sandbox.id).await {
                     Ok(()) | Err(Error::Conflict { .. }) => {}
                     Err(error) => eprintln!("bloodbox: {error}"),

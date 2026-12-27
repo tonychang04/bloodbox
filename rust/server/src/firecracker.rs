@@ -8,13 +8,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bloodbox_agent::protocol::VSOCK_PORT;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
@@ -115,22 +115,23 @@ impl Firecracker {
         tokio::fs::write(folder.join("config.json"), config)
             .await
             .map_err(|error| failed("VM config", &error))?;
-        let log = fs::File::create(folder.join("console.log"))
-            .map_err(|error| failed("VM log", &error))?;
-        let errors = log.try_clone().map_err(|error| failed("VM log", &error))?;
-
         // Paths in the config are relative to the VM's folder, which keeps socket paths short.
-        let process = Command::new("firecracker")
+        let mut process = Command::new("firecracker")
             .args(["--no-api", "--config-file", "config.json", "--id", &spec.id])
             .current_dir(&folder)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin")
             .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(errors)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| failed("firecracker", &error))?;
+        let console = Console::default();
+        if let (Some(stdout), Some(stderr)) = (process.stdout.take(), process.stderr.take()) {
+            tokio::spawn(console.clone().follow(stdout));
+            tokio::spawn(console.clone().follow(stderr));
+        }
         if let Some(pid) = process.id() {
             let _ = fs::write(folder.join("pid"), pid.to_string());
             let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), OOM_SCORE);
@@ -144,7 +145,7 @@ impl Firecracker {
             if !self.is_alive(&spec.id) {
                 return Err(VmError(format!(
                     "the VM stopped while booting: {}",
-                    last_line(&folder)
+                    console.last_line()
                 )));
             }
             if self.connect(&spec.id).await.is_ok() {
@@ -338,11 +339,30 @@ fn kill_leftover(folder: &Path) {
     }
 }
 
-fn last_line(folder: &Path) -> String {
-    let log = fs::read(folder.join("console.log")).unwrap_or_default();
-    let log = String::from_utf8_lossy(&log);
-    let line = log.lines().rev().find(|line| !line.trim().is_empty());
-    line.unwrap_or("no output").chars().take(300).collect()
+/// The newest output of a VM. It has a fixed size, because a sandbox could print forever.
+#[derive(Clone, Default)]
+struct Console(Arc<Mutex<Vec<u8>>>);
+
+impl Console {
+    const KEEP: usize = 8 * 1024;
+
+    /// Reads until the VM stops, so it never waits for a full pipe.
+    async fn follow(self, mut output: impl AsyncRead + Unpin) {
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = output.read(&mut buffer).await {
+            let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.extend_from_slice(&buffer[..count]);
+            let extra = kept.len().saturating_sub(Self::KEEP);
+            kept.drain(..extra);
+        }
+    }
+
+    fn last_line(&self) -> String {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&kept);
+        let line = text.lines().rev().find(|line| !line.trim().is_empty());
+        line.unwrap_or("no output").chars().take(300).collect()
+    }
 }
 
 fn failed(what: &str, error: &io::Error) -> VmError {
@@ -361,6 +381,18 @@ mod tests {
             memory_mb: 512,
             internet,
         }
+    }
+
+    #[tokio::test]
+    async fn the_console_keeps_only_the_newest_output() {
+        let console = Console::default();
+        let output = "x".repeat(1_000_000) + "\nthe end\n\n";
+        console.clone().follow(output.as_bytes()).await;
+        assert_eq!(console.last_line(), "the end");
+        assert_eq!(
+            console.0.lock().map(|kept| kept.len()).ok(),
+            Some(Console::KEEP)
+        );
     }
 
     #[test]

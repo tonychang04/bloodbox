@@ -1,5 +1,7 @@
 use std::error::Error;
+use std::fs::{File, TryLockError};
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -53,14 +55,21 @@ async fn start() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|error| format!("could not listen on port {port}: {error}"))?;
+    // Another copy could use another port, so the database and the VMs need their own locks.
+    let _database = lock(&with_suffix(&config.db_path, ".lock"))?;
     match config.backend.as_str() {
         "firecracker" => {
+            let _vms = lock(&config.data_dir.join("lock"))?;
             let slots = config.limits.max_sandboxes;
             let backend = Firecracker::new(&config.data_dir, slots).map_err(|error| error.0)?;
             serve(listener, config, backend).await
         }
         "docker" => {
-            let backend = Docker::new(config.agent_path.clone())
+            eprintln!(
+                "bloodbox: Docker sandboxes can reach this machine's network, including cloud metadata. \
+                 Don't run code you don't trust."
+            );
+            let backend = Docker::new(config.agent_path.clone(), &config.db_path)
                 .await
                 .map_err(|error| error.0)?;
             serve(listener, config, backend).await
@@ -70,6 +79,30 @@ async fn start() -> Result<(), Box<dyn Error>> {
             Err(format!("BLOODBOX_BACKEND: {other:?} isn't firecracker, docker or fake").into())
         }
     }
+}
+
+/// Holds a file for as long as the result is kept. The system releases it if the server crashes.
+fn lock(path: &Path) -> Result<File, String> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "{} is in use by another bloodbox server",
+            path.display()
+        )),
+        Err(TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
 
 async fn serve(

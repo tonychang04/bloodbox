@@ -49,6 +49,8 @@ A sandbox that can't start, or that crashes, becomes `failed` and keeps its reas
 - Creates and deletes finish even if the client disconnects or the server is asked to stop.
 - If a delete fails, the record stays `stopping` and deletion is tried again.
 
+**Only one server** can use a database or a data folder at a time.
+
 **Clean-up** runs at startup and every 15 seconds. It compares the records with the VMs that are really
 running, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes. Restarting
 the server stops all microVMs.
@@ -83,7 +85,7 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 - Each microVM has its own network device. Sandboxes can't reach each other or the server.
 - Private address ranges and cloud metadata addresses are blocked.
 - Email ports (25, 465 and 587) are blocked.
-- Bandwidth is limited per sandbox, and new connections are limited for all sandboxes together.
+- Bandwidth and new connections are limited per sandbox.
 - Nothing can connect in to a sandbox.
 
 ## Security
