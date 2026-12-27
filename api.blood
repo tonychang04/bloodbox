@@ -14,6 +14,18 @@ pub fn routes() -> Vec<http.Endpoint> {
     ]
 }
 
+const MIN_KEY_LEN: u64 = 32
+
+/// Spaces, line breaks and non-ASCII characters can't be sent in a Bearer header.
+fn valid_api_key(key: str) -> bool {
+    if key.len() < MIN_KEY_LEN { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 0x21 || b > 0x7e { return false }
+    }
+    true
+}
+
 fn authorized(req: http.Request, api_key: str) -> bool {
     let .Some(given) = req.bearer() else { return false }
     std.crypto.ct_eq(given, api_key)
@@ -106,10 +118,11 @@ pub layer Api(move api_key: str): http.App needs { sql.Db, Orchestrator, std.sys
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if http.unmatched_response(req) is .Some(answer) { return answer.into_json_error() }
         if req.route_id() == 0u32 { return http.Response.text(200, move "ok\n") }
         if !authorized(req, api_key) {
             return http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <key>")
+                .with_header("WWW-Authenticate", "Bearer")
         }
         try { dispatch(req)? } catch {
             std.os.Errno { code } => internal_error("random bytes failed with errno $code"),

@@ -25,6 +25,7 @@ jobs:
           tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
           dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
       - run: blood --version && clang --version
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build bloodbox.main -o "$RUNNER_TEMP/bloodbox"

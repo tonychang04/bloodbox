@@ -34,7 +34,9 @@ test "every sandbox route refuses a missing or wrong key" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Orchestrator.Fake } {
         init_db()?
         provide { Api(move KEY.clone()) } {
-            assert http.call(.Get, "/v1/sandboxes").status == 401
+            let refused = http.call(.Get, "/v1/sandboxes")
+            assert refused.status == 401
+            assert refused.header("WWW-Authenticate") == .Some("Bearer")
             assert http.call(.Post, "/v1/sandboxes").status == 401
             assert http.call(.Get, "/v1/sandboxes/x").status == 401
             assert http.call(.Delete, "/v1/sandboxes/x").status == 401
@@ -123,5 +125,28 @@ test "a sandbox that can't stop is kept" {
         assert all.len() == 1
         assert all[0].state == "stopping"
         assert all[0].reason == "vm is busy"
+    }
+}
+
+test "an API key must be long and safe to send in a header" {
+    assert valid_api_key(KEY)
+    assert !valid_api_key("")
+    assert !valid_api_key("0123456789012345678901234567890")
+    assert !valid_api_key("0123456789 0123456789 0123456789 0123456789")
+    assert !valid_api_key("01234567890123456789\n01234567890123456789")
+    assert !valid_api_key("0123456789012345678901234567890123456789é")
+}
+
+test "unknown routes and methods answer in JSON" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Orchestrator.Fake } {
+        init_db()?
+        provide { Api(move KEY.clone()) } {
+            let missing = http.call(.Get, "/nope")
+            assert missing.status == 404
+            assert missing.content_type.contains("json")
+            let wrong = http.call(.Put, "/v1/sandboxes")
+            assert wrong.status == 405
+            assert wrong.content_type.contains("json")
+        }
     }
 }

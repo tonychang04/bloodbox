@@ -2,7 +2,6 @@
 namespace bloodbox
 
 const PORT: u16 = 8080
-const MIN_KEY_LEN: u64 = 32
 
 fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bloodbox: $message")
@@ -12,8 +11,8 @@ fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let api_key = std.sys.Env.var("BLOODBOX_API_KEY") ?? ""
-        if api_key.len() < MIN_KEY_LEN {
-            return fatal("set BLOODBOX_API_KEY to at least $MIN_KEY_LEN characters")
+        if !valid_api_key(api_key) {
+            return fatal("set BLOODBOX_API_KEY to at least $MIN_KEY_LEN visible ASCII characters, with no spaces or line breaks")
         }
         let db_path = std.sys.Env.var("BLOODBOX_DB") ?? "bloodbox.db"
         try {
