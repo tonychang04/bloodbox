@@ -72,8 +72,8 @@ control panel signs in with the same key and gets a signed session cookie.
 | Read a file | `GET /v1/sandboxes/{id}/files?path=...` | 200 |
 | Write a file | `PUT /v1/sandboxes/{id}/files?path=...` | 204 |
 
-Create takes an optional `name` (1 to 40 lowercase letters, digits or hyphens) and an optional
-`timeout_minutes`.
+Create takes an optional `name` (1 to 40 lowercase letters, digits or hyphens; an empty name counts
+as no name) and an optional `timeout_minutes`.
 
 Errors are JSON with a stable code and a readable message:
 
