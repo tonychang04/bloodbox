@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio_util::task::TaskTracker;
 
 use crate::orchestrator::{Orchestrator, VmError};
 use crate::store::{BeginStop, Sandbox, Store, StoreError};
@@ -44,6 +45,7 @@ impl ApiKey {
 struct App<O> {
     store: Store,
     orchestrator: Arc<O>,
+    work: TaskTracker,
 }
 
 impl<O> Clone for App<O> {
@@ -51,15 +53,24 @@ impl<O> Clone for App<O> {
         Self {
             store: self.store.clone(),
             orchestrator: Arc::clone(&self.orchestrator),
+            work: self.work.clone(),
         }
     }
 }
 
 /// Builds the API. Only `/healthz` works without the key.
-pub fn router<O: Orchestrator>(store: Store, orchestrator: O, key: ApiKey) -> Router {
+///
+/// Creates and deletes run in `work`, so wait for it before exiting.
+pub fn router<O: Orchestrator>(
+    store: Store,
+    orchestrator: O,
+    key: ApiKey,
+    work: TaskTracker,
+) -> Router {
     let app = App {
         store,
         orchestrator: Arc::new(orchestrator),
+        work,
     };
     Router::new()
         .route("/v1/sandboxes", get(list::<O>).post(create::<O>))
@@ -125,7 +136,10 @@ async fn create<O: Orchestrator>(
     let input: CreateRequest = if body.is_empty() {
         CreateRequest::default()
     } else {
-        serde_json::from_slice(&body).map_err(|error| ApiError::InvalidJson(error.to_string()))?
+        // Going through a map refuses arrays, which serde would otherwise read as fields in order.
+        serde_json::from_slice::<serde_json::Map<_, _>>(&body)
+            .and_then(|fields| serde_json::from_value(fields.into()))
+            .map_err(|error| ApiError::InvalidJson(error.to_string()))?
     };
     if !valid_name(&input.name) {
         return Err(ApiError::InvalidName);
@@ -134,17 +148,28 @@ async fn create<O: Orchestrator>(
     let created_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|error| ApiError::Internal(format!("clock: {error}")))?;
-    let made = finish_even_if_disconnected(async move {
+    let work = app.work.clone();
+    let made = finish_even_if_disconnected(&work, async move {
         if !app.store.insert(id.clone(), input.name, created_at).await? {
             return Err(ApiError::LimitReached);
         }
         let started = app.orchestrator.start(&id).await;
         let outcome = started.clone().map_err(|VmError(reason)| reason);
-        let saved = app.store.finish_start(id.clone(), outcome).await?;
+        let saved = app.store.finish_start(id.clone(), outcome).await;
         if let Err(VmError(reason)) = started {
+            saved?;
             return Err(ApiError::StartFailed { id, reason });
         }
-        saved.ok_or_else(|| ApiError::Internal(format!("sandbox {id} changed while starting")))
+        let cause = match saved {
+            Ok(Some(made)) => return Ok(made),
+            Ok(None) => format!("sandbox {id} changed while starting"),
+            Err(error) => error.to_string(),
+        };
+        // The VM is running, but its record doesn't say so. Don't leave it behind.
+        if let Err(VmError(reason)) = app.orchestrator.stop(&id).await {
+            eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
+        }
+        Err(ApiError::Internal(cause))
     })
     .await?;
     Ok((StatusCode::CREATED, Json(made)))
@@ -155,7 +180,8 @@ async fn delete<O: Orchestrator>(
     id: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
     let Path(id) = id?;
-    finish_even_if_disconnected(async move {
+    let work = app.work.clone();
+    finish_even_if_disconnected(&work, async move {
         match app.store.begin_stop(id.clone()).await? {
             BeginStop::Missing => return Ok(StatusCode::NO_CONTENT),
             BeginStop::StillStarting => return Err(ApiError::StillStarting { id }),
@@ -174,11 +200,13 @@ async fn delete<O: Orchestrator>(
 }
 
 /// Axum drops a handler when its client disconnects. Running the work in its own task means a
-/// sandbox can't be left half started or half stopped.
+/// sandbox can't be left half started or half stopped. The tracker lets shutdown wait for it.
 async fn finish_even_if_disconnected<T: Send + 'static>(
+    tracker: &TaskTracker,
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::spawn(work)
+    tracker
+        .spawn(work)
         .await
         .map_err(|error| ApiError::Internal(format!("task: {error}")))?
 }

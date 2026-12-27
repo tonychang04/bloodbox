@@ -53,9 +53,10 @@ fn get_sandbox(id: str) -> Option<Sandbox> needs { sql.Db } fails { sql.Error } 
 }
 
 fn list_sandboxes() -> Vec<Sandbox> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY created_at, id".query_as<Sandbox>()?
+    sql"SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY rowid".query_as<Sandbox>()?
 }
 
+/// Removes the record of a stopped sandbox. Does nothing in any other state.
 fn remove_sandbox(id: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM sandboxes WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM sandboxes WHERE id = $id AND state = 'stopping'".exec()?
 }

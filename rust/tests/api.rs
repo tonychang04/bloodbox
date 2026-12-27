@@ -11,6 +11,7 @@ use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, VmError};
 use bloodbox::store::{BeginStop, Sandbox, State, Store};
 use http_body_util::BodyExt;
 use tokio::sync::Semaphore;
+use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 const KEY: &str = "test-key-0123456789-0123456789-abc";
@@ -28,7 +29,7 @@ impl Orchestrator for Down {
     }
 }
 
-/// Reports each start on `started`, then waits for a permit from `finish`.
+/// Reports each start and stop on `started`, then waits for a permit from `finish`.
 #[derive(Clone)]
 struct Slow {
     started: Arc<Semaphore>,
@@ -51,6 +52,8 @@ impl Orchestrator for Slow {
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), VmError> {
+        self.started.add_permits(1);
+        self.finish.acquire().await.unwrap().forget();
         Ok(())
     }
 }
@@ -73,7 +76,12 @@ impl Answer {
 
 fn api(orchestrator: impl Orchestrator) -> (Router, Store) {
     let store = Store::in_memory().unwrap();
-    let api = router(store.clone(), orchestrator, ApiKey::new(KEY).unwrap());
+    let api = router(
+        store.clone(),
+        orchestrator,
+        ApiKey::new(KEY).unwrap(),
+        TaskTracker::new(),
+    );
     (api, store)
 }
 
@@ -181,7 +189,14 @@ async fn create_works_with_no_body_and_refuses_bad_input() {
         call(&api, "POST", "/v1/sandboxes", "").await.status,
         StatusCode::CREATED
     );
-    for body in ["{nope", r#"{"timeout_minutes":5}"#, r#"{"name":5}"#] {
+    for body in [
+        "{nope",
+        r#"{"timeout_minutes":5}"#,
+        r#"{"name":5}"#,
+        "[]",
+        r#"["demo"]"#,
+        "null",
+    ] {
         let answer = call(&api, "POST", "/v1/sandboxes", body).await;
         assert_eq!(
             (answer.status, answer.code().as_str()),
@@ -285,6 +300,7 @@ async fn a_sandbox_cant_be_deleted_while_its_starting() {
 
     slow.finish.add_permits(1);
     assert_eq!(creating.await.unwrap().status, StatusCode::CREATED);
+    slow.finish.add_permits(1);
     assert_eq!(
         call(&api, "DELETE", &path, "").await.status,
         StatusCode::NO_CONTENT
@@ -386,4 +402,102 @@ fn an_api_key_must_be_long_and_safe_to_send_in_a_header() {
     ] {
         assert!(ApiKey::new(bad).is_none(), "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn a_delete_finishes_even_if_the_client_disconnects_and_shutdown_waits_for_it() {
+    let slow = Slow::new();
+    let store = Store::in_memory().unwrap();
+    let work = TaskTracker::new();
+    let api = router(
+        store.clone(),
+        slow.clone(),
+        ApiKey::new(KEY).unwrap(),
+        work.clone(),
+    );
+    insert(&store, "abc").await;
+    store.finish_start("abc".into(), Ok(())).await.unwrap();
+    let client =
+        tokio::spawn(async move { call(&api, "DELETE", "/v1/sandboxes/abc", "").await.status });
+    slow.started.acquire().await.unwrap().forget();
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+
+    work.close();
+    let early = tokio::time::timeout(Duration::from_millis(50), work.wait()).await;
+    assert!(early.is_err(), "shutdown must wait for the delete");
+    slow.finish.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), work.wait())
+        .await
+        .unwrap();
+    assert!(store.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sandboxes_are_listed_oldest_first() {
+    let store = Store::in_memory().unwrap();
+    for (id, created_at) in [
+        ("b", "2026-12-27T00:00:00.1Z"),
+        ("a", "2026-12-27T00:00:00.12Z"),
+    ] {
+        store
+            .insert(id.into(), String::new(), created_at.into())
+            .await
+            .unwrap();
+    }
+    let ids: Vec<_> = store
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|found| found.id)
+        .collect();
+    assert_eq!(ids, ["b", "a"]);
+}
+
+#[tokio::test]
+async fn only_a_stopping_sandbox_can_be_removed() {
+    let store = Store::in_memory().unwrap();
+    insert(&store, "abc").await;
+    store.remove("abc".into()).await.unwrap();
+    assert_eq!(store.list().await.unwrap().len(), 1);
+}
+
+/// Changes the record while the VM starts, and counts stops.
+struct Racing {
+    store: Store,
+    stops: Arc<Semaphore>,
+}
+
+impl Orchestrator for Racing {
+    async fn start(&self, id: &str) -> Result<(), VmError> {
+        let changed = self
+            .store
+            .finish_start(id.into(), Err("changed elsewhere".into()));
+        changed.await.unwrap();
+        Ok(())
+    }
+    async fn stop(&self, _id: &str) -> Result<(), VmError> {
+        self.stops.add_permits(1);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_vm_whose_record_changed_while_starting_is_stopped() {
+    let store = Store::in_memory().unwrap();
+    let stops = Arc::new(Semaphore::new(0));
+    let racing = Racing {
+        store: store.clone(),
+        stops: stops.clone(),
+    };
+    let api = router(store, racing, ApiKey::new(KEY).unwrap(), TaskTracker::new());
+    let answer = create(&api, "demo").await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(stops.available_permits(), 1);
+}
+
+async fn insert(store: &Store, id: &str) {
+    let added = store.insert(id.into(), "demo".into(), CREATED_AT.into());
+    assert!(added.await.unwrap());
 }

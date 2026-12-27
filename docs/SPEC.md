@@ -53,8 +53,8 @@ Browser / CLI / agent
 | CLI | The same actions as the API, from a terminal |
 
 The control plane and orchestrator are separate processes. The one that faces the web can't
-control VMs directly. The control plane calls the orchestrator through a Blood `service`, so tests
-can replace it with a fake.
+control VMs directly. The control plane reaches the orchestrator through an interface (a `service` in
+Blood, a trait in Rust), so tests can replace it with a fake.
 
 ## 4. API
 

@@ -17,7 +17,7 @@ trap 'stop; rm -rf "$work"' EXIT
 
 start() {
   if curl -s -m 1 -o /dev/null "$url/healthz"; then echo "port 8080 is already in use"; exit 1; fi
-  "$server" 2>>"$work/log" &
+  "$server" >>"$work/log" 2>&1 &
   pid=$!
   for _ in $(seq 50); do
     curl -s -m 1 -o /dev/null "$url/healthz" && return
@@ -26,8 +26,10 @@ start() {
   cat "$work/log"; echo "the server did not start"; exit 1
 }
 
-check() { # name, wanted, got
-  if [[ "$3" == *"$2"* ]]; then echo "ok    $1"; else echo "FAIL  $1: wanted '$2', got '$3'"; failed=1; fi
+check() { # name, wanted, got. A wanted number is the exact status; other text is part of the answer.
+  local pass=
+  if [[ "$2" =~ ^[0-9]{3}$ ]]; then [ "${3##* }" = "$2" ] && pass=1; else [[ "$3" == *"$2"* ]] && pass=1; fi
+  if [ "$pass" ]; then echo "ok    $1"; else echo "FAIL  $1: wanted '$2', got '$3'"; failed=1; fi
 }
 
 call() { # method, path, body
@@ -51,6 +53,7 @@ check "get" '"name":"demo"' "$(call GET "/v1/sandboxes/$id")"
 check "list" "$id" "$(call GET /v1/sandboxes)"
 check "a bad name is refused" invalid_name "$(call POST /v1/sandboxes '{"name":"Bad Name"}')"
 check "bad JSON is refused" invalid_json "$(call POST /v1/sandboxes '{nope')"
+check "an array is refused" invalid_json "$(call POST /v1/sandboxes '["demo"]')"
 check "an unknown field is refused" invalid_json "$(call POST /v1/sandboxes '{"nope":1}')"
 check "an unknown route answers in JSON" '"code":"not_found"' "$(call GET /nope)"
 check "a wrong method answers in JSON" '"code":"method_not_allowed"' "$(call PUT /v1/sandboxes)"
@@ -64,7 +67,11 @@ check "a deleted sandbox is gone" 404 "$(call GET "/v1/sandboxes/$id")"
 
 sqlite3 "$BLOODBOX_DB" "INSERT INTO sandboxes(id, name, state, created_at) VALUES ('crash', '', 'starting', '2026-01-01T00:00:00Z')"
 check "a starting sandbox can't be deleted" still_starting "$(call DELETE /v1/sandboxes/crash)"
-if "$server" 2>/dev/null; then check "a second copy refuses to start" refused started; else check "a second copy refuses to start" refused refused; fi
+"$server" >"$work/second" 2>&1 &
+second=$!
+for _ in $(seq 30); do kill -0 "$second" 2>/dev/null || break; sleep 0.1; done
+if kill "$second" 2>/dev/null; then echo "it kept running" >>"$work/second"; fi
+check "a second copy refuses to start" "could not listen on port 8080" "$(cat "$work/second")"
 check "a second copy changes nothing" starting "$(state crash)"
 
 stop; start

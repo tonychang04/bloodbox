@@ -8,6 +8,7 @@ use bloodbox::orchestrator::FakeOrchestrator;
 use bloodbox::store::Store;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::task::TaskTracker;
 
 const PORT: u16 = 8080;
 
@@ -40,7 +41,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     eprintln!("bloodbox: http://127.0.0.1:{PORT} (fake orchestrator, no VMs are started)");
-    axum::serve(listener, router(store, FakeOrchestrator, key))
+    let work = TaskTracker::new();
+    axum::serve(listener, router(store, FakeOrchestrator, key, work.clone()))
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
@@ -48,5 +50,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .await?;
+    // Clients may have left, but their creates and deletes still have to finish.
+    work.close();
+    work.wait().await;
     Ok(())
 }

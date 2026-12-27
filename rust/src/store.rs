@@ -281,20 +281,23 @@ impl Store {
     /// Fails if the database does.
     pub async fn list(&self) -> Result<Vec<Sandbox>, StoreError> {
         self.run(|db| {
-            db.prepare(
-                "SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY created_at, id",
-            )?
-            .query_map([], Sandbox::from_row)?
-            .collect()
+            db.prepare("SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY rowid")?
+                .query_map([], Sandbox::from_row)?
+                .collect()
         })
         .await
     }
 
+    /// Removes the record of a stopped sandbox. Does nothing in any other state.
+    ///
     /// # Errors
     /// Fails if the database does.
     pub async fn remove(&self, id: String) -> Result<(), StoreError> {
         self.run(move |db| {
-            db.execute("DELETE FROM sandboxes WHERE id = ?1", [id])?;
+            db.execute(
+                "DELETE FROM sandboxes WHERE id = ?1 AND state = ?2",
+                params![id, State::Stopping],
+            )?;
             Ok(())
         })
         .await
