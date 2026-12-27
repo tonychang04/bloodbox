@@ -9,7 +9,8 @@ pub struct VmError(pub String);
 pub trait Orchestrator: Send + Sync + 'static {
     fn start(&self, id: &str) -> impl Future<Output = Result<(), VmError>> + Send;
 
-    /// Succeeds if the VM is already gone, so a failed delete can be retried.
+    /// Succeeds if the VM is already gone, so a failed delete can be retried. Two deletes may call
+    /// this at the same time for the same sandbox.
     fn stop(&self, id: &str) -> impl Future<Output = Result<(), VmError>> + Send;
 }
 
