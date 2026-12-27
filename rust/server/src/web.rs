@@ -57,6 +57,10 @@ impl FromStr for PublicUrl {
         if !matches!(scheme, "http" | "https") || host.is_empty() || !host.bytes().all(allowed) {
             return Err(problem);
         }
+        let (name, port) = host.split_once(':').unwrap_or((&host, "1"));
+        if name.is_empty() || !port.parse::<u16>().is_ok_and(|port| port > 0) {
+            return Err(problem);
+        }
         Ok(Self {
             https: scheme == "https",
             host,
@@ -551,6 +555,10 @@ fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) 
             dt { "Created" } dd { (time(&found.created_at)) }
             dt { "Expires" } dd { (time(&found.expires_at)) }
         }
+        // Shown even if the sandbox expired while the command finished.
+        @if let Some(result) = result {
+            section.card { h2 { "Result" } (output(result)) }
+        }
         @if found.state == SandboxState::Running {
             section.card {
                 h2 { "Run a command" }
@@ -559,7 +567,6 @@ fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) 
                     textarea #command name="command" rows="3" required spellcheck="false" { (command) }
                     button { "Run" }
                 }
-                @if let Some(result) = result { (output(result)) }
             }
             section.card {
                 h2 { "Download a file" }
@@ -734,6 +741,10 @@ mod tests {
             "https://",
             "https://a/b",
             "https://a@b",
+            "https://a:b",
+            "https://a:0",
+            "https://:443",
+            "https://a:99999",
         ] {
             assert!(bad.parse::<PublicUrl>().is_err(), "{bad}");
         }

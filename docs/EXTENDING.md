@@ -26,8 +26,9 @@ sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
 Then use it with `bloodbox create --image data`. No restart is needed. For bigger Firecracker
 disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
 
-To start from another image, add a user with ID 1000, `tini`, and for Firecracker also `iproute2`,
-`mount`, `util-linux` and `hostname`. The build tells you if something is missing.
+To start from another image, it needs `/bin/sh` and a user with ID 1000. Docker also needs `sleep`.
+Firecracker also needs `tini`, `iproute2`, `mount`, `util-linux`, `hostname` and the usual core tools,
+and its build tells you if one is missing.
 
 ## Add a backend
 
@@ -69,7 +70,9 @@ Firecracker images contain the agent, so rebuild them afterwards. Docker sandbox
 
 ## Use the API
 
-Everything the website does is available over HTTP.
+Everything the website does is available over HTTP. Send
+`Authorization: Bearer $BLOODBOX_API_KEY` with every request. Only `GET /healthz`, which shows that the
+server is up, works without it.
 
 | Action | Route | Body |
 |---|---|---|

@@ -16,8 +16,8 @@ $ bloodbox rm "$id"
 
 - **Sandboxes:** create one in about a second, choose its size and image, and give it a time limit.
 - **Commands and files:** run anything, with a time limit, and read or write files.
-- **A closed network:** sandboxes reach the internet, but not your server, each other or your
-  private network.
+- **A closed network:** microVMs reach the internet, but not your server, each other or your private
+  network. The Docker backend, for machines without KVM, doesn't have this protection.
 - **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
 - **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
 - **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
