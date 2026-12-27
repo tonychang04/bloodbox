@@ -59,6 +59,6 @@ RULES
 # still decide what they can reach.
 if iptables -n -L DOCKER-USER >/dev/null 2>&1; then
   for direction in "-i" "-o"; do
-    iptables -C DOCKER-USER $direction bloodbox+ -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER $direction bloodbox+ -j ACCEPT
+    iptables -C DOCKER-USER "$direction" bloodbox+ -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER "$direction" bloodbox+ -j ACCEPT
   done
 fi
