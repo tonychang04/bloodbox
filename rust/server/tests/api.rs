@@ -662,28 +662,67 @@ async fn expired_sandboxes_are_deleted_and_extended_ones_are_kept() {
     let fake = FakeOrchestrator::default();
     let (sandboxes, store) = sandboxes(fake.clone());
     let api = serve(&sandboxes);
-    let old = create(&api, "old").await.sandbox().id;
-    let kept = create(&api, "kept").await.sandbox().id;
-    for id in [&old, &kept] {
-        store
-            .extend(id.clone(), "2026-01-01T00:00:00Z".into())
-            .await
-            .unwrap();
+    for id in ["old", "kept"] {
+        insert_expiring(&store, id, "2026-01-01T00:00:00Z").await;
+        store.finish_start(id.into(), Ok(())).await.unwrap();
+        fake.start(&spec(id)).await.unwrap();
     }
-    let extend = format!("/v1/sandboxes/{kept}/extend");
-    let extended = call(&api, "POST", &extend, r#"{"timeout_minutes":5}"#).await;
-    assert_eq!(extended.status, StatusCode::OK);
+    let extend = |minutes: u32| {
+        let body = format!(r#"{{"timeout_minutes":{minutes}}}"#);
+        let api = api.clone();
+        async move { call(&api, "POST", "/v1/sandboxes/kept/extend", &body).await }
+    };
+    let longer = extend(60).await.sandbox().expires_at;
+    assert!(longer.as_str() > "2026-12-01");
     assert_eq!(
-        call(&api, "POST", &extend, r#"{"timeout_minutes":0}"#)
-            .await
-            .code(),
-        "invalid_timeout"
+        extend(5).await.sandbox().expires_at,
+        longer,
+        "never shortened"
     );
+    assert_eq!(extend(0).await.code(), "invalid_timeout");
 
     sandboxes.clean_up().await.unwrap();
-    assert_eq!(fake.list().await.unwrap(), std::slice::from_ref(&kept));
+    assert_eq!(fake.list().await.unwrap(), ["kept"]);
     let all = store.list().await.unwrap();
-    assert_eq!((all.len(), all[0].id.as_str()), (1, kept.as_str()));
+    assert_eq!((all.len(), all[0].id.as_str()), (1, "kept"));
+}
+
+/// Can't stop the VM called `stuck`.
+#[derive(Clone, Default)]
+struct Stuck(FakeOrchestrator);
+
+impl Orchestrator for Stuck {
+    async fn start(&self, spec: &VmSpec) -> Result<(), VmError> {
+        self.0.start(spec).await
+    }
+    async fn stop(&self, id: &str) -> Result<(), VmError> {
+        if id == "stuck" {
+            return Err(VmError("stuck".into()));
+        }
+        self.0.stop(id).await
+    }
+    async fn list(&self) -> Result<Vec<String>, VmError> {
+        self.0.list().await
+    }
+    async fn images(&self) -> Result<Vec<String>, VmError> {
+        self.0.images().await
+    }
+    async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, VmError> {
+        self.0.connect(id).await
+    }
+}
+
+#[tokio::test]
+async fn one_stuck_vm_does_not_stop_the_clean_up() {
+    let backend = Stuck::default();
+    let (sandboxes, store) = sandboxes(backend.clone());
+    backend.start(&spec("stuck")).await.unwrap();
+    insert_expiring(&store, "old", "2026-01-01T00:00:00Z").await;
+    store.finish_start("old".into(), Ok(())).await.unwrap();
+    backend.start(&spec("old")).await.unwrap();
+    sandboxes.clean_up().await.unwrap();
+    assert!(store.list().await.unwrap().is_empty());
+    assert_eq!(backend.list().await.unwrap(), ["stuck"]);
 }
 
 #[tokio::test]
@@ -694,14 +733,7 @@ async fn clean_up_makes_records_and_vms_agree() {
     let healthy = create(&api, "healthy").await.sandbox().id;
     let crashed = create(&api, "crashed").await.sandbox().id;
     fake.stop(&crashed).await.unwrap();
-    let unknown = VmSpec {
-        id: "unknown".into(),
-        image: "default".into(),
-        cpus: 1,
-        memory_mb: 512,
-        internet: false,
-    };
-    fake.start(&unknown).await.unwrap();
+    fake.start(&spec("unknown")).await.unwrap();
     insert(&store, "stopping").await;
     store.finish_start("stopping".into(), Ok(())).await.unwrap();
     store.begin_stop("stopping".into()).await.unwrap();
@@ -757,14 +789,28 @@ fn a_database_from_the_first_version_still_opens() {
     }
 }
 
+fn spec(id: &str) -> VmSpec {
+    VmSpec {
+        id: id.into(),
+        image: "default".into(),
+        cpus: 1,
+        memory_mb: 512,
+        internet: false,
+    }
+}
+
 async fn insert(store: &Store, id: &str) {
+    insert_expiring(store, id, "").await;
+}
+
+async fn insert_expiring(store: &Store, id: &str, expires_at: &str) {
     let sandbox = Sandbox {
         id: id.into(),
         name: "demo".into(),
         state: State::Starting,
         reason: String::new(),
         created_at: CREATED_AT.into(),
-        expires_at: String::new(),
+        expires_at: expires_at.into(),
         image: "default".into(),
         cpus: 1,
         memory_mb: 512,

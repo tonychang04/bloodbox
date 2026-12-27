@@ -125,6 +125,9 @@ impl FakeOrchestrator {
                         ))
                     })
                     .collect();
+                if entries.is_empty() && folder != "/" {
+                    return missing("no such folder");
+                }
                 let entries = entries.into_values().collect();
                 (Response::Files { entries }, Vec::new())
             }

@@ -133,7 +133,9 @@ impl Firecracker {
             tokio::spawn(console.clone().follow(stderr));
         }
         if let Some(pid) = process.id() {
-            let _ = fs::write(folder.join("pid"), pid.to_string());
+            // Without this file, a crashed server's VM could never be found again.
+            fs::write(folder.join("pid"), pid.to_string())
+                .map_err(|error| failed("VM process ID", &error))?;
             let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), OOM_SCORE);
         }
         if let Some(vm) = self.running().get_mut(&spec.id) {

@@ -3,6 +3,7 @@
 use std::env;
 use std::fmt::Display;
 use std::fs;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::thread::available_parallelism;
@@ -36,7 +37,7 @@ impl Config {
         let memory_mb = setting("BLOODBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;
         Ok(Self {
             key,
-            port: setting("BLOODBOX_PORT", 8080)?,
+            port: setting("BLOODBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get(),
             db_path: env::var_os("BLOODBOX_DB").map_or_else(|| "bloodbox.db".into(), PathBuf::from),
             backend: setting("BLOODBOX_BACKEND", "fake".to_owned())?,
             agent_path: setting(

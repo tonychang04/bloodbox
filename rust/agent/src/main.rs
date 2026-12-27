@@ -9,7 +9,11 @@ async fn main() -> ExitCode {
             bloodbox_agent::serve(tokio::io::join(tokio::io::stdin(), tokio::io::stdout())).await
         }
         Some("--vsock") => listen().await,
-        _ => Err(io::Error::other("usage: bloodbox-agent --stdio | --vsock")),
+        // Shows that the agent can run here.
+        Some("--check") => Ok(()),
+        _ => Err(io::Error::other(
+            "usage: bloodbox-agent --stdio | --vsock | --check",
+        )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

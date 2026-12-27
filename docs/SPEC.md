@@ -101,7 +101,9 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 
 - Firecracker's jailer isn't used, because it needs root. The systemd service and Firecracker's own system
   call filter limit each VM process instead, but all of them run as the same user.
-- Docker sandboxes share the server's kernel and can reach its network.
+- Docker sandboxes share the server's kernel and can reach its network, and their disk use isn't limited.
+- A program that detaches itself completely from its command can outlive the time limit. It still ends
+  with its sandbox.
 - There's one key for everything, and no limit on sign-in attempts. The key is too long to guess.
 
 ## Not in v0.1

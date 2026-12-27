@@ -1,12 +1,12 @@
 //! Reads, writes and lists files.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::OFlags;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::protocol::{FileEntry, MAX_FILE_BYTES, Reply, Response};
 
@@ -42,9 +42,13 @@ pub async fn read(path: &str) -> io::Result<Reply> {
 /// disk, the existing file stays as it was.
 pub async fn write(path: &str, body: &[u8]) -> io::Result<Reply> {
     // Follows links, so the file they point to is replaced and not the link.
-    let path = fs::canonicalize(path)
-        .await
-        .unwrap_or_else(|_| PathBuf::from(path));
+    let path = match fs::canonicalize(path).await {
+        Ok(path) => path,
+        Err(_) if fs::symlink_metadata(path).await.is_ok() => {
+            return Err(invalid("the path is a broken link"));
+        }
+        Err(_) => PathBuf::from(path),
+    };
     let existing = fs::metadata(&path).await.ok();
     if existing.as_ref().is_some_and(|found| !found.is_file()) {
         return Err(invalid("not a regular file"));
@@ -54,10 +58,10 @@ pub async fn write(path: &str, body: &[u8]) -> io::Result<Reply> {
     };
     fs::create_dir_all(folder).await?;
 
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = folder.join(format!(".bloodbox-{}-{count}", std::process::id()));
+    let (temporary, mut file) = create_temporary(folder).await?;
     let replace = async {
-        fs::write(&temporary, body).await?;
+        file.write_all(body).await?;
+        file.flush().await?;
         if let Some(existing) = existing {
             fs::set_permissions(&temporary, existing.permissions()).await?;
         }
@@ -72,6 +76,19 @@ pub async fn write(path: &str, body: &[u8]) -> io::Result<Reply> {
         response: Response::Written,
         body: Vec::new(),
     })
+}
+
+/// Never opens a file that already exists.
+async fn create_temporary(folder: &Path) -> io::Result<(PathBuf, fs::File)> {
+    loop {
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!(".bloodbox-{}-{count}", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        match options.write(true).create_new(true).open(&path).await {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            opened => return Ok((path, opened?)),
+        }
+    }
 }
 
 pub async fn list(path: &str) -> io::Result<Reply> {

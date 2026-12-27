@@ -360,7 +360,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         Ok(())
     }
 
-    /// Makes a running sandbox expire this many minutes from now.
+    /// Keeps a running sandbox for at least this many minutes from now. Never shortens its time.
     ///
     /// # Errors
     /// Fails if the time is invalid or the sandbox isn't running.
@@ -545,10 +545,13 @@ impl<O: Orchestrator> Sandboxes<O> {
                 .iter()
                 .find(|found| found.id == *id)
                 .map(|found| found.state);
-            if matches!(state, None | Some(State::Failed))
+            if matches!(state, None | Some(State::Starting | State::Failed))
                 && let Some(_busy) = self.mark_busy(id)
             {
-                orchestrator.stop(id).await?;
+                // One stuck VM must not hold up the rest. The next run tries it again.
+                if let Err(VmError(reason)) = orchestrator.stop(id).await {
+                    eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
+                }
             }
         }
         store

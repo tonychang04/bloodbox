@@ -12,7 +12,8 @@ mount -t tmpfs -o mode=755 tmpfs /run
 ln -sf /proc/self/fd /dev/fd
 hostname sandbox
 ip link set lo up 2>/dev/null
-cd /work 2>/dev/null || cd /
 export HOME=/home/sandbox USER=sandbox
+# The ENV and WORKDIR of the Dockerfile.
+. /etc/bloodbox-env
 exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
   /usr/local/bin/bloodbox-agent --vsock

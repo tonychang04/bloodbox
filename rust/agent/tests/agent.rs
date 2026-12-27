@@ -171,6 +171,20 @@ async fn a_failed_write_keeps_the_old_file_and_leaves_nothing_behind() {
     );
     assert!(link.is_symlink());
     assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+
+    std::fs::remove_file(&path).unwrap();
+    let request = Request::WriteFile {
+        path: link.to_str().unwrap().into(),
+    };
+    let (response, _) = ask(request, b"new").await;
+    assert!(matches!(
+        response,
+        Response::Error {
+            kind: ErrorKind::Invalid,
+            ..
+        }
+    ));
+    assert!(link.is_symlink());
 }
 
 #[tokio::test]

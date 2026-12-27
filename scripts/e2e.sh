@@ -36,7 +36,6 @@ wait_for() { # ID, state
 remove_created() {
   while read -r id; do status DELETE "/sandboxes/$id" >/dev/null; done <"$work/created"
 }
-# shellcheck disable=SC2329 # The trap below calls it.
 clean_up() {
   remove_created
   if [ -n "${web:-}" ]; then kill "$web" 2>/dev/null || true; fi
@@ -56,6 +55,7 @@ second=$(create '{"name":"second"}')
 check "a command runs" $'hello\nexit 0' "$(run "$first" 'echo hello')"
 check "an exit code is returned" "exit 3" "$(run "$first" 'exit 3')"
 check "Python works" $'42\nexit 0' "$(run "$first" 'python3 -c "print(6 * 7)"')"
+check "the image's settings are used" $'/home/sandbox /work\nexit 0' "$(run "$first" 'echo "$HOME $(pwd)"')"
 check "commands don't run as root" $'1000\nexit 0' "$(run "$first" 'id -u')"
 check "a sandbox has one CPU" $'1\nexit 0' "$(run "$first" "$([ "$backend" = docker ] && echo 'cut -d" " -f1 /sys/fs/cgroup/cpu.max | xargs -I{} expr {} / 100000' || echo nproc)")"
 check "a slow command is stopped" true "$(api POST "/sandboxes/$first/exec" -d '{"command":"sleep 30","timeout_seconds":1}' | jq .timed_out)"
