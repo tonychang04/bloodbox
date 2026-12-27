@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use bloodbox::cli::{self, Command};
 use bloodbox::config::Config;
 use bloodbox::docker::Docker;
 use bloodbox::firecracker::Firecracker;
@@ -10,14 +11,32 @@ use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator};
 use bloodbox::sandboxes::Sandboxes;
 use bloodbox::store::Store;
 use bloodbox::{api, web};
+use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(15);
 
+/// Self-hosted sandboxes for AI agents
+///
+/// Client commands use `BLOODBOX_API_KEY`, and `BLOODBOX_URL` if the server isn't on this machine.
+#[derive(Parser)]
+#[command(version)]
+struct Arguments {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+fn main() -> ExitCode {
+    match Arguments::parse().command {
+        None | Some(Command::Serve) => run_server(),
+        Some(command) => cli::run(command),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_server() -> ExitCode {
     match start().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

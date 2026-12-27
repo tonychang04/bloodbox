@@ -1,0 +1,78 @@
+# Extend bloodbox
+
+## Add an image
+
+An image is a folder with a Dockerfile, so you can add any tools you like. It needs `/bin/sh`,
+`tini`, and a user with ID 1000. The easiest way is to start from the default image:
+
+```dockerfile
+# images/data/Dockerfile
+FROM bloodbox:default
+RUN python3 -m venv /home/sandbox/venv && /home/sandbox/venv/bin/pip install pandas
+ENV PATH=/home/sandbox/venv/bin:$PATH
+```
+
+Build it:
+
+```sh
+# Docker backend
+deploy/build-image.sh data images/data
+
+# Firecracker backend
+agent=rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
+sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
+```
+
+Then use it with `bloodbox create --image data`. No restart is needed. Firecracker doesn't read
+`ENV` lines, so there, use full paths or pass variables with each command. `DISK_MB=8192` in front
+of the command makes bigger disks.
+
+## Add a backend
+
+A backend starts and stops sandboxes. Implement `Orchestrator` from
+[`orchestrator.rs`](../rust/server/src/orchestrator.rs):
+
+| Function | Job |
+|---|---|
+| `start` | Start a sandbox, and return when its agent can be reached. Clean up if it fails. |
+| `stop` | Stop it. Must succeed if it's already gone. |
+| `list` | The IDs of everything that's running, so crashes and leftovers are noticed |
+| `images` | The images a sandbox can start from |
+| `connect` | Open a connection to the agent |
+
+Then add its name to the `match` in [`main.rs`](../rust/server/src/main.rs). Limits, overselling,
+expiry, clean-up, commands, files, the API and the website work without changes.
+[`docker.rs`](../rust/server/src/docker.rs) is a short example.
+
+Test it by running `scripts/e2e.sh` against your server.
+
+## Add something a sandbox can do
+
+Commands and files go through the agent in each sandbox. To add an action:
+
+1. Add it to `Request` and `Response` in [`protocol.rs`](../rust/agent/src/protocol.rs).
+2. Handle it in the agent's [`lib.rs`](../rust/agent/src/lib.rs).
+3. Add a function in [`sandboxes.rs`](../rust/server/src/sandboxes.rs), then a route in
+   [`api.rs`](../rust/server/src/api.rs).
+
+Rebuild your images afterwards, because each one contains the agent.
+
+## Use the API
+
+Everything the website does is available over HTTP.
+
+| Action | Route | Body |
+|---|---|---|
+| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional |
+| List, get, delete | `GET /v1/sandboxes`, `GET` or `DELETE /v1/sandboxes/{id}` | |
+| Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
+| Read or write a file | `GET` or `PUT /v1/sandboxes/{id}/files?path=/...` | The file, up to 5 MB |
+| List a folder | `GET /v1/sandboxes/{id}/files/list?path=/...` | |
+| Give it more time | `POST /v1/sandboxes/{id}/extend` | `timeout_minutes` |
+| Images, limits and use | `GET /v1/server` | |
+
+Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can
+change.
+
+To start something that keeps running, such as a web server, put it in the background:
+`nohup python3 -m http.server > log.txt 2>&1 &`.

@@ -1,50 +1,84 @@
 # bloodbox
 
-Self-hosted sandboxes for AI agents, built twice: once in [Blood](https://blood-lang.org) and once
-in Rust. Both have the same API and pass the same checks.
+Self-hosted sandboxes for AI agents. Each one is a Firecracker microVM with its own kernel, on a
+server you own.
 
-> **Experimental. Not for production.** The API works, but it uses a fake orchestrator: no VMs are
-> started yet. Blood itself is early pre-alpha.
-
-The full plan is in [docs/SPEC.md](docs/SPEC.md).
-
-## Run it
-
-Set a key first. Both versions listen on `127.0.0.1:8080`, so run one at a time.
-
-```sh
-export BLOODBOX_API_KEY="$(openssl rand -hex 32)"
+```console
+$ id=$(bloodbox create --name demo)
+$ bloodbox exec "$id" python3 -c 'print(6 * 7)'
+42
+$ bloodbox rm "$id"
 ```
 
-**Rust** (needs [rustup](https://rustup.rs)):
+> **This is an experiment. Don't use it for anything that matters yet.**
+
+## What it does
+
+- **Sandboxes:** create one in about a second, choose its size and image, and give it a time limit.
+- **Commands and files:** run anything, with a time limit, and read or write files.
+- **A closed network:** sandboxes reach the internet, but not your server, each other or your
+  private network.
+- **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
+- **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
+- **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
+
+It doesn't have snapshots, GPUs, user accounts, several servers or incoming connections to
+sandboxes.
+
+## Try it
+
+You need [rustup](https://rustup.rs). This starts the whole server with a fake backend, which
+doesn't start VMs and only repeats your commands back:
 
 ```sh
-cd rust && cargo run
+git clone https://github.com/tonychang04/bloodbox && cd bloodbox/rust
+export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
+cargo run -p bloodbox
 ```
 
-**Blood** (needs [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer):
+Open <http://127.0.0.1:8080/app> and sign in with the key.
 
-```sh
-cd blood && blood pkg fetch && blood run
+**For real microVMs, follow [Run bloodbox on your own server](docs/DEPLOY.md).** It needs Linux with
+KVM.
+
+## How it works
+
+```
+Browser, command line or agent
+        | HTTP + API key
++-------v--------------- your server ----------------+
+| bloodbox: API, website, limits, clean-up -- SQLite |
+|     | starts and stops         | commands, files   |
+| Firecracker microVM  ...  microVM                  |
+|   `- agent                  `- agent               |
++----------------------------------------------------+
 ```
 
-Then, in another terminal with the same `BLOODBOX_API_KEY`:
+The server doesn't run as root. A small script sets up the network once, when the machine boots.
 
-```sh
-curl -X POST -H "Authorization: Bearer $BLOODBOX_API_KEY" \
-  -d '{"name":"demo"}' http://127.0.0.1:8080/v1/sandboxes
-curl -H "Authorization: Bearer $BLOODBOX_API_KEY" http://127.0.0.1:8080/v1/sandboxes
-```
+- [Run it on your own server](docs/DEPLOY.md), including how much to oversell
+- [Extend it](docs/EXTENDING.md) with images, backends and new actions, and the full API
+- [The design](docs/SPEC.md)
 
-Records are kept in `bloodbox.db` in the folder you start from. Set `BLOODBOX_DB` to use another file.
+## Two languages
+
+bloodbox started as a test of [Blood](https://blood-lang.org), a new programming language. The
+control plane exists in both: [`blood/`](blood) has the first version of the API with a fake backend,
+and [`rust/`](rust) has everything. `scripts/contract.sh` checks that the shared part behaves the same.
+
+To run the Blood version, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and
+Clang 16 or newer, set `BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch && blood run`.
 
 ## Test it
 
 | What | Command |
 |---|---|
-| Rust | `cd rust && cargo test` |
+| Rust | `cd rust && cargo test --workspace` |
 | Blood | `cd blood && blood pkg fetch && blood test` |
-| Either server, over real HTTP | `scripts/contract.sh path/to/bloodbox` |
+| Both, over HTTP | `scripts/contract.sh path/to/bloodbox` |
+| Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
+
+CI runs all of them for every pull request, including real microVMs.
 
 ## License
 

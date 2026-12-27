@@ -4,7 +4,8 @@
 #   BLOODBOX_API_KEY=... scripts/e2e.sh docker
 #   sudo BLOODBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes
 #
-# The server must allow 3 sandboxes and must have none. Needs curl and jq.
+# The server must allow 3 sandboxes and must have none. Needs curl and jq. Set BLOODBOX_CLI to the
+# bloodbox binary to test the command line too.
 set -euo pipefail
 
 backend=${1:?usage: e2e.sh docker|firecracker}
@@ -55,6 +56,18 @@ check "the file is read back unchanged" "$(sha256sum </tmp/bloodbox-e2e)" "$(api
 check "files are listed" 3000000 "$(api GET "/sandboxes/$first/files/list?path=/work/data" | jq '.[0].bytes')"
 check "a system file can't be changed" invalid_request "$(api PUT "/sandboxes/$first/files?path=/etc/passwd" -d x | jq -r .code)"
 check "sandboxes don't share files" 404 "$(status GET "/sandboxes/$second/files?path=/work/data/file")"
+
+if [ -n "${BLOODBOX_CLI:-}" ]; then
+  export BLOODBOX_URL=$url BLOODBOX_API_KEY
+  cli=$("$BLOODBOX_CLI" create --name cli --memory 256)
+  check "the command line runs commands" "a  b" "$("$BLOODBOX_CLI" exec -e "X=a  b" "$cli" printenv X)"
+  code=0; "$BLOODBOX_CLI" exec "$cli" 'exit 7' || code=$?
+  check "and passes on exit codes" 7 "$code"
+  "$BLOODBOX_CLI" cp /tmp/bloodbox-e2e "$cli:/work/copy"
+  check "and copies files both ways" "$(sha256sum </tmp/bloodbox-e2e)" "$("$BLOODBOX_CLI" cp "$cli:/work/copy" - | sha256sum)"
+  "$BLOODBOX_CLI" rm "$cli"
+  check "and deletes" 404 "$(status GET "/sandboxes/$cli")"
+fi
 
 reach() { run "$1" "curl -s -m 5 -o /dev/null $2 && echo reached || echo blocked" | head -1; }
 check "a sandbox can reach the internet" reached "$(reach "$first" https://example.com)"

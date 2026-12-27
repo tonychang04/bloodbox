@@ -1,0 +1,133 @@
+# Run bloodbox on your own server
+
+This sets up the Rust server with Firecracker microVMs. It takes about 15 minutes.
+
+## What you need
+
+- A Debian or Ubuntu server that you control, x86_64 or arm64
+- KVM: `ls /dev/kvm` must find it. Dedicated servers usually have it. A cloud VM needs nested
+  virtualization, which some providers don't offer.
+- At least 4 CPUs, 8 GB of memory and 30 GB of free disk
+- A domain name, if you want to reach it from other machines
+
+Use a server that does nothing else important. bloodbox is an experiment.
+
+## Install
+
+```sh
+sudo apt update
+sudo apt install -y build-essential curl docker.io e2fsprogs git iptables musl-tools nftables openssl util-linux
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+
+git clone https://github.com/tonychang04/bloodbox && cd bloodbox/rust
+cargo build --release -p bloodbox
+rustup target add "$(uname -m)-unknown-linux-musl"
+cargo build --release -p bloodbox-agent --target "$(uname -m)-unknown-linux-musl"
+sudo ../deploy/install.sh
+```
+
+Docker is only used to build sandbox images. The installer checks the checksums of everything it
+downloads, creates a `bloodbox` user, and starts two services: `bloodbox-network` and `bloodbox`.
+
+Try it:
+
+```sh
+export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+id=$(bloodbox create --name hello)
+bloodbox exec "$id" python3 -c 'print(6 * 7)'
+bloodbox rm "$id"
+```
+
+## Open it to other machines
+
+bloodbox only listens on `127.0.0.1`, so nothing outside can reach it yet.
+
+- **Just for you:** use an SSH tunnel, `ssh -L 8080:127.0.0.1:8080 your-server`, and open
+  <http://127.0.0.1:8080>.
+- **With a domain:** put [Caddy](https://caddyserver.com/docs/install) in front. It gets a TLS
+  certificate by itself. Point your domain at the server, open ports 80 and 443, and use this as
+  `/etc/caddy/Caddyfile`:
+
+  ```
+  sandboxes.example.com {
+    reverse_proxy 127.0.0.1:8080
+  }
+  ```
+
+Never forward port 8080 directly. The API key would cross the internet unencrypted.
+
+## Settings
+
+Change `/etc/bloodbox/bloodbox.env`, then run
+`sudo systemctl restart bloodbox-network bloodbox`. **A restart stops all running sandboxes.**
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BLOODBOX_API_KEY` | made by the installer | The admin key, at least 32 characters |
+| `BLOODBOX_MAX_SANDBOXES` | 5 | Sandboxes at once |
+| `BLOODBOX_CPUS` | all | CPUs to sell to sandboxes |
+| `BLOODBOX_MEMORY_MB` | all | Memory to sell to sandboxes |
+| `BLOODBOX_CPU_OVERSELL` | 4 | How many times each CPU is sold |
+| `BLOODBOX_MEMORY_OVERSELL` | 1.5 | How many times the memory is sold. 1 turns overselling off. |
+| `BLOODBOX_MIN_FREE_MEMORY_MB` | 512 | New sandboxes are refused below this much free memory |
+| `BLOODBOX_PORT` | 8080 | The port on `127.0.0.1` |
+| `BLOODBOX_BACKEND` | `fake` | `firecracker`, `docker` or `fake`. The installer sets `firecracker`. |
+| `BLOODBOX_DATA` | `/var/lib/bloodbox` | The kernel, images and disks |
+| `BLOODBOX_DB` | `bloodbox.db` | The database file |
+| `BLOODBOX_AGENT` | `/usr/local/bin/bloodbox-agent` | The agent binary, for the Docker backend |
+
+### Choosing how much to oversell
+
+A microVM only takes memory when something inside uses it, so idle sandboxes cost much less than
+they were promised. With 16 GB and a ratio of 1.5, bloodbox promises up to 24 GB.
+
+- **CPU** is safe to oversell. When everyone is busy, sandboxes just run slower.
+- **Memory** is not. If sandboxes really use more than the server has, Linux stops one of them. It
+  becomes `failed` and its files are lost. The server itself is protected.
+- **Disk** isn't limited by a setting. Each sandbox can grow to 4 GB, so keep
+  `4 GB x BLOODBOX_MAX_SANDBOXES` free.
+
+Start with the defaults, watch `free -m` while your real work runs, and raise the ratio slowly.
+
+## Look after it
+
+| Task | Command |
+|---|---|
+| See what's happening | `journalctl -u bloodbox -f` |
+| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh` |
+| Change the API key | Edit `/etc/bloodbox/bloodbox.env`, then restart |
+| Back up | Copy `/etc/bloodbox/bloodbox.env`. Sandboxes are temporary and aren't backed up. |
+
+To remove bloodbox and **all its sandboxes and images**:
+
+```sh
+sudo systemctl disable --now bloodbox bloodbox-network
+sudo nft delete table inet bloodbox
+sudo rm -r /etc/bloodbox /var/lib/bloodbox /usr/local/lib/bloodbox
+sudo rm /usr/local/bin/bloodbox /usr/local/bin/firecracker /etc/systemd/system/bloodbox*.service \
+  /etc/udev/rules.d/99-bloodbox-kvm.rules
+sudo userdel bloodbox
+```
+
+Restart the server afterwards to remove the network devices.
+
+## If something goes wrong
+
+| Problem | What to do |
+|---|---|
+| `/dev/kvm is missing` | Turn on virtualization in the BIOS, or nested virtualization at your cloud provider |
+| `the VM stopped while booting` | The message ends with the VM's last output. Check that there's free memory and disk. |
+| `the server doesn't have enough free memory left` | Delete sandboxes, or lower `BLOODBOX_MIN_FREE_MEMORY_MB` |
+| Sandboxes have no internet | `systemctl status bloodbox-network`, and check that no other firewall blocks forwarded traffic |
+
+## Without KVM
+
+On a Linux machine with Docker, you can run sandboxes as containers. They share the machine's
+kernel and can reach its network, so **don't use this for code you don't trust**.
+
+```sh
+deploy/build-image.sh default images/default
+export BLOODBOX_API_KEY=$(openssl rand -hex 32) BLOODBOX_BACKEND=docker
+export BLOODBOX_AGENT=$PWD/rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
+rust/target/release/bloodbox
+```

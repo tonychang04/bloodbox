@@ -1,0 +1,326 @@
+//! The command-line client for a bloodbox server.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use ureq::http::{Request, Response};
+use ureq::{Agent, Body};
+
+use crate::sandboxes::CommandResult;
+use crate::store::Sandbox;
+
+/// Longer than the longest command a server runs.
+const TIMEOUT: Duration = Duration::from_mins(11);
+const MAX_ANSWER_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Run the server (this is the default)
+    Serve,
+    /// Create a sandbox and print its ID
+    Create(Create),
+    /// List sandboxes
+    Ls,
+    /// Run a command in a sandbox and exit with its exit code
+    Exec(Exec),
+    /// Copy a file. One side is a path in a sandbox, like `ID:/work/file`
+    Cp { from: String, to: String },
+    /// Give a sandbox more time
+    Extend { id: String, minutes: u32 },
+    /// Delete sandboxes
+    Rm {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct Create {
+    #[arg(long, default_value = "")]
+    name: String,
+    #[arg(long, default_value = "default")]
+    image: String,
+    #[arg(long, default_value_t = 1)]
+    cpus: u32,
+    /// Memory in MB
+    #[arg(long, default_value_t = 512)]
+    memory: u32,
+    /// Minutes until the sandbox is deleted
+    #[arg(long, default_value_t = 30)]
+    minutes: u32,
+    /// Start without internet access
+    #[arg(long)]
+    no_internet: bool,
+}
+
+#[derive(Args)]
+pub struct Exec {
+    id: String,
+    /// Set an environment variable, like NAME=value
+    #[arg(short, long, value_parser = parse_env)]
+    env: Vec<(String, String)>,
+    /// The folder to run in
+    #[arg(short, long)]
+    cwd: Option<String>,
+    /// Seconds until the command is stopped
+    #[arg(short, long, default_value_t = 60)]
+    timeout: u32,
+    /// The command. Several words are run as they are; a single one can be a whole shell script
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+fn parse_env(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("use NAME=value")?;
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+type Result<T, E = String> = std::result::Result<T, E>;
+
+struct Client {
+    agent: Agent,
+    url: String,
+    key: String,
+}
+
+impl Client {
+    fn from_env() -> Result<Self> {
+        let url = env::var("BLOODBOX_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+        let key = env::var("BLOODBOX_API_KEY")
+            .map_err(|_| "set BLOODBOX_API_KEY to your server's key")?;
+        let config = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(TIMEOUT))
+            // A redirect could send files or commands somewhere else.
+            .max_redirects(0)
+            .build();
+        Ok(Self {
+            agent: config.into(),
+            url: url.trim_end_matches('/').to_owned(),
+            key,
+        })
+    }
+
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+        #[derive(Deserialize)]
+        struct Problem {
+            message: String,
+        }
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}/v1/sandboxes{path}", self.url))
+            .header("Authorization", format!("Bearer {}", self.key))
+            .body(body)
+            .map_err(|error| format!("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid: {error}"))?;
+        let mut response: Response<Body> = self
+            .agent
+            .run(request)
+            .map_err(|error| format!("could not reach {}: {error}", self.url))?;
+        let status = response.status();
+        let answer = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_ANSWER_BYTES)
+            .read_to_vec()
+            .map_err(|error| format!("could not read the answer: {error}"))?;
+        if status.is_success() {
+            return Ok(answer);
+        }
+        let problem = serde_json::from_slice::<Problem>(&answer);
+        Err(problem.map_or_else(
+            |_| format!("the server answered {status}"),
+            |found| found.message,
+        ))
+    }
+
+    fn json<T: DeserializeOwned>(&self, method: &str, path: &str, body: &Value) -> Result<T> {
+        let body = if body.is_null() {
+            Vec::new()
+        } else {
+            body.to_string().into_bytes()
+        };
+        let answer = self.send(method, path, &body)?;
+        serde_json::from_slice(&answer).map_err(|error| format!("unexpected answer: {error}"))
+    }
+}
+
+/// Runs a client command. `Serve` isn't one.
+#[must_use]
+pub fn run(command: Command) -> ExitCode {
+    match try_run(command) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("bloodbox: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn try_run(command: Command) -> Result<ExitCode> {
+    let client = Client::from_env()?;
+    match command {
+        Command::Serve => return Err("serve isn't a client command".into()),
+        Command::Create(new) => {
+            let body = json!({
+                "name": new.name,
+                "image": new.image,
+                "cpus": new.cpus,
+                "memory_mb": new.memory,
+                "timeout_minutes": new.minutes,
+                "internet": !new.no_internet,
+            });
+            let made: Sandbox = client.json("POST", "", &body)?;
+            println!("{}", made.id);
+        }
+        Command::Ls => {
+            let all: Vec<Sandbox> = client.json("GET", "", &Value::Null)?;
+            println!(
+                "{:<32}  {:<16}  {:<8}  {:>4}  {:>6}  EXPIRES",
+                "ID", "NAME", "STATE", "CPUS", "MB"
+            );
+            for found in all {
+                let Sandbox {
+                    id,
+                    name,
+                    state,
+                    cpus,
+                    memory_mb,
+                    expires_at,
+                    ..
+                } = found;
+                println!(
+                    "{id:<32}  {name:<16}  {:<8}  {cpus:>4}  {memory_mb:>6}  {expires_at}",
+                    state.as_str()
+                );
+            }
+        }
+        Command::Exec(exec) => return run_command(&client, exec),
+        Command::Cp { from, to } => copy(&client, &from, &to)?,
+        Command::Extend { id, minutes } => {
+            let body = json!({ "timeout_minutes": minutes });
+            let found: Sandbox = client.json("POST", &format!("/{}/extend", encode(&id)), &body)?;
+            println!("{}", found.expires_at);
+        }
+        Command::Rm { ids } => {
+            for id in ids {
+                client.send("DELETE", &format!("/{}", encode(&id)), &[])?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
+    let command = match exec.command.as_slice() {
+        [script] => script.clone(),
+        words => words
+            .iter()
+            .map(|word| quote(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let body = json!({
+        "command": command,
+        "env": exec.env.into_iter().collect::<BTreeMap<_, _>>(),
+        "cwd": exec.cwd,
+        "timeout_seconds": exec.timeout,
+    });
+    let path = format!("/{}/exec", encode(&exec.id));
+    let result: CommandResult = client.json("POST", &path, &body)?;
+    print!("{}", result.stdout);
+    eprint!("{}", result.stderr);
+    if result.truncated {
+        eprintln!("bloodbox: some output was cut off");
+    }
+    if result.timed_out {
+        eprintln!(
+            "bloodbox: the command was stopped after {} seconds",
+            exec.timeout
+        );
+        return Ok(ExitCode::from(124)); // Like timeout(1).
+    }
+    let code = result.exit_code.and_then(|code| u8::try_from(code).ok());
+    Ok(code.map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
+    match (remote(from), remote(to)) {
+        (Some(from), None) => {
+            let body = client.send("GET", &from, &[])?;
+            if to == "-" {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&body).map_err(|error| error.to_string())
+            } else {
+                fs::write(to, body).map_err(|error| format!("{to}: {error}"))
+            }
+        }
+        (None, Some(to)) => {
+            let body = if from == "-" {
+                let mut stdin = io::stdin().lock();
+                if stdin.is_terminal() {
+                    return Err("there is nothing on stdin".into());
+                }
+                let mut body = Vec::new();
+                stdin.read_to_end(&mut body).map(|_| body)
+            } else {
+                fs::read(from)
+            };
+            let body = body.map_err(|error| format!("{from}: {error}"))?;
+            client.send("PUT", &to, &body).map(drop)
+        }
+        _ => Err("one side must be a path in a sandbox, like ID:/work/file".into()),
+    }
+}
+
+/// Turns `ID:/path` into its API path. Returns `None` for local paths.
+fn remote(text: &str) -> Option<String> {
+    let (id, path) = text.split_once(":/")?;
+    let is_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_id.then(|| format!("/{id}/files?path={}", encode(&format!("/{path}"))))
+}
+
+/// Percent-encodes everything that isn't always safe in a URL.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// Quotes a word for `/bin/sh`.
+fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_paths_are_recognized_and_encoded() {
+        assert_eq!(
+            remote("abc:/work/a b&c").as_deref(),
+            Some("/abc/files?path=%2Fwork%2Fa%20b%26c")
+        );
+        for local in ["/work/file", "file", "./a:/b", ":/a", "abc:relative"] {
+            assert_eq!(remote(local), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn words_survive_the_shell() {
+        assert_eq!(quote("it's $HOME"), r"'it'\''s $HOME'");
+    }
+}

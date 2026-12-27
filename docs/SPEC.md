@@ -1,180 +1,108 @@
-# Bloodbox v0.1 spec
+# Bloodbox v0.1 design
 
-Status: accepted on 2026-12-27. This is a proof of concept, not a production service.
+This is a proof of concept, not a production service. It describes the Rust version. The Blood version
+has the first part of the API (create, list, get and delete) with a fake backend.
 
-This describes what v0.1 will do. [Delivery](#9-delivery) shows which PR adds each part.
+## Goal
 
-## 1. Goal
+A small open source sandbox that you host yourself. An AI agent or a person gets a private Linux
+microVM, runs code in it, and deletes it.
 
-A small open source sandbox that you host yourself. An AI agent or a person gets a private
-Linux microVM, runs code in it, and deletes it.
+The project also tests two things: how Blood compares with Rust for the same system, and what seven AI
+code reviewers catch, miss or get wrong on the same pull requests.
 
-The project also tests two things:
-
-- how Blood compares with Rust for the same system
-- what seven AI code reviewers catch, miss or get wrong on the same PRs
-
-## 2. Decisions
+## Decisions
 
 | Question | Decision |
 |---|---|
-| Language | The same system twice: in Blood (`blood/`) and in Rust (`rust/`). `scripts/contract.sh` checks that both behave the same. |
-| Host | One separate Linux server with KVM. It holds all the microVMs. |
-| Internet in sandboxes | On, with the limits in [Network](#6-network) |
+| Host | One Linux server with KVM |
+| Isolation | One Firecracker microVM per sandbox. Docker containers are for development only. |
 | Users | One admin with one API key |
-| Website | A public landing page and a private control panel |
-| Isolation | One Firecracker microVM per sandbox |
+| Website | A public landing page and a private control panel, made on the server with no JavaScript |
+| Internet in sandboxes | On by default, with limits |
+| Languages | Everything we write is Rust, except the Blood version. Firecracker and Linux are used as they are. |
 
-If Blood can't do something we need, we write down the gap. We don't quietly call Rust from the Blood
-version.
-
-**Not written by us:** Firecracker, the Linux kernel, the base image's packages, SQLite's query
-language, and small setup and CI files. The Blood version uses Blood's own SQLite engine, `bsqlite`.
-
-## 3. Architecture
-
-```
-Browser / CLI / agent
-        | HTTP + API key
-+-------v-------- Linux server with KVM -------------+
-| Control plane + website --> SQLite file            |
-|        | private Unix socket                       |
-| Orchestrator --> Firecracker --> microVM 1..5      |
-|                                   `- guest agent   |
-+----------------------------------------------------+
-```
+## Parts
 
 | Part | Job |
 |---|---|
-| Control plane | API, key check, limits and sandbox records |
-| Website | Landing page and control panel. HTML is made on the server, with no JavaScript. |
-| Orchestrator | Starts, stops and cleans up microVMs. The only part that can touch KVM or the network setup. |
-| Guest agent | Runs commands and handles files inside each microVM, over vsock |
-| CLI | The same actions as the API, from a terminal |
+| Server (`rust/server`) | API, website, key check, limits, records, and starting and stopping sandboxes |
+| Backends (`firecracker.rs`, `docker.rs`) | Run the sandboxes. Five functions each. |
+| Agent (`rust/agent`) | Runs commands and handles files inside each sandbox |
+| Network script (`deploy/network.sh`) | Sets up network devices and firewall rules as root, once per boot |
 
-The control plane and orchestrator are separate processes. The one that faces the web can't
-control VMs directly. The control plane reaches the orchestrator through an interface (a `service` in
-Blood, a trait in Rust), so tests can replace it with a fake.
+**One server process, without root.** An earlier plan had a separate process with root access for the
+VMs. Setting up the network once at boot made that unnecessary, so nothing that faces the web has root.
 
-## 4. API
+**One agent for all backends.** The server sends the agent one request per connection: over vsock to a
+microVM, or through `docker exec` to a container. The agent's answers aren't trusted, and their size is
+limited.
 
-Every route except `/healthz` and the landing page needs `Authorization: Bearer <key>`. The
-control panel signs in with the same key and gets a signed session cookie.
-
-| Action | Route | Success |
-|---|---|---|
-| Health | `GET /healthz` | 200 |
-| Create | `POST /v1/sandboxes` | 201 |
-| List | `GET /v1/sandboxes` | 200 |
-| Get | `GET /v1/sandboxes/{id}` | 200 |
-| Delete | `DELETE /v1/sandboxes/{id}` | 204, also if it's already gone |
-| Run a command | `POST /v1/sandboxes/{id}/exec` | 200 with stdout, stderr and exit code |
-| Read a file | `GET /v1/sandboxes/{id}/files?path=...` | 200 |
-| Write a file | `PUT /v1/sandboxes/{id}/files?path=...` | 204 |
-
-Create takes an optional `name` (1 to 40 lowercase letters, digits or hyphens; an empty name counts
-as no name) and an optional `timeout_minutes`.
-
-Errors are JSON with a stable code and a readable message:
-
-| Status | When |
-|---|---|
-| 400 | The request is invalid |
-| 401 | The key is missing or wrong |
-| 404 | The sandbox doesn't exist |
-| 409 | The sandbox limit is reached, or the sandbox isn't in the right state |
-| 502 | The orchestrator failed |
-
-### States
+## States
 
 `starting -> running -> stopping -> deleted`
 
-A sandbox that can't start becomes `failed`. The record is saved as `starting` before the VM
-starts, so a crash can't leave a VM that nobody knows about. Deleting removes the record. A sandbox
-that is still `starting` can't be deleted yet (409). When the server starts, it marks sandboxes left in
-`starting` by a crash as `failed`, so they can be deleted.
+A sandbox that can't start, or that crashes, becomes `failed` and keeps its reason.
 
-## 5. Limits
+- The record is saved before the VM starts, so a crash can't leave a VM that nobody knows about.
+- A sandbox that is starting can't be deleted. Otherwise its VM could be lost.
+- Creates and deletes finish even if the client disconnects or the server is asked to stop.
+- If a delete fails, the record stays `stopping` and deletion is tried again.
+
+**Clean-up** runs at startup and every 15 seconds. It compares the records with the VMs that are really
+running, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes. Restarting
+the server stops all microVMs.
+
+## Limits
 
 | Limit | Default | Maximum |
 |---|---|---|
-| Sandboxes at once | 5 | 5 |
-| CPU per sandbox | 1 | 1 |
-| Memory per sandbox | 512 MB | 512 MB |
-| Disk per sandbox | 1 GB | 1 GB |
+| Sandboxes at once | 5 | Set by the admin |
+| CPUs per sandbox | 1 | 8 |
+| Memory per sandbox | 512 MB | 16 GB |
+| Disk per sandbox | 4 GB | Set when the image is built |
 | Lifetime | 30 minutes | 24 hours |
 | Command time | 60 seconds | 10 minutes |
 | Command output | 1 MB each for stdout and stderr | Same |
 | File size | 5 MB | 5 MB |
 
-The server needs at least 4 CPUs, 8 GB of memory and 20 GB of free disk.
+### Overselling
 
-## 6. Network
+The server promises more CPU and memory than it has, because most sandboxes are idle most of the time.
+A new sandbox has to pass two checks:
 
-Sandboxes can reach the internet, so `pip install` and `git clone` work. Because they run
-untrusted code:
+1. **Promises:** the CPUs and memory of all sandboxes that haven't failed, plus the new one, stay within
+   the server's total times a ratio (4 for CPU, 1.5 for memory). This check and the insert are one
+   transaction, so parallel requests can't pass it together.
+2. **Reality:** the server really has at least 512 MB of free memory.
 
-- Each microVM has its own network interface. Sandboxes can't reach each other.
-- They can't reach the server itself, private address ranges or cloud metadata addresses such as
-  `169.254.169.254`.
-- Outgoing email (port 25) is blocked.
-- Bandwidth and new connections are limited per sandbox.
-- Nothing on the internet can connect in to a sandbox.
+If memory still runs out, Linux stops a sandbox before it stops the server.
 
-## 7. Security
+## Network
 
-- The API key comes from an environment variable. It is at least 32 characters, is compared in
-  constant time and is never logged.
-- The server won't start without a key.
-- The control plane listens on `127.0.0.1` only. Caddy or nginx handles TLS in front of it,
-  because Blood's own TLS is unaudited.
-- Firecracker runs through its jailer, as its own user.
+- Each microVM has its own network device. Sandboxes can't reach each other or the server.
+- Private address ranges and cloud metadata addresses are blocked.
+- Email ports (25, 465 and 587) are blocked.
+- Bandwidth is limited per sandbox, and new connections are limited for all sandboxes together.
+- Nothing can connect in to a sandbox.
+
+## Security
+
+- The API key has at least 32 characters, is compared in constant time and is never logged. The server
+  doesn't start without one.
+- The server listens on `127.0.0.1` only. Caddy or nginx handles TLS in front of it.
 - Commands run as a normal user inside the microVM.
-- Control panel forms are protected against cross-site requests.
+- Signing in to the control panel sets a random session cookie that scripts can't read. Forms from other
+  websites are refused.
 
-Blood is early pre-alpha and its ownership checker has known gaps. Don't use bloodbox for anything
-that matters.
+**Known gaps**
 
-## 8. Failures
+- Firecracker's jailer isn't used, because it needs root. The systemd service and Firecracker's own system
+  call filter limit each VM process instead, but all of them run as the same user.
+- Docker sandboxes share the server's kernel and can reach its network.
+- There's one key for everything, and no limit on sign-in attempts. The key is too long to guess.
 
-| Failure | What happens |
-|---|---|
-| A VM won't start | The sandbox becomes `failed` and its files are removed |
-| A delete fails | The record stays, and deleting again is safe |
-| The server restarts | The orchestrator compares records with running VMs and removes leftovers |
-| A sandbox expires | It is deleted like any other |
-| Disk or memory is full | New sandboxes are refused with a clear error |
+## Not in v0.1
 
-## 9. Delivery
-
-| PR | Contents |
-|---|---|
-| 1 | This spec, the create, list, get and delete API, SQLite, a fake orchestrator, tests and CI |
-| 2 | Landing page, control panel and CLI |
-| 3 | Server setup, orchestrator, Firecracker and network rules |
-| 4 | Guest agent: commands and files |
-| 5 | Expiry, cleanup after a restart and a security pass |
-
-A person merges each PR. Each one gets a short comparison of what every reviewer caught, missed or
-got wrong.
-
-## 10. Testing
-
-- Every API action has success and failure tests that use the fake orchestrator.
-- CI checks, tests and builds every PR.
-- From PR 4, one test on the real server creates a sandbox, runs Python, reads a file back, deletes
-  the sandbox and checks that no VM, disk or network interface is left.
-
-## 11. Not in v0.1
-
-Billing, user accounts, more than one server, snapshots, GPUs, custom images, a live terminal and
-incoming connections to sandboxes.
-
-## 12. Open risks
-
-| Risk | How we find out |
-|---|---|
-| Blood may not be able to call Firecracker over a Unix socket | A small test at the start of PR 3 |
-| Blood may not support vsock without calling C functions | A small test at the start of PR 4 |
-| Blood changes almost daily | We pin version 0.0.25 and upgrade on purpose |
-| No server has been chosen | Needed before PR 3 |
+Billing, user accounts, more than one server, snapshots, GPUs, a live terminal and incoming connections
+to sandboxes.
