@@ -516,11 +516,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             orchestrator,
             ..
         } = &*self.0;
-        // The order matters. A sandbox that was running before `alive` was listed must be in it, and
-        // every VM in it must have a record afterwards.
+        // The order matters: a sandbox that was running before the VMs were listed must be in the list.
         let before = store.list().await?;
-        let alive: HashSet<_> = orchestrator.list().await?.into_iter().collect();
-        let after = store.list().await?;
+        let alive = orchestrator.list().await?;
 
         for sandbox in before {
             let id = sandbox.id;
@@ -541,13 +539,13 @@ impl<O: Orchestrator> Sandboxes<O> {
             }
         }
         for id in &alive {
-            let state = after
-                .iter()
-                .find(|found| found.id == *id)
-                .map(|found| found.state);
-            if matches!(state, None | Some(State::Starting | State::Failed))
-                && let Some(_busy) = self.mark_busy(id)
-            {
+            let Some(_busy) = self.mark_busy(id) else {
+                continue;
+            };
+            // Read it now that nothing else can start or stop it. An older answer could be from before
+            // the sandbox finished starting.
+            let state = store.get(id.clone()).await?.map(|found| found.state);
+            if matches!(state, None | Some(State::Starting | State::Failed)) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");

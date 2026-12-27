@@ -15,5 +15,7 @@ ip link set lo up 2>/dev/null
 export HOME=/home/sandbox USER=sandbox
 # The ENV and WORKDIR of the Dockerfile.
 . /etc/bloodbox-env
+# The image's own PATH may not have the tools below.
+PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
   /usr/local/bin/bloodbox-agent --vsock

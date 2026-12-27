@@ -104,6 +104,11 @@ impl FakeOrchestrator {
                 (Response::Written, Vec::new())
             }
             Request::ListFiles { path } => {
+                if files.contains_key(&path) {
+                    let message = "not a folder".to_owned();
+                    let kind = ErrorKind::Invalid;
+                    return (Response::Error { kind, message }, Vec::new());
+                }
                 let folder = format!("{}/", path.trim_end_matches('/'));
                 // The same folder can hold many files, so a map lists it once.
                 let entries: BTreeMap<_, _> = files
