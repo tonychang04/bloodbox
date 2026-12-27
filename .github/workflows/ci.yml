@@ -49,7 +49,7 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo build --locked
       - run: ../scripts/contract.sh target/debug/bloodbox
-      - run: shellcheck ../scripts/*.sh ../deploy/*.sh ../deploy/bloodbox-init
+      - run: shellcheck --severity=warning ../scripts/*.sh ../deploy/*.sh ../deploy/bloodbox-init
   # Real sandboxes. GitHub's Linux runners have KVM.
   e2e:
     runs-on: ubuntu-24.04

@@ -27,7 +27,7 @@ pub struct Docker {
 }
 
 impl Docker {
-    /// The database tells servers apart.
+    /// The real path of the database tells servers apart.
     ///
     /// # Errors
     /// Fails if Docker isn't running or the agent is missing.
@@ -40,11 +40,9 @@ impl Docker {
             let option = "com.docker.network.bridge.enable_icc=false";
             docker(&["network", "create", "--opt", option, NETWORK]).await?;
         }
-        let database = std::path::absolute(db_path)
-            .map_err(|error| VmError(format!("database path: {error}")))?;
         Ok(Self {
             agent_path,
-            label: format!("bloodbox={}", database.display()),
+            label: format!("bloodbox={}", db_path.display()),
         })
     }
 }
@@ -93,7 +91,12 @@ impl Orchestrator for Docker {
             "infinity",
         ])
         .await;
-        if let Err(error) = started {
+        let ready = match started {
+            // The container could have stopped already, or not be able to run the agent.
+            Ok(_) => docker(&["exec", &name, AGENT, "--check"]).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ready {
             // Docker keeps a container that it created but could not start.
             self.stop(&spec.id).await?;
             return Err(error);

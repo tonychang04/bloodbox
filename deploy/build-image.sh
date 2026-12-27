@@ -7,8 +7,9 @@
 # DISK_MB sets the disk size of each Firecracker sandbox (default 4096).
 set -euo pipefail
 
-name=${1:?usage: build-image.sh NAME FOLDER [AGENT OUT]}
-folder=${2:?usage: build-image.sh NAME FOLDER [AGENT OUT]}
+[ $# = 2 ] || [ $# = 4 ] || { echo "usage: build-image.sh NAME FOLDER [AGENT OUT]" >&2; exit 1; }
+name=$1
+folder=$2
 here=$(cd "$(dirname "$0")" && pwd)
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "NAME must be lowercase letters, digits and hyphens" >&2; exit 1; }
 
@@ -24,12 +25,25 @@ trap '[ -z "$container" ] || docker rm --force "$container" >/dev/null; rm -rf "
 mkdir "$work/root"
 container=$(docker create "bloodbox:$name")
 docker export "$container" | tar -x --numeric-owner -C "$work/root"
+for tool in cat hostname ip ln mkdir mount mountpoint setpriv sh tini; do
+  # Links in the image can point to paths that only exist inside it, so don't follow them.
+  find "$work"/root/{bin,sbin,usr/bin,usr/sbin}/ -maxdepth 1 -name "$tool" 2>/dev/null | grep -q . ||
+    { echo "the image needs $tool. Start from bloodbox:default to get everything." >&2; exit 1; }
+done
 install -D -m 755 "$agent" "$work/root/usr/local/bin/bloodbox-agent"
 install -D -m 755 "$here/bloodbox-init" "$work/root/usr/local/sbin/bloodbox-init"
 # Docker manages these files itself, so an exported image has empty ones.
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' >"$work/root/etc/resolv.conf"
 printf '127.0.0.1 localhost sandbox\n' >"$work/root/etc/hosts"
 echo sandbox >"$work/root/etc/hostname"
+
+# Keep the Dockerfile's ENV and WORKDIR. The init script reads this file.
+{
+  docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "bloodbox:$name" |
+    sed -n "/^[A-Za-z_][A-Za-z0-9_]*=/{s/'/'\\\\''/g;s/=/='/;s/^/export /;s/\$/'/;p;}"
+  workdir=$(docker image inspect --format '{{.Config.WorkingDir}}' "bloodbox:$name")
+  printf "cd '%s'\n" "$(sed "s/'/'\\\\''/g" <<<"${workdir:-/}")"
+} >"$work/root/etc/bloodbox-env"
 
 truncate -s "${DISK_MB:-4096}M" "$work/disk.ext4"
 mkfs.ext4 -q -F -m 0 -d "$work/root" "$work/disk.ext4"

@@ -367,7 +367,7 @@ impl Store {
         .await
     }
 
-    /// Returns `None` if the sandbox isn't running.
+    /// Never makes a sandbox expire sooner. Returns `None` if it isn't running.
     ///
     /// # Errors
     /// Fails if the database does.
@@ -378,7 +378,9 @@ impl Store {
     ) -> Result<Option<Sandbox>, StoreError> {
         self.run(move |db| {
             db.query_row(
-                "UPDATE sandboxes SET expires_at = ?2 WHERE id = ?1 AND state = ?3 RETURNING *",
+                "UPDATE sandboxes SET expires_at =
+                 CASE WHEN expires_at = '' THEN '' ELSE max(expires_at, ?2) END
+                 WHERE id = ?1 AND state = ?3 RETURNING *",
                 params![id, expires_at, State::Running],
                 Sandbox::from_row,
             )

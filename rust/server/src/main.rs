@@ -30,13 +30,16 @@ async fn main() -> ExitCode {
 }
 
 async fn start() -> Result<(), Box<dyn Error>> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     let port = config.port;
     // Take the port first. If another copy is running, this fails before touching its sandboxes.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|error| format!("could not listen on port {port}: {error}"))?;
     // Another copy could use another port, so the database and the VMs need their own locks.
+    // They use the real path, because a link could lead to the same database.
+    config.db_path = real_path(&config.db_path)
+        .map_err(|error| format!("{}: {error}", config.db_path.display()))?;
     let _database = lock(&with_suffix(&config.db_path, ".lock"))?;
     match config.backend.as_str() {
         "firecracker" => {
@@ -78,6 +81,12 @@ fn lock(path: &Path) -> Result<File, String> {
         )),
         Err(TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
     }
+}
+
+/// Creates the file if it doesn't exist yet. `SQLite` accepts an empty file as a new database.
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    File::options().create(true).append(true).open(path)?;
+    path.canonicalize()
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
