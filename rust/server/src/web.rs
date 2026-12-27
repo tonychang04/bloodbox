@@ -49,6 +49,9 @@ impl FromStr for PublicUrl {
         let problem = "must look like https://sandboxes.example.com";
         let (scheme, host) = url.split_once("://").ok_or(problem)?;
         let host = host.trim_end_matches('/').to_ascii_lowercase();
+        // Browsers leave out the usual port.
+        let usual_port = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(usual_port).unwrap_or(&host).to_owned();
         let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b".-:".contains(&byte);
         if !matches!(scheme, "http" | "https") || host.is_empty() || !host.bytes().all(allowed) {
             return Err(problem);
@@ -713,6 +716,14 @@ mod tests {
         }
         assert!(hosts.uses_https("box.example.com"));
         assert!(!hosts.uses_https("127.0.0.1:8080"));
+        for (url, host) in [
+            ("https://box.test:443", "box.test"),
+            ("http://box.test:80", "box.test"),
+            ("https://box.test:8443", "box.test:8443"),
+        ] {
+            let parsed = url.parse::<PublicUrl>().map(|url| url.host);
+            assert_eq!(parsed.as_deref(), Ok(host));
+        }
         for bad in [
             "box.example.com",
             "ftp://box",

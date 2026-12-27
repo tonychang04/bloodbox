@@ -41,7 +41,8 @@ impl Config {
                 url.parse()
                     .map_err(|error| format!("BLOODBOX_PUBLIC_URL: {error}"))?,
             ),
-            Err(_) => None,
+            Err(env::VarError::NotPresent) => None,
+            Err(error) => return Err(format!("BLOODBOX_PUBLIC_URL: {error}")),
         };
         let cpus = setting("BLOODBOX_CPUS", host_cpus)?;
         let memory_mb = setting("BLOODBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;

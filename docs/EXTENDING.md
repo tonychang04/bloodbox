@@ -46,13 +46,14 @@ Then add its name to the `match` in [`main.rs`](../rust/server/src/main.rs). Lim
 expiry, clean-up, commands, files, the API and the website work without changes.
 [`docker.rs`](../rust/server/src/docker.rs) is a short example.
 
-Test it on a running server that has room for three sandboxes and none yet:
+`scripts/e2e.sh` tests a running server that has room for three sandboxes and none yet:
 
 ```sh
 BLOODBOX_API_KEY=... scripts/e2e.sh docker
 ```
 
-The `docker` checks work for any backend, except the last one, which looks for leftover containers.
+For a new backend, start from the `docker` checks. Two of them only fit Docker: the number of CPUs, and
+leftover containers at the end.
 
 ## Add something a sandbox can do
 
