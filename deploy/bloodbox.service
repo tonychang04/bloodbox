@@ -1,0 +1,42 @@
+[Unit]
+Description=bloodbox server
+Requires=bloodbox-network.service
+After=bloodbox-network.service
+
+[Service]
+User=bloodbox
+Group=bloodbox
+SupplementaryGroups=kvm
+EnvironmentFile=/etc/bloodbox/bloodbox.env
+WorkingDirectory=/var/lib/bloodbox
+ExecStart=/usr/local/bin/bloodbox
+Restart=on-failure
+RestartSec=2
+# Running creates and deletes finish before the server stops.
+TimeoutStopSec=90
+KillMode=mixed
+
+# If memory runs out, Linux stops a sandbox first (see OOM_SCORE in firecracker.rs).
+OOMScoreAdjust=-500
+OOMPolicy=continue
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bloodbox
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

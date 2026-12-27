@@ -8,7 +8,7 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Value
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_SANDBOXES: u32 = 5;
+use crate::sandboxes::Limits;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
     id TEXT PRIMARY KEY,
@@ -17,6 +17,15 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
     reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 )";
+
+/// Each step runs once. `user_version` counts the steps a database already has.
+const MIGRATIONS: [&str; 1] = ["
+    ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default';
+    ALTER TABLE sandboxes ADD COLUMN cpus INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE sandboxes ADD COLUMN memory_mb INTEGER NOT NULL DEFAULT 512;
+    ALTER TABLE sandboxes ADD COLUMN internet INTEGER NOT NULL DEFAULT 1;
+"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,7 +37,8 @@ pub enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
@@ -63,6 +73,12 @@ pub struct Sandbox {
     pub state: State,
     pub reason: String,
     pub created_at: String,
+    /// When the sandbox is deleted. Empty means never.
+    pub expires_at: String,
+    pub image: String,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    pub internet: bool,
 }
 
 impl Sandbox {
@@ -73,6 +89,11 @@ impl Sandbox {
             state: row.get("state")?,
             reason: row.get("reason")?,
             created_at: row.get("created_at")?,
+            expires_at: row.get("expires_at")?,
+            image: row.get("image")?,
+            cpus: row.get("cpus")?,
+            memory_mb: row.get("memory_mb")?,
+            internet: row.get("internet")?,
         })
     }
 }
@@ -83,6 +104,40 @@ pub enum BeginStop {
     Stopping,
     StillStarting,
     Missing,
+}
+
+/// What happened when a create asked for a place on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Insert {
+    Added,
+    TooMany,
+    NoCpus,
+    NoMemory,
+}
+
+/// What existing sandboxes were promised. Failed ones have no VM, so they only use a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub sandboxes: u32,
+    pub cpus: u32,
+    pub memory_mb: u32,
+}
+
+impl Usage {
+    fn query(db: &Connection) -> rusqlite::Result<Self> {
+        db.query_row(
+            "SELECT count(*), coalesce(sum(cpus) FILTER (WHERE state <> ?1), 0),
+             coalesce(sum(memory_mb) FILTER (WHERE state <> ?1), 0) FROM sandboxes",
+            [State::Failed],
+            |row| {
+                Ok(Self {
+                    sandboxes: row.get(0)?,
+                    cpus: row.get(1)?,
+                    memory_mb: row.get(2)?,
+                })
+            },
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -131,8 +186,15 @@ impl Store {
         Self::with_connection(Connection::open_in_memory()?)
     }
 
-    fn with_connection(connection: Connection) -> Result<Self, StoreError> {
+    fn with_connection(mut connection: Connection) -> Result<Self, StoreError> {
         connection.execute_batch(SCHEMA)?;
+        let done: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        for (step, migration) in (1..).zip(MIGRATIONS).filter(|(step, _)| *step > done) {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(migration)?;
+            transaction.pragma_update(None, "user_version", step)?;
+            transaction.commit()?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -152,26 +214,50 @@ impl Store {
         .map_err(StoreError::Database)
     }
 
-    /// Records a `starting` sandbox. Returns false when the limit is reached.
-    /// The count is part of the insert, so two requests can't both take the last slot.
+    /// Records a sandbox if there is room for it. The check and the insert are one transaction, so two
+    /// requests can't both take the last place.
     ///
     /// # Errors
     /// Fails if the database does.
-    pub async fn insert(
-        &self,
-        id: String,
-        name: String,
-        created_at: String,
-    ) -> Result<bool, StoreError> {
+    pub async fn insert(&self, new: Sandbox, limits: Limits) -> Result<Insert, StoreError> {
         self.run(move |db| {
-            let added = db.execute(
-                "INSERT INTO sandboxes(id, name, state, created_at)
-                 SELECT ?1, ?2, ?3, ?4 WHERE (SELECT count(*) FROM sandboxes) < ?5",
-                params![id, name, State::Starting, created_at, MAX_SANDBOXES],
+            let transaction = db.transaction()?;
+            let used = Usage::query(&transaction)?;
+            if used.sandboxes >= limits.max_sandboxes {
+                return Ok(Insert::TooMany);
+            }
+            if used.cpus.saturating_add(new.cpus) > limits.cpus {
+                return Ok(Insert::NoCpus);
+            }
+            if used.memory_mb.saturating_add(new.memory_mb) > limits.memory_mb {
+                return Ok(Insert::NoMemory);
+            }
+            transaction.execute(
+                "INSERT INTO sandboxes(id, name, state, reason, created_at, expires_at, image, cpus,
+                 memory_mb, internet) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    new.id,
+                    new.name,
+                    new.state,
+                    new.reason,
+                    new.created_at,
+                    new.expires_at,
+                    new.image,
+                    new.cpus,
+                    new.memory_mb,
+                    new.internet
+                ],
             )?;
-            Ok(added == 1)
+            transaction.commit()?;
+            Ok(Insert::Added)
         })
         .await
+    }
+
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn usage(&self) -> Result<Usage, StoreError> {
+        self.run(|db| Usage::query(db)).await
     }
 
     /// Moves a sandbox out of `starting` and returns it. Returns `None` if it was in another state.
@@ -190,7 +276,7 @@ impl Store {
         self.run(move |db| {
             db.query_row(
                 "UPDATE sandboxes SET state = ?2, reason = ?3 WHERE id = ?1 AND state = ?4
-                 RETURNING id, name, state, reason, created_at",
+                 RETURNING *",
                 params![id, state, reason, State::Starting],
                 Sandbox::from_row,
             )
@@ -244,19 +330,42 @@ impl Store {
         .await
     }
 
-    /// Nothing can still be starting when the server starts, so this marks leftovers from a crash
-    /// as failed. They can then be deleted, which also stops the VM if it did start.
+    /// Marks a sandbox as failed, unless it left the `from` state in the meantime.
     ///
     /// # Errors
     /// Fails if the database does.
-    pub async fn recover_interrupted(&self) -> Result<(), StoreError> {
-        self.run(|db| {
+    pub async fn fail(
+        &self,
+        id: String,
+        from: State,
+        reason: &'static str,
+    ) -> Result<(), StoreError> {
+        self.run(move |db| {
             db.execute(
-                "UPDATE sandboxes SET state = ?1,
-                 reason = 'the server stopped while this was starting' WHERE state = ?2",
-                params![State::Failed, State::Starting],
+                "UPDATE sandboxes SET state = ?3, reason = ?4 WHERE id = ?1 AND state = ?2",
+                params![id, from, State::Failed, reason],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Returns `None` if the sandbox isn't running.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn extend(
+        &self,
+        id: String,
+        expires_at: String,
+    ) -> Result<Option<Sandbox>, StoreError> {
+        self.run(move |db| {
+            db.query_row(
+                "UPDATE sandboxes SET expires_at = ?2 WHERE id = ?1 AND state = ?3 RETURNING *",
+                params![id, expires_at, State::Running],
+                Sandbox::from_row,
+            )
+            .optional()
         })
         .await
     }
@@ -266,7 +375,7 @@ impl Store {
     pub async fn get(&self, id: String) -> Result<Option<Sandbox>, StoreError> {
         self.run(move |db| {
             db.query_row(
-                "SELECT id, name, state, reason, created_at FROM sandboxes WHERE id = ?1",
+                "SELECT * FROM sandboxes WHERE id = ?1",
                 [id],
                 Sandbox::from_row,
             )
@@ -281,7 +390,7 @@ impl Store {
     /// Fails if the database does.
     pub async fn list(&self) -> Result<Vec<Sandbox>, StoreError> {
         self.run(|db| {
-            db.prepare("SELECT id, name, state, reason, created_at FROM sandboxes ORDER BY rowid")?
+            db.prepare("SELECT * FROM sandboxes ORDER BY rowid")?
                 .query_map([], Sandbox::from_row)?
                 .collect()
         })

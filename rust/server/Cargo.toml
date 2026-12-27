@@ -1,0 +1,29 @@
+[package]
+name = "bloodbox"
+description = "The bloodbox server: API, website and microVM orchestration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+bloodbox-agent.workspace = true
+getrandom = "0.4.4"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6.1"
+time = { version = "0.3.55", features = ["formatting"] }
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[Unit]
+Description=Network for bloodbox sandboxes
+After=network-online.target docker.service nftables.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/bloodbox/bloodbox.env
+ExecStart=/usr/local/lib/bloodbox/network.sh
+
+[Install]
+WantedBy=multi-user.target

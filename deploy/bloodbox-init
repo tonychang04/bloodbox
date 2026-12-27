@@ -1,0 +1,18 @@
+#!/bin/sh
+# The first process in a microVM. Prepares the system, then runs the agent as the sandbox user.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=755 tmpfs /run
+ln -sf /proc/self/fd /dev/fd
+hostname sandbox
+ip link set lo up 2>/dev/null
+cd /work 2>/dev/null || cd /
+export HOME=/home/sandbox USER=sandbox
+exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+  /usr/local/bin/bloodbox-agent --vsock
