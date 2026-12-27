@@ -11,25 +11,25 @@ Linux microVM, runs code in it, and deletes it.
 
 The project also tests two things:
 
-- whether Blood can build a real system, from the web page down to the VM manager
+- how Blood compares with Rust for the same system
 - what seven AI code reviewers catch, miss or get wrong on the same PRs
 
 ## 2. Decisions
 
 | Question | Decision |
 |---|---|
-| Language | Blood for everything we write. No fallback to another language. |
+| Language | The same system twice: in Blood (`blood/`) and in Rust (`rust/`). `scripts/contract.sh` checks that both behave the same. |
 | Host | One separate Linux server with KVM. It holds all the microVMs. |
 | Internet in sandboxes | On, with the limits in [Network](#6-network) |
 | Users | One admin with one API key |
 | Website | A public landing page and a private control panel |
 | Isolation | One Firecracker microVM per sandbox |
 
-If Blood can't do something we need, we stop, write down the gap and decide what to do. We don't
-quietly switch languages.
+If Blood can't do something we need, we write down the gap. We don't quietly call Rust from the Blood
+version.
 
 **Not written by us:** Firecracker, the Linux kernel, the base image's packages, SQLite's query
-language, and small setup and CI files. The SQLite engine is Blood's own `bsqlite`.
+language, and small setup and CI files. The Blood version uses Blood's own SQLite engine, `bsqlite`.
 
 ## 3. Architecture
 

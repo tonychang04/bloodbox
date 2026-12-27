@@ -32,3 +32,20 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood build bloodbox.main -o "$RUNNER_TEMP/bloodbox"
+      - run: ../scripts/contract.sh "$RUNNER_TEMP/bloodbox"
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: ../scripts/contract.sh target/debug/bloodbox
