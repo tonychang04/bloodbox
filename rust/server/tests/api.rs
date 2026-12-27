@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)] // A failed unwrap is a failed test.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -538,6 +538,15 @@ async fn commands_and_files_work() {
         serde_json::json!([{ "name": "a.txt", "is_dir": false, "bytes": 5 }])
     );
 
+    let on_file = call(
+        &api,
+        "GET",
+        &format!("{path}/files/list?path=/work/a.txt"),
+        "",
+    )
+    .await;
+    assert_eq!(on_file.code(), "invalid_request");
+
     let largest = "x".repeat(5 * 1024 * 1024);
     assert_eq!(
         call(&api, "PUT", &file, &largest).await.status,
@@ -751,6 +760,68 @@ async fn clean_up_makes_records_and_vms_agree() {
         states,
         [(healthy, State::Running), (crashed, State::Failed)]
     );
+}
+
+/// Finishes a start in the middle of a clean-up, while it stops another VM.
+struct Late {
+    slow: Slow,
+    store: Store,
+    stopped: Arc<Mutex<Vec<String>>>,
+}
+
+impl Orchestrator for Late {
+    async fn start(&self, spec: &VmSpec) -> Result<(), VmError> {
+        self.slow.start(spec).await
+    }
+    async fn stop(&self, id: &str) -> Result<(), VmError> {
+        self.stopped.lock().unwrap().push(id.into());
+        self.slow.finish.add_permits(1);
+        while self.store.list().await.unwrap()[0].state != State::Running {
+            tokio::task::yield_now().await;
+        }
+        // Lets the create let go of the sandbox.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+    async fn list(&self) -> Result<Vec<String>, VmError> {
+        let mut ids = vec!["unknown".into()];
+        ids.extend(
+            self.store
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|found| found.id),
+        );
+        Ok(ids)
+    }
+    async fn images(&self) -> Result<Vec<String>, VmError> {
+        Ok(vec!["default".into()])
+    }
+    async fn connect(&self, _id: &str) -> Result<Box<dyn Stream>, VmError> {
+        Err(VmError("unreachable".into()))
+    }
+}
+
+#[tokio::test]
+async fn clean_up_never_stops_a_sandbox_that_just_finished_starting() {
+    let slow = Slow::new();
+    let store = Store::in_memory().unwrap();
+    let stopped = Arc::new(Mutex::new(Vec::new()));
+    let late = Late {
+        slow: slow.clone(),
+        store: store.clone(),
+        stopped: stopped.clone(),
+    };
+    let sandboxes = Sandboxes::new(store.clone(), late, LIMITS);
+    let api = serve(&sandboxes);
+    let creating = tokio::spawn(async move { create(&api, "demo").await.status });
+    slow.started.acquire().await.unwrap().forget();
+
+    sandboxes.clean_up().await.unwrap();
+    assert_eq!(creating.await.unwrap(), StatusCode::CREATED);
+    assert_eq!(*stopped.lock().unwrap(), ["unknown"]);
+    assert_eq!(store.list().await.unwrap()[0].state, State::Running);
 }
 
 #[tokio::test]
