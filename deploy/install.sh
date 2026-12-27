@@ -29,7 +29,9 @@ data=/var/lib/bloodbox
 fail() { echo "install: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "run this with sudo"
 [ -e /dev/kvm ] || fail "/dev/kvm is missing. This machine doesn't support KVM, or it's turned off."
-[ -x "$server" ] && [ -x "$agent" ] || fail "build bloodbox first (see the top of this file)"
+for binary in "$server" "$agent"; do
+  [ -x "$binary" ] || fail "$binary is missing. Build bloodbox first (see the top of this file)."
+done
 for tool in curl docker nft mkfs.ext4 openssl setpriv; do
   command -v "$tool" >/dev/null || fail "$tool is missing. Try: apt install curl docker.io e2fsprogs nftables openssl util-linux"
 done

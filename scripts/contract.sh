@@ -12,7 +12,13 @@ url=http://127.0.0.1:8080
 key=0123456789abcdef0123456789abcdef01234567
 export BLOODBOX_API_KEY=$key BLOODBOX_DB=$work/test.db
 
-stop() { [ -z "$pid" ] || { kill "$pid" 2>/dev/null && wait "$pid" || true; pid=; }; }
+stop() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    pid=
+  fi
+}
 trap 'stop; rm -rf "$work"' EXIT
 
 start() {
@@ -29,7 +35,7 @@ start() {
 check() { # name, wanted, got. A wanted number is the exact status; other text is part of the answer.
   local pass=
   if [[ "$2" =~ ^[0-9]{3}$ ]]; then [ "${3##* }" = "$2" ] && pass=1; else [[ "$3" == *"$2"* ]] && pass=1; fi
-  if [ "$pass" ]; then echo "ok    $1"; else echo "FAIL  $1: wanted '$2', got '$3'"; failed=1; fi
+  if [ -n "$pass" ]; then echo "ok    $1"; else echo "FAIL  $1: wanted '$2', got '$3'"; failed=1; fi
 }
 
 call() { # method, path, body

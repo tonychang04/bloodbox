@@ -66,7 +66,8 @@ check "deleting it works" 204 "$(status DELETE "/sandboxes/$offline")"
 if [ "$backend" = firecracker ]; then
   address() { run "$1" "ip -4 -o addr show eth0 | awk '{print \$4}' | cut -d/ -f1" | head -1; }
   # The runner itself answers here, so a block is really the firewall's work.
-  python3 -m http.server 9123 --bind 0.0.0.0 --directory /var/empty >/dev/null 2>&1 &
+  empty=$(mktemp -d)
+  python3 -m http.server 9123 --bind 0.0.0.0 --directory "$empty" >/dev/null 2>&1 &
   web=$!
   sleep 1
   gateway=$(address "$first" | awk -F. '{print $1"."$2"."$3"."$4-1}')
