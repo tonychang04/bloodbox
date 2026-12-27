@@ -3,6 +3,7 @@
 //! Pages are made on the server and need no JavaScript.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,58 @@ const STYLE: &str = include_str!("style.css");
 /// Pages load nothing but their own stylesheet and can't be framed.
 const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; \
                       base-uri 'none'; frame-ancestors 'none'";
+
+/// The address people use to open the website, such as `https://sandboxes.example.com`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl {
+    https: bool,
+    host: String,
+}
+
+impl FromStr for PublicUrl {
+    type Err = &'static str;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        let problem = "must look like https://sandboxes.example.com";
+        let (scheme, host) = url.split_once("://").ok_or(problem)?;
+        let host = host.trim_end_matches('/').to_ascii_lowercase();
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b".-:".contains(&byte);
+        if !matches!(scheme, "http" | "https") || host.is_empty() || !host.bytes().all(allowed) {
+            return Err(problem);
+        }
+        Ok(Self {
+            https: scheme == "https",
+            host,
+        })
+    }
+}
+
+/// Decides which `Host` headers are accepted. Without this, another website could point its own name
+/// at this server and use the panel through the admin's browser.
+#[derive(Clone)]
+struct Hosts(Option<PublicUrl>);
+
+impl Hosts {
+    fn accept(&self, host: &str) -> bool {
+        self.is_public(host) || is_this_machine(host)
+    }
+
+    fn is_public(&self, host: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|url| url.host.eq_ignore_ascii_case(host))
+    }
+
+    fn uses_https(&self, host: &str) -> bool {
+        self.is_public(host) && self.0.as_ref().is_some_and(|url| url.https)
+    }
+}
+
+/// Any port is fine, because an SSH tunnel can use another one.
+fn is_this_machine(host: &str) -> bool {
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
 
 /// Signed-in browsers. Restarting the server signs everyone out.
 #[derive(Clone, Default)]
@@ -82,6 +135,7 @@ struct Web<O> {
     sandboxes: Sandboxes<O>,
     key: ApiKey,
     sessions: Sessions,
+    hosts: Hosts,
 }
 
 impl<O> Clone for Web<O> {
@@ -90,6 +144,7 @@ impl<O> Clone for Web<O> {
             sandboxes: self.sandboxes.clone(),
             key: self.key.clone(),
             sessions: self.sessions.clone(),
+            hosts: self.hosts.clone(),
         }
     }
 }
@@ -97,12 +152,17 @@ impl<O> Clone for Web<O> {
 type Site<O> = State<Web<O>>;
 type Id = Result<Path<String>, PathRejection>;
 
-/// Builds the website.
-pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
+/// Builds the website. It answers on this machine's own names and on `public_url`.
+pub fn router<O: Orchestrator>(
+    sandboxes: Sandboxes<O>,
+    key: ApiKey,
+    public_url: Option<PublicUrl>,
+) -> Router {
     let web = Web {
         sandboxes,
         key,
         sessions: Sessions::default(),
+        hosts: Hosts(public_url),
     };
     Router::new()
         .route("/app", get(overview::<O>).post(create::<O>))
@@ -119,14 +179,17 @@ pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
         .route("/logout", post(logout::<O>))
         .route("/style.css", get(style))
         .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
-        .layer(middleware::from_fn(protect))
+        .layer(middleware::from_fn_with_state(web.hosts.clone(), protect))
         .with_state(web)
 }
 
-/// Refuses forms sent by other websites, and adds security headers to every page.
-async fn protect(request: Request, next: Next) -> Response {
+/// Refuses unknown names and forms sent by other websites, and adds security headers to every page.
+async fn protect(State(hosts): State<Hosts>, request: Request, next: Next) -> Response {
     let safe = matches!(*request.method(), Method::GET | Method::HEAD);
-    let mut response = if safe || is_same_site(request.headers()) {
+    let mut response = if !host(request.headers()).is_some_and(|host| hosts.accept(host)) {
+        let message = "This server doesn't know this address. Set BLOODBOX_PUBLIC_URL to it.";
+        error_page(StatusCode::MISDIRECTED_REQUEST, message)
+    } else if safe || is_same_site(request.headers()) {
         next.run(request).await
     } else {
         let message = "This form was sent from another website.";
@@ -146,14 +209,16 @@ async fn protect(request: Request, next: Next) -> Response {
     response
 }
 
+fn host(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::HOST)?.to_str().ok()
+}
+
 /// Browsers send `Origin` with every form, and scripts can't change it.
 fn is_same_site(headers: &HeaderMap) -> bool {
-    let text = |name| {
-        headers
-            .get(name)
-            .and_then(|value: &HeaderValue| value.to_str().ok())
-    };
-    let (Some(origin), Some(host)) = (text(header::ORIGIN), text(header::HOST)) else {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let (Some(origin), Some(host)) = (origin, host(headers)) else {
         return false;
     };
     origin
@@ -272,7 +337,7 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
         section.features {
             div {
                 h2 { "Its own kernel" }
-                p { "Every sandbox is a Firecracker microVM, not a container on a shared kernel." }
+                p { "On a server with KVM, every sandbox is a Firecracker microVM, not a container on a shared kernel." }
             }
             div {
                 h2 { "A closed network" }
@@ -280,7 +345,7 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
             }
             div {
                 h2 { "More from one server" }
-                p { "Idle sandboxes use little memory, so bloodbox can safely promise more than you have." }
+                p { "Idle sandboxes use little memory, so bloodbox can promise more than the server has." }
             }
         }
         p.small { "bloodbox is an experiment. Don't use it for anything that matters yet." }
@@ -329,9 +394,7 @@ async fn login<O: Orchestrator>(
     }
     let token = web.sessions.start()?;
     // Over plain HTTP on this machine, some browsers would refuse a Secure cookie.
-    let https = headers
-        .get("x-forwarded-proto")
-        .is_some_and(|proto| proto == "https");
+    let https = host(&headers).is_some_and(|host| web.hosts.uses_https(host));
     let secure = if https { "; Secure" } else { "" };
     let cookie = format!(
         "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
@@ -425,7 +488,7 @@ async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError
                 }
                 label { "CPUs" input type="number" name="cpus" value="1" min="1" max="8" required; }
                 label { "Memory in MB"
-                    input type="number" name="memory_mb" value="512" min="128" max="16384" step="128" required;
+                    input type="number" name="memory_mb" value="512" min="128" max="16384" required;
                 }
                 label { "Minutes until it's deleted"
                     input type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
@@ -501,7 +564,7 @@ fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) 
                 }
             }
             section.card {
-                h2 { "Keep it longer" }
+                h2 { "Keep it at least" }
                 form.row method="post" action={ (path) "/extend" } {
                     label for="minutes" { "Minutes from now" }
                     input #minutes type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
@@ -617,4 +680,47 @@ async fn download<O: Orchestrator>(
         ),
     ];
     Ok((headers, body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_addresses_are_accepted() {
+        let url: PublicUrl = "https://Box.example.com/".parse().unwrap_or(PublicUrl {
+            https: false,
+            host: String::new(),
+        });
+        let hosts = Hosts(Some(url));
+        for good in [
+            "box.example.com",
+            "BOX.example.com",
+            "127.0.0.1:8080",
+            "localhost:9000",
+            "localhost",
+        ] {
+            assert!(hosts.accept(good), "{good}");
+        }
+        for bad in [
+            "evil.test",
+            "box.example.com:8080",
+            "box.example.com.evil.test",
+            "localhost.evil.test",
+            "",
+        ] {
+            assert!(!hosts.accept(bad), "{bad}");
+        }
+        assert!(hosts.uses_https("box.example.com"));
+        assert!(!hosts.uses_https("127.0.0.1:8080"));
+        for bad in [
+            "box.example.com",
+            "ftp://box",
+            "https://",
+            "https://a/b",
+            "https://a@b",
+        ] {
+            assert!(bad.parse::<PublicUrl>().is_err(), "{bad}");
+        }
+    }
 }

@@ -75,11 +75,12 @@ check "sandboxes don't share files" 404 "$(status GET "/sandboxes/$second/files?
 if [ -n "${BLOODBOX_CLI:-}" ]; then
   export BLOODBOX_URL=$url BLOODBOX_API_KEY
   cli=$("$BLOODBOX_CLI" create --name cli --memory 256)
+  echo "$cli" >>"$work/created"
   check "the command line runs commands" "a  b" "$("$BLOODBOX_CLI" exec -e "X=a  b" "$cli" printenv X)"
   code=0; "$BLOODBOX_CLI" exec "$cli" 'exit 7' || code=$?
   check "and passes on exit codes" 7 "$code"
-  "$BLOODBOX_CLI" cp /tmp/bloodbox-e2e "$cli:/work/copy"
-  check "and copies files both ways" "$(sha256sum </tmp/bloodbox-e2e)" "$("$BLOODBOX_CLI" cp "$cli:/work/copy" - | sha256sum)"
+  "$BLOODBOX_CLI" cp "$work/file" "$cli:/work/copy"
+  check "and copies files both ways" "$(sha256sum <"$work/file")" "$("$BLOODBOX_CLI" cp "$cli:/work/copy" - | sha256sum)"
   "$BLOODBOX_CLI" rm "$cli"
   check "and deletes" 404 "$(status GET "/sandboxes/$cli")"
 fi

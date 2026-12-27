@@ -10,6 +10,7 @@ use std::thread::available_parallelism;
 
 use crate::api::ApiKey;
 use crate::sandboxes::Limits;
+use crate::web::PublicUrl;
 
 pub struct Config {
     pub key: ApiKey,
@@ -21,6 +22,8 @@ pub struct Config {
     /// Holds the kernel, the images and the disks of running microVMs.
     pub data_dir: PathBuf,
     pub limits: Limits,
+    /// Where the website is opened from other machines.
+    pub public_url: Option<PublicUrl>,
 }
 
 impl Config {
@@ -33,10 +36,18 @@ impl Config {
             .ok_or("set BLOODBOX_API_KEY to at least 32 visible ASCII characters, with no spaces or line breaks")?;
         let host_cpus =
             available_parallelism().map_or(1, |count| u32::try_from(count.get()).unwrap_or(1));
+        let public_url = match env::var("BLOODBOX_PUBLIC_URL") {
+            Ok(url) => Some(
+                url.parse()
+                    .map_err(|error| format!("BLOODBOX_PUBLIC_URL: {error}"))?,
+            ),
+            Err(_) => None,
+        };
         let cpus = setting("BLOODBOX_CPUS", host_cpus)?;
         let memory_mb = setting("BLOODBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;
         Ok(Self {
             key,
+            public_url,
             port: setting("BLOODBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get(),
             db_path: env::var_os("BLOODBOX_DB").map_or_else(|| "bloodbox.db".into(), PathBuf::from),
             backend: setting("BLOODBOX_BACKEND", "fake".to_owned())?,

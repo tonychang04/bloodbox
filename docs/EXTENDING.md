@@ -2,8 +2,8 @@
 
 ## Add an image
 
-An image is a folder with a Dockerfile, so you can add any tools you like. It needs `/bin/sh`,
-`tini`, and a user with ID 1000. The easiest way is to start from the default image:
+An image is a folder with a Dockerfile, so you can add any tools you like. The easiest way
+is to start from the default image, which has everything a sandbox needs:
 
 ```dockerfile
 # images/data/Dockerfile
@@ -23,9 +23,11 @@ agent=rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
 sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
 ```
 
-Then use it with `bloodbox create --image data`. No restart is needed. Firecracker doesn't read
-`ENV` lines, so there, use full paths or pass variables with each command. `DISK_MB=8192` in front
-of the command makes bigger disks.
+Then use it with `bloodbox create --image data`. No restart is needed. For bigger Firecracker
+disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
+
+To start from another image, add a user with ID 1000, `tini`, and for Firecracker also `iproute2`,
+`mount`, `util-linux` and `hostname`. The build tells you if something is missing.
 
 ## Add a backend
 
@@ -44,7 +46,13 @@ Then add its name to the `match` in [`main.rs`](../rust/server/src/main.rs). Lim
 expiry, clean-up, commands, files, the API and the website work without changes.
 [`docker.rs`](../rust/server/src/docker.rs) is a short example.
 
-Test it by running `scripts/e2e.sh` against your server.
+Test it on a running server that has room for three sandboxes and none yet:
+
+```sh
+BLOODBOX_API_KEY=... scripts/e2e.sh docker
+```
+
+The `docker` checks work for any backend, except the last one, which looks for leftover containers.
 
 ## Add something a sandbox can do
 
@@ -55,7 +63,8 @@ Commands and files go through the agent in each sandbox. To add an action:
 3. Add a function in [`sandboxes.rs`](../rust/server/src/sandboxes.rs), then a route in
    [`api.rs`](../rust/server/src/api.rs).
 
-Rebuild your images afterwards, because each one contains the agent.
+Firecracker images contain the agent, so rebuild them afterwards. Docker sandboxes use the binary from
+`BLOODBOX_AGENT`, so rebuilding that is enough.
 
 ## Use the API
 
@@ -68,7 +77,7 @@ Everything the website does is available over HTTP.
 | Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
 | Read or write a file | `GET` or `PUT /v1/sandboxes/{id}/files?path=/...` | The file, up to 5 MB |
 | List a folder | `GET /v1/sandboxes/{id}/files/list?path=/...` | |
-| Give it more time | `POST /v1/sandboxes/{id}/extend` | `timeout_minutes` |
+| Keep it for at least this long from now | `POST /v1/sandboxes/{id}/extend` | `timeout_minutes` |
 | Images, limits and use | `GET /v1/server` | |
 
 Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can

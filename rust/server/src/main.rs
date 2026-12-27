@@ -146,7 +146,7 @@ async fn serve(
         "bloodbox: http://127.0.0.1:{} ({backend} backend)",
         config.port
     );
-    let site = web::router(sandboxes.clone(), config.key.clone());
+    let site = web::router(sandboxes.clone(), config.key.clone(), config.public_url);
     let app = api::router(sandboxes.clone(), config.key).merge(site);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

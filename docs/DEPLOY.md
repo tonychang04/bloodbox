@@ -54,6 +54,15 @@ bloodbox only listens on `127.0.0.1`, so nothing outside can reach it yet.
   }
   ```
 
+  Then tell bloodbox about the address, or the website will refuse it:
+
+  ```sh
+  echo 'BLOODBOX_PUBLIC_URL=https://sandboxes.example.com' | sudo tee -a /etc/bloodbox/bloodbox.env
+  sudo systemctl restart bloodbox
+  ```
+
+  From other machines, set `BLOODBOX_URL=https://sandboxes.example.com` for the command line.
+
 Never forward port 8080 directly. The API key would cross the internet unencrypted.
 
 ## Settings
@@ -70,11 +79,12 @@ Change `/etc/bloodbox/bloodbox.env`, then run
 | `BLOODBOX_CPU_OVERSELL` | 4 | How many times each CPU is sold |
 | `BLOODBOX_MEMORY_OVERSELL` | 1.5 | How many times the memory is sold. 1 turns overselling off. |
 | `BLOODBOX_MIN_FREE_MEMORY_MB` | 512 | New sandboxes are refused below this much free memory |
+| `BLOODBOX_PUBLIC_URL` | none | The address of the website for other machines |
 | `BLOODBOX_PORT` | 8080 | The port on `127.0.0.1` |
 | `BLOODBOX_BACKEND` | `fake` | `firecracker`, `docker` or `fake`. The installer sets `firecracker`. |
 | `BLOODBOX_DATA` | `/var/lib/bloodbox` | The kernel, images and disks |
 | `BLOODBOX_DB` | `bloodbox.db` | The database file |
-| `BLOODBOX_AGENT` | `/usr/local/bin/bloodbox-agent` | The agent binary, for the Docker backend |
+| `BLOODBOX_AGENT` | `/usr/local/bin/bloodbox-agent` | The agent binary, for the Docker backend. The installer doesn't put it there, so [set it yourself](#without-kvm). |
 
 ### Choosing how much to oversell
 

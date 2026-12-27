@@ -1,7 +1,7 @@
 # bloodbox
 
-Self-hosted sandboxes for AI agents. Each one is a Firecracker microVM with its own kernel, on a
-server you own.
+Self-hosted sandboxes for AI agents. On a Linux server with KVM, each one is a Firecracker microVM
+with its own kernel.
 
 ```console
 $ id=$(bloodbox create --name demo)

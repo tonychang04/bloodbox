@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use bloodbox_agent::protocol::MAX_FILE_BYTES;
 use clap::{Args, Subcommand};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -33,7 +34,7 @@ pub enum Command {
     Exec(Exec),
     /// Copy a file. One side is a path in a sandbox, like `ID:/work/file`
     Cp { from: String, to: String },
-    /// Give a sandbox more time
+    /// Keep a sandbox for at least this many minutes from now
     Extend { id: String, minutes: u32 },
     /// Delete sandboxes
     Rm {
@@ -71,7 +72,7 @@ pub struct Exec {
     #[arg(short, long)]
     cwd: Option<String>,
     /// Seconds until the command is stopped
-    #[arg(short, long, default_value_t = 60)]
+    #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=600))]
     timeout: u32,
     /// The command. Several words are run as they are; a single one can be a whole shell script
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -96,6 +97,18 @@ impl Client {
         let url = env::var("BLOODBOX_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
         let key = env::var("BLOODBOX_API_KEY")
             .map_err(|_| "set BLOODBOX_API_KEY to your server's key")?;
+        let is_local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|local| {
+                let rest = url.strip_prefix(local);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+            });
+        if !url.starts_with("https://") && !is_local {
+            return Err(
+                "BLOODBOX_URL must start with https://, or your key could be read on the way"
+                    .into(),
+            );
+        }
         let config = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(TIMEOUT))
@@ -264,14 +277,13 @@ fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
         }
         (None, Some(to)) => {
             let body = if from == "-" {
-                let mut stdin = io::stdin().lock();
+                let stdin = io::stdin().lock();
                 if stdin.is_terminal() {
                     return Err("there is nothing on stdin".into());
                 }
-                let mut body = Vec::new();
-                stdin.read_to_end(&mut body).map(|_| body)
+                read_limited(stdin)
             } else {
-                fs::read(from)
+                fs::File::open(from).and_then(read_limited)
             };
             let body = body.map_err(|error| format!("{from}: {error}"))?;
             client.send("PUT", &to, &body).map(drop)
@@ -280,10 +292,20 @@ fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
     }
 }
 
+fn read_limited(from: impl Read) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    from.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut body)?;
+    if body.len() > MAX_FILE_BYTES {
+        return Err(io::Error::other("files can be up to 5 MB"));
+    }
+    Ok(body)
+}
+
 /// Turns `ID:/path` into its API path. Returns `None` for local paths.
 fn remote(text: &str) -> Option<String> {
     let (id, path) = text.split_once(":/")?;
-    let is_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let is_id = id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
     is_id.then(|| format!("/{id}/files?path={}", encode(&format!("/{path}"))))
 }
 
@@ -310,11 +332,10 @@ mod tests {
 
     #[test]
     fn sandbox_paths_are_recognized_and_encoded() {
-        assert_eq!(
-            remote("abc:/work/a b&c").as_deref(),
-            Some("/abc/files?path=%2Fwork%2Fa%20b%26c")
-        );
-        for local in ["/work/file", "file", "./a:/b", ":/a", "abc:relative"] {
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = format!("/{id}/files?path=%2Fwork%2Fa%20b%26c");
+        assert_eq!(remote(&format!("{id}:/work/a b&c")), Some(path));
+        for local in ["/work/file", "file", "./a:/b", ":/a", "C:/file"] {
             assert_eq!(remote(local), None, "{local}");
         }
     }

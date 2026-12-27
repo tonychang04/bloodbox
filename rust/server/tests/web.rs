@@ -22,6 +22,7 @@ const LIMITS: Limits = Limits {
 struct Browser {
     site: Router,
     cookie: String,
+    host: &'static str,
     origin: &'static str,
 }
 
@@ -42,9 +43,14 @@ impl Browser {
         let store = Store::in_memory().unwrap();
         let sandboxes = Sandboxes::new(store, FakeOrchestrator::default(), LIMITS);
         Self {
-            site: router(sandboxes, ApiKey::new(KEY).unwrap()),
+            site: router(
+                sandboxes,
+                ApiKey::new(KEY).unwrap(),
+                Some("https://box.test".parse().unwrap()),
+            ),
+            host: "box.test",
             cookie: String::new(),
-            origin: "http://box.test",
+            origin: "https://box.test",
         }
     }
 
@@ -57,6 +63,7 @@ impl Browser {
         );
         let cookie = page.headers[header::SET_COOKIE].to_str().unwrap();
         assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+        assert!(cookie.ends_with("; Secure"));
         browser.cookie = cookie.split(';').next().unwrap().into();
         browser
     }
@@ -65,7 +72,7 @@ impl Browser {
         let request = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, "box.test")
+            .header(header::HOST, self.host)
             .header(header::ORIGIN, self.origin)
             .header(header::COOKIE, &self.cookie)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -187,7 +194,15 @@ async fn mistakes_are_explained() {
     assert_eq!(page.status, StatusCode::BAD_REQUEST);
     assert!(page.text.contains("lowercase letters"));
     assert_eq!(
-        browser.post("/app", "cpus=many").await.status,
+        browser
+            .post(
+                "/app",
+                &form
+                    .replace("Bad+Name", "ok")
+                    .replace("cpus=1", "cpus=many")
+            )
+            .await
+            .status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -202,4 +217,30 @@ async fn forms_from_other_websites_are_refused() {
         assert_eq!(page.status, StatusCode::FORBIDDEN, "{origin}");
     }
     assert_eq!(browser.get(&path).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_address_the_server_does_not_know_is_refused() {
+    let mut browser = Browser::signed_in().await;
+    browser.host = "evil.test";
+    browser.origin = "https://evil.test";
+    for path in ["/", "/login", "/app"] {
+        assert_eq!(
+            browser.get(path).await.status,
+            StatusCode::MISDIRECTED_REQUEST,
+            "{path}"
+        );
+    }
+    let page = browser.post("/login", &format!("key={KEY}")).await;
+    assert_eq!(page.status, StatusCode::MISDIRECTED_REQUEST);
+
+    browser.host = "127.0.0.1:8080";
+    browser.origin = "http://127.0.0.1:8080";
+    let page = browser.post("/login", &format!("key={KEY}")).await;
+    assert!(
+        !page.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Secure")
+    );
 }
