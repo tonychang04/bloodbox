@@ -25,7 +25,7 @@ trap '[ -z "$container" ] || docker rm --force "$container" >/dev/null; rm -rf "
 mkdir "$work/root"
 container=$(docker create "bloodbox:$name")
 docker export "$container" | tar -x --numeric-owner -C "$work/root"
-docker run --rm --network none --user root --entrypoint /bin/sh "bloodbox:$name" -c '
+docker run --rm --network none --user 0 --entrypoint /bin/sh "bloodbox:$name" -c '
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   for tool in cat hostname install ip ln mkdir mount mountpoint setpriv tini; do
     command -v "$tool" >/dev/null || { echo "the image needs $tool. Start from bloodbox:default to get everything." >&2; exit 1; }
@@ -38,20 +38,21 @@ printf '127.0.0.1 localhost sandbox\n' >"$work/root/etc/hosts"
 echo sandbox >"$work/root/etc/hostname"
 
 quote() { # for sh
-  local escaped="'\\''"
-  printf "'%s'" "${1//\'/$escaped}"
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
-# Keep the Dockerfile's ENV and WORKDIR. The init script reads this file.
+# Keep the Dockerfile's ENV and WORKDIR. The init script reads these files.
 {
   while IFS= read -r -d '' variable; do
     [[ ${variable%%=*} =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     printf 'export %s=%s\n' "${variable%%=*}" "$(quote "${variable#*=}")"
   done < <(docker image inspect --format '{{range .Config.Env}}{{print . "\x00"}}{{end}}' "bloodbox:$name")
+} >"$work/root/etc/bloodbox-env"
+{
   workdir=$(docker image inspect --format '{{.Config.WorkingDir}}' "bloodbox:$name")
   workdir=$(quote "${workdir:-/}")
   # Folders in /tmp and /run are hidden by the ones the init script mounts.
   printf '[ -d %s ] || install -d -o 1000 -g 1000 %s\ncd %s\n' "$workdir" "$workdir" "$workdir"
-} >"$work/root/etc/bloodbox-env"
+} >"$work/root/etc/bloodbox-workdir"
 
 truncate -s "${DISK_MB:-4096}M" "$work/disk.ext4"
 mkfs.ext4 -q -F -m 0 -d "$work/root" "$work/disk.ext4"
