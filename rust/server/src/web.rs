@@ -28,7 +28,8 @@ use crate::store::{Sandbox, State as SandboxState};
 const COOKIE: &str = "bloodbox_session";
 const SESSION: Duration = Duration::from_hours(12);
 const MAX_SESSIONS: usize = 100;
-const MAX_FORM_BYTES: usize = 256 * 1024;
+/// Browsers send most special characters as three, so this is larger than the limit for JSON.
+const MAX_FORM_BYTES: usize = 1024 * 1024;
 const REPOSITORY: &str = "https://github.com/tonychang04/bloodbox";
 const STYLE: &str = include_str!("style.css");
 /// Pages load nothing but their own stylesheet and can't be framed.
@@ -87,7 +88,10 @@ impl Hosts {
 /// Any port is fine, because an SSH tunnel can use another one.
 fn is_this_machine(host: &str) -> bool {
     let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+    name == "127.0.0.1"
+        || host == "[::1]"
+        || name == "[::1]"
+        || name.eq_ignore_ascii_case("localhost")
 }
 
 /// Signed-in browsers. Restarting the server signs everyone out.

@@ -37,6 +37,7 @@ impl Config {
         let host_cpus =
             available_parallelism().map_or(1, |count| u32::try_from(count.get()).unwrap_or(1));
         let public_url = match env::var("BLOODBOX_PUBLIC_URL") {
+            Ok(url) if url.is_empty() => None,
             Ok(url) => Some(
                 url.parse()
                     .map_err(|error| format!("BLOODBOX_PUBLIC_URL: {error}"))?,
