@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 use crate::config::memory_mb;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use crate::outbound::{Rules, Secret};
-use crate::store::{BeginStop, Insert, Move, Sandbox, Snapshot, State, Store, StoreError, Usage};
+use crate::store::{BeginStop, Insert, Sandbox, Snapshot, State, Store, StoreError, Usage};
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30;
 pub const MAX_TIMEOUT_MINUTES: u32 = 24 * 60;
@@ -185,12 +185,12 @@ impl From<VmError> for Error {
     }
 }
 
-pub struct Sandboxes<O>(Arc<Inner<O>>);
+pub struct Sandboxes<O>(pub(crate) Arc<Inner<O>>);
 
-struct Inner<O> {
-    store: Store,
-    orchestrator: O,
-    limits: Limits,
+pub(crate) struct Inner<O> {
+    pub(crate) store: Store,
+    pub(crate) orchestrator: O,
+    pub(crate) limits: Limits,
     work: TaskTracker,
     /// Sandboxes that are being started or stopped right now.
     busy: Mutex<HashSet<String>>,
@@ -203,7 +203,7 @@ impl<O> Clone for Sandboxes<O> {
 }
 
 /// Marks a sandbox as busy until it is dropped.
-struct Busy<O> {
+pub(crate) struct Busy<O> {
     sandboxes: Sandboxes<O>,
     id: String,
 }
@@ -220,7 +220,7 @@ impl<O> Sandboxes<O> {
     }
 
     /// Returns `None` if the sandbox is already busy.
-    fn mark_busy(&self, id: &str) -> Option<Busy<O>> {
+    pub(crate) fn mark_busy(&self, id: &str) -> Option<Busy<O>> {
         self.busy().insert(id.to_owned()).then(|| Busy {
             sandboxes: self.clone(),
             id: id.to_owned(),
@@ -340,7 +340,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         .await
     }
 
-    fn check_free_memory(&self) -> Result<(), Error> {
+    pub(crate) fn check_free_memory(&self) -> Result<(), Error> {
         let too_little = |free| free < self.0.limits.min_free_memory_mb;
         if memory_mb("MemAvailable").is_some_and(too_little) {
             return Err(Error::NoCapacity("free memory"));
@@ -348,7 +348,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         Ok(())
     }
 
-    async fn insert(&self, all: Vec<Sandbox>) -> Result<(), Error> {
+    pub(crate) async fn insert(&self, all: Vec<Sandbox>) -> Result<(), Error> {
         let limits = self.0.limits;
         no_room(self.0.store.insert(all, limits).await?, limits)
     }
@@ -418,142 +418,6 @@ impl<O: Orchestrator> Sandboxes<O> {
         Ok(())
     }
 
-    /// Saves a running sandbox with its memory and frees its CPUs and memory. It doesn't expire until
-    /// it's resumed.
-    ///
-    /// # Errors
-    /// Fails if the sandbox isn't running, too much is saved already, or it can't be saved.
-    pub async fn pause(&self, id: &str) -> Result<Sandbox, Error> {
-        self.need_saving("pause sandboxes")?;
-        let this = self.clone();
-        let id = id.to_owned();
-        self.finish_even_if_disconnected(async move { this.do_pause(id).await })
-            .await
-    }
-
-    async fn do_pause(&self, id: String) -> Result<Sandbox, Error> {
-        let Inner {
-            store,
-            orchestrator,
-            limits,
-            ..
-        } = &*self.0;
-        let _busy = self.take(&id).await?;
-        match store.begin_pause(id.clone(), limits.max_saved).await? {
-            Move::Moved => {}
-            Move::WrongState => return Err(self.why_not(&id).await),
-            Move::Full(_) => return Err(Error::SaveLimitReached(limits.max_saved)),
-        }
-        let paused = orchestrator.pause(&id).await;
-        if let Err(VmError(reason)) = paused {
-            // It may still be running, for example because the disk is full.
-            if orchestrator.list().await?.contains(&id) {
-                store.cancel_pause(id).await?;
-            } else {
-                let failure = "the sandbox stopped while it was being paused";
-                store.fail(id, State::Pausing, failure).await?;
-            }
-            return Err(Error::Backend(format!("could not pause: {reason}")));
-        }
-        store
-            .finish_pause(id.clone(), State::Pausing, String::new())
-            .await?
-            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while pausing")))
-    }
-
-    /// Continues a paused sandbox where it stopped.
-    ///
-    /// # Errors
-    /// Fails if the sandbox isn't paused, there is no room for it or it can't be restored.
-    pub async fn resume(&self, id: &str, timeout_minutes: Option<u32>) -> Result<Sandbox, Error> {
-        self.need_saving("resume sandboxes")?;
-        let minutes = timeout_minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES);
-        validate_timeout(minutes)?;
-        self.check_free_memory()?;
-        let expires_at = expiry(OffsetDateTime::now_utc(), minutes)?;
-        let this = self.clone();
-        let id = id.to_owned();
-        self.finish_even_if_disconnected(async move { this.do_resume(id, expires_at).await })
-            .await
-    }
-
-    async fn do_resume(&self, id: String, expires_at: String) -> Result<Sandbox, Error> {
-        let Inner {
-            store,
-            orchestrator,
-            limits,
-            ..
-        } = &*self.0;
-        let _busy = self.take(&id).await?;
-        let moved = store.begin_resume(id.clone(), expires_at, *limits).await?;
-        match moved {
-            Move::Moved => {}
-            Move::WrongState => return Err(self.why_not(&id).await),
-            Move::Full(what) => no_room(what, *limits)?,
-        }
-        let sandbox = self.get(&id).await?;
-        if let Err(VmError(reason)) = orchestrator.resume(&vm_spec(&sandbox, None)).await {
-            // Usually it's still saved, and can be tried again.
-            if orchestrator.saved().await?.contains(&id) {
-                store
-                    .finish_pause(id.clone(), State::Starting, reason.clone())
-                    .await?;
-            } else {
-                store.finish_start(id.clone(), Err(reason.clone())).await?;
-            }
-            return Err(Error::StartFailed { id, reason });
-        }
-        store
-            .finish_start(id.clone(), Ok(()))
-            .await?
-            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while resuming")))
-    }
-
-    /// Saves a copy of a running sandbox. New sandboxes can start from it.
-    ///
-    /// # Errors
-    /// Fails if the sandbox isn't running, too much is saved already, or it can't be saved.
-    pub async fn snapshot(&self, id: &str, new: NewSnapshot) -> Result<Snapshot, Error> {
-        self.need_saving("save snapshots")?;
-        validate_name(&new.name)?;
-        let max_saved = self.0.limits.max_saved;
-        // Saving takes a while, so don't start if there's no room. The insert checks again.
-        if self.0.store.usage().await?.saved >= max_saved {
-            return Err(Error::SaveLimitReached(max_saved));
-        }
-        let this = self.clone();
-        let id = id.to_owned();
-        self.finish_even_if_disconnected(async move {
-            let _busy = this.take(&id).await?;
-            let found = this.running(&id).await?;
-            let snapshot = Snapshot {
-                id: random_hex()?,
-                name: new.name,
-                created_at: timestamp(OffsetDateTime::now_utc())?,
-                image: found.image,
-                cpus: found.cpus,
-                memory_mb: found.memory_mb,
-                internet: found.internet,
-                allow_hosts: found.allow_hosts,
-            };
-            // Before the files exist, so cleanup never sees them as abandoned.
-            let _saving = this.mark_busy(&snapshot.id);
-            this.save(&id, &snapshot.id).await?;
-            let added = this
-                .0
-                .store
-                .insert_snapshot(snapshot.clone(), max_saved)
-                .await;
-            if matches!(added, Ok(true)) {
-                return Ok(snapshot);
-            }
-            this.forget_saved(&snapshot.id).await;
-            added?;
-            Err(Error::SaveLimitReached(max_saved))
-        })
-        .await
-    }
-
     /// Lists snapshots, oldest first.
     ///
     /// # Errors
@@ -587,121 +451,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         .await
     }
 
-    /// Makes copies of a running sandbox, with its files, memory and running programs. Makes all of them
-    /// or none.
-    ///
-    /// # Errors
-    /// Fails if the sandbox isn't running, there is no room for all copies, or one can't start.
-    pub async fn fork(&self, id: &str, fork: Fork) -> Result<Vec<Sandbox>, Error> {
-        self.need_saving("fork sandboxes")?;
-        let count = fork.count.unwrap_or(1);
-        let max = self.0.limits.max_sandboxes;
-        if !(1..=max).contains(&count) {
-            return Err(invalid(
-                "invalid_count",
-                format!("count must be from 1 to {max}"),
-            ));
-        }
-        validate_name(fork.name.as_deref().unwrap_or_default())?;
-        let minutes = fork.timeout_minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES);
-        validate_timeout(minutes)?;
-        self.check_free_memory()?;
-        let this = self.clone();
-        let id = id.to_owned();
-        self.finish_even_if_disconnected(async move {
-            this.do_fork(&id, count, fork.name, minutes).await
-        })
-        .await
-    }
-
-    async fn do_fork(
-        &self,
-        id: &str,
-        count: u32,
-        name: Option<String>,
-        minutes: u32,
-    ) -> Result<Vec<Sandbox>, Error> {
-        let _busy = self.take(id).await?;
-        let original = self.running(id).await?;
-        let now = OffsetDateTime::now_utc();
-        let mut copies = Vec::new();
-        for _ in 0..count {
-            copies.push(Sandbox {
-                id: random_hex()?,
-                name: name.clone().unwrap_or_else(|| original.name.clone()),
-                state: State::Starting,
-                created_at: timestamp(now)?,
-                expires_at: expiry(now, minutes)?,
-                ..original.clone()
-            });
-        }
-        let saved = random_hex()?;
-        let _saving = self.mark_busy(&saved);
-        let _starting: Vec<_> = copies.iter().map(|copy| self.mark_busy(&copy.id)).collect();
-        self.insert(copies.clone()).await?;
-        let made = match self.save(id, &saved).await {
-            Ok(()) => self.start_copies(&copies, &saved).await,
-            Err(error) => Err(error),
-        };
-        self.forget_saved(&saved).await;
-        if made.is_err() {
-            for copy in &copies {
-                self.discard(&copy.id).await;
-            }
-        }
-        made
-    }
-
-    /// Nobody can use a copy before all of them run, so nothing is lost if they have to be removed again.
-    async fn start_copies(&self, copies: &[Sandbox], saved: &str) -> Result<Vec<Sandbox>, Error> {
-        for (left, copy) in (0..copies.len()).rev().zip(copies) {
-            let spec = VmSpec {
-                last_use: left == 0,
-                ..vm_spec(copy, Some(saved.to_owned()))
-            };
-            let started = self.0.orchestrator.start(&spec).await;
-            started.map_err(|VmError(reason)| Error::StartFailed {
-                id: copy.id.clone(),
-                reason,
-            })?;
-        }
-        let mut made = Vec::new();
-        for Sandbox { id, .. } in copies {
-            let started = self.0.store.finish_start(id.clone(), Ok(())).await?;
-            let changed = || Error::Internal(format!("sandbox {id} changed while starting"));
-            made.push(started.ok_or_else(changed)?);
-        }
-        Ok(made)
-    }
-
-    /// Removes a copy that nobody has been told about. If stopping it fails, clean-up tries again.
-    async fn discard(&self, id: &str) {
-        let Inner {
-            store,
-            orchestrator,
-            ..
-        } = &*self.0;
-        let discarded: Result<(), Error> = async {
-            // One that didn't get to start is still `starting`, and can't be deleted like that.
-            store
-                .fail(id.to_owned(), State::Starting, "the fork failed")
-                .await?;
-            store.begin_stop(id.to_owned()).await?;
-            orchestrator.stop(id).await?;
-            Ok(store.remove(id.to_owned()).await?)
-        }
-        .await;
-        if let Err(error) = discarded {
-            eprintln!("bloodbox: could not remove sandbox {id}: {error}");
-        }
-    }
-
-    async fn save(&self, id: &str, saved: &str) -> Result<(), Error> {
-        let result = self.0.orchestrator.snapshot(id, saved).await;
-        result.map_err(|VmError(reason)| Error::Backend(format!("could not save: {reason}")))
-    }
-
-    async fn forget_saved(&self, id: &str) {
+    pub(crate) async fn forget_saved(&self, id: &str) {
         if let Err(VmError(reason)) = self.0.orchestrator.delete_saved(id).await {
             eprintln!("bloodbox: could not delete saved files {id}: {reason}");
         }
@@ -713,7 +463,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         self.0.orchestrator.can_save()
     }
 
-    fn need_saving(&self, what: &'static str) -> Result<(), Error> {
+    pub(crate) fn need_saving(&self, what: &'static str) -> Result<(), Error> {
         if self.can_save() {
             Ok(())
         } else {
@@ -722,7 +472,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     }
 
     /// Marks an existing sandbox as busy, or explains why that isn't possible.
-    async fn take(&self, id: &str) -> Result<Busy<O>, Error> {
+    pub(crate) async fn take(&self, id: &str) -> Result<Busy<O>, Error> {
         match self.mark_busy(id) {
             Some(busy) => Ok(busy),
             None => Err(busy(&self.get(id).await?)),
@@ -734,7 +484,8 @@ impl<O: Orchestrator> Sandboxes<O> {
         if found.state == State::Running {
             Ok(found)
         } else {
-            Err(self.why_not(id).await)
+            // Reading it again could find that it runs by now, which would explain nothing.
+            Err(wrong_state(&found))
         }
     }
 
@@ -851,146 +602,16 @@ impl<O: Orchestrator> Sandboxes<O> {
         answer(timeout(limit + AGENT_GRACE, asking).await)
     }
 
-    /// Why something can't be done with this sandbox now.
+    /// Why something couldn't be done with this sandbox just now.
     pub(crate) async fn why_not(&self, id: &str) -> Error {
-        match self.get(id).await {
-            Ok(found) => Error::Conflict {
-                code: match found.state {
-                    State::Running => "already_running",
-                    State::Paused => "paused",
-                    _ => "not_running",
-                },
-                message: format!("sandbox {id} is {}", found.state.as_str()),
-            },
-            Err(error) => error,
-        }
-    }
-
-    /// Makes the records and the real VMs agree again, and deletes expired sandboxes. Runs when the
-    /// server starts and then regularly.
-    ///
-    /// # Errors
-    /// Fails if the database or the backend does. The next run continues where this one stopped.
-    pub async fn clean_up(&self) -> Result<(), Error> {
-        let Inner {
-            store,
-            orchestrator,
-            ..
-        } = &*self.0;
-        let alive = orchestrator.list().await?;
-        let saved = orchestrator.saved().await?;
-        for Sandbox { id, .. } in store.list().await? {
-            if let Some(_busy) = self.mark_busy(&id) {
-                self.correct_record(id, &alive, &saved).await?;
-            }
-        }
-        for id in &alive {
-            let Some(_busy) = self.mark_busy(id) else {
-                continue;
-            };
-            // Read it now that nothing else can start or stop it. An older answer could be from before
-            // the sandbox finished starting.
-            let state = store.get(id.clone()).await?.map(|found| found.state);
-            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
-            // delete what was saved.
-            if matches!(state, None | Some(State::Starting | State::Failed)) {
-                // One stuck VM must not hold up the rest. The next run tries it again.
-                if let Err(VmError(reason)) = orchestrator.stop(id).await {
-                    eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
-                }
-            }
-        }
-        self.clean_up_saved(&saved).await?;
-        store
-            .stop_expired(timestamp(OffsetDateTime::now_utc())?)
-            .await?;
-        for sandbox in store.list().await? {
-            if sandbox.state == State::Stopping {
-                match self.delete(&sandbox.id).await {
-                    Ok(()) | Err(Error::Conflict { .. }) => {}
-                    Err(error) => eprintln!("bloodbox: {error}"),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fixes a record that doesn't fit what really exists. Nothing else can change this sandbox now, but it
-    /// may have changed since the lists were made, so anything suspicious is checked again.
-    async fn correct_record(
-        &self,
-        id: String,
-        alive: &[String],
-        saved: &[String],
-    ) -> Result<(), Error> {
-        let Inner {
-            store,
-            orchestrator,
-            ..
-        } = &*self.0;
-        let Some(Sandbox { state, .. }) = store.get(id.clone()).await? else {
-            return Ok(());
-        };
-        let fits = match state {
-            State::Running => alive.contains(&id) || orchestrator.list().await?.contains(&id),
-            // Another backend may have saved it.
-            State::Paused if !self.can_save() => true,
-            State::Paused => saved.contains(&id) || orchestrator.saved().await?.contains(&id),
-            State::Starting | State::Pausing => false,
-            State::Failed => !saved.contains(&id),
-            State::Stopping => true,
-        };
-        if fits {
-            return Ok(());
-        }
-        let reason = match state {
-            // Only a crash leaves these behind. If everything was saved, nothing is lost.
-            State::Starting | State::Pausing | State::Failed if saved.contains(&id) => {
-                store.finish_pause(id, state, String::new()).await?;
-                return Ok(());
-            }
-            State::Starting => "the server stopped while this was starting",
-            State::Pausing => "the server stopped while this was being paused",
-            State::Paused => "what was saved is missing",
-            _ => "the sandbox stopped unexpectedly",
-        };
-        Ok(store.fail(id, state, reason).await?)
-    }
-
-    /// Deletes saved files that no record needs, and records whose files are gone.
-    async fn clean_up_saved(&self, saved: &[String]) -> Result<(), Error> {
-        let store = &self.0.store;
-        for id in saved {
-            let Some(_busy) = self.mark_busy(id) else {
-                continue;
-            };
-            // Read it now, because it may have been recorded after the files were listed.
-            let state = store.get(id.clone()).await?.map(|found| found.state);
-            let needed = match state {
-                None => store.snapshot(id.clone()).await?.is_some(),
-                Some(state) => state != State::Running,
-            };
-            if !needed {
-                self.forget_saved(id).await;
-            }
-        }
-        if self.can_save() {
-            for snapshot in store.snapshots().await? {
-                // It may be newer than the list.
-                let gone = !saved.contains(&snapshot.id)
-                    && !self.0.orchestrator.saved().await?.contains(&snapshot.id);
-                if gone {
-                    eprintln!("bloodbox: the files of snapshot {} are gone", snapshot.id);
-                    store.remove_snapshot(snapshot.id).await?;
-                }
-            }
-        }
-        Ok(())
+        self.get(id)
+            .await
+            .map_or_else(|error| error, |found| wrong_state(&found))
     }
 
     /// Axum drops a handler when its client disconnects. Running the work in its own task means a
     /// sandbox can't be left half started or half stopped. The tracker lets shutdown wait for it.
-    async fn finish_even_if_disconnected<T: Send + 'static>(
+    pub(crate) async fn finish_even_if_disconnected<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, Error>> + Send + 'static,
     ) -> Result<T, Error> {
@@ -1002,7 +623,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     }
 }
 
-fn vm_spec(sandbox: &Sandbox, snapshot: Option<String>) -> VmSpec {
+pub(crate) fn vm_spec(sandbox: &Sandbox, snapshot: Option<String>) -> VmSpec {
     VmSpec {
         id: sandbox.id.clone(),
         image: sandbox.image.clone(),
@@ -1047,7 +668,7 @@ pub(crate) fn with_proxy(
     env
 }
 
-fn no_room(answer: Insert, limits: Limits) -> Result<(), Error> {
+pub(crate) fn no_room(answer: Insert, limits: Limits) -> Result<(), Error> {
     match answer {
         Insert::Added => Ok(()),
         Insert::TooMany => Err(Error::LimitReached(limits.max_sandboxes)),
@@ -1089,7 +710,7 @@ pub(crate) fn answer(
     }
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub(crate) fn validate_name(name: &str) -> Result<(), Error> {
     let allowed = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
     if name.len() > MAX_NAME_LEN || !name.bytes().all(allowed) {
         let message = "name must be 1 to 40 lowercase letters, digits or hyphens";
@@ -1112,7 +733,7 @@ fn validate_size(new: &Sandbox) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_timeout(minutes: u32) -> Result<(), Error> {
+pub(crate) fn validate_timeout(minutes: u32) -> Result<(), Error> {
     if (1..=MAX_TIMEOUT_MINUTES).contains(&minutes) {
         Ok(())
     } else {
@@ -1143,6 +764,18 @@ fn still_starting(id: &str) -> Error {
     }
 }
 
+/// Why something that needs a running sandbox can't be done with this one.
+pub(crate) fn wrong_state(found: &Sandbox) -> Error {
+    let Sandbox { id, state, .. } = found;
+    let (code, message) = match state {
+        // It was read after the problem, for example because it was resumed in between.
+        State::Running => ("busy", format!("sandbox {id} changed just now, try again")),
+        State::Paused => ("paused", format!("sandbox {id} is paused")),
+        _ => ("not_running", format!("sandbox {id} is {}", state.as_str())),
+    };
+    Error::Conflict { code, message }
+}
+
 /// Something else is happening to this sandbox right now.
 fn busy(found: &Sandbox) -> Error {
     let id = &found.id;
@@ -1162,12 +795,12 @@ pub(crate) fn unexpected() -> Error {
     Error::Backend("the sandbox sent an unexpected answer".into())
 }
 
-fn expiry(now: OffsetDateTime, minutes: u32) -> Result<String, Error> {
+pub(crate) fn expiry(now: OffsetDateTime, minutes: u32) -> Result<String, Error> {
     timestamp(now + Duration::from_secs(u64::from(minutes) * 60))
 }
 
 /// Whole seconds always have the same length, so these can be compared as text.
-fn timestamp(at: OffsetDateTime) -> Result<String, Error> {
+pub(crate) fn timestamp(at: OffsetDateTime) -> Result<String, Error> {
     at.replace_nanosecond(0)
         .map_err(|error| error.to_string())
         .and_then(|at| at.format(&Rfc3339).map_err(|error| error.to_string()))
@@ -1179,4 +812,38 @@ pub(crate) fn random_hex() -> Result<String, Error> {
     getrandom::fill(&mut bytes)
         .map_err(|error| Error::Internal(format!("random bytes: {error}")))?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_sandbox_is_never_refused_because_it_runs() {
+        for (state, wanted, text) in [
+            (State::Running, "busy", "changed just now, try again"),
+            (State::Paused, "paused", "is paused"),
+            (State::Pausing, "not_running", "is pausing"),
+            (State::Starting, "not_running", "is starting"),
+            (State::Failed, "not_running", "is failed"),
+        ] {
+            let found = Sandbox {
+                id: "abc".into(),
+                name: String::new(),
+                state,
+                reason: String::new(),
+                created_at: String::new(),
+                expires_at: String::new(),
+                image: DEFAULT_IMAGE.into(),
+                cpus: 1,
+                memory_mb: 512,
+                internet: true,
+                allow_hosts: Vec::new(),
+                secrets: Vec::new(),
+            };
+            let error = wrong_state(&found);
+            assert_eq!(error.to_string(), format!("sandbox abc {text}"));
+            assert!(matches!(error, Error::Conflict { code, .. } if code == wanted));
+        }
+    }
 }

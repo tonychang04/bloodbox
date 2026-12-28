@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::http::remove_hop_by_hop;
 use crate::orchestrator::Orchestrator;
+use crate::public_url::PublicUrl;
 use crate::sandboxes::{Error, Sandboxes};
-use crate::web::PublicUrl;
 
 /// Each link can be used by this many connections at once, so one visitor can't use up the server.
 const MAX_CONNECTIONS: usize = 64;
@@ -34,7 +34,7 @@ const MAX_CONNECTIONS: usize = 64;
 const ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
 /// The same, if the request has a body that has to arrive first.
 const UPLOAD_TIMEOUT: Duration = Duration::from_mins(30);
-/// How often an open WebSocket checks that its link still exists.
+/// How often an open connection checks that its link still exists.
 const CHECK_LINK: Duration = Duration::from_secs(5);
 
 struct Previews<O> {
@@ -214,12 +214,15 @@ async fn show<O: Orchestrator>(
         .headers_mut()
         .entry(header::REFERRER_POLICY)
         .or_insert(HeaderValue::from_static("same-origin"));
+    let (sandboxes, token) = (previews.sandboxes.clone(), token.to_owned());
+    let removed = async move { removed(&sandboxes, &token).await };
     // The connection counts until the whole answer was sent.
     Ok(response.map(|body| {
-        Body::from_stream(Body::new(body).into_data_stream().map(move |part| {
+        let parts = Body::new(body).into_data_stream().map(move |part| {
             let _still_open = &open;
             part
-        }))
+        });
+        Body::from_stream(parts.take_until(removed))
     }))
 }
 

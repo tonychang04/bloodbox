@@ -2,19 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::future::ready;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use bloodbox_agent::protocol::{
-    Command, PROXY_PORT, Process, Request, Response, Size, read_message, write_message,
+    Command, MAX_READ_BYTES, PROXY_PORT, Process, Request, Response, Size, read_message,
+    write_message,
 };
 use futures_util::stream::{once, unfold};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::orchestrator::{self, Orchestrator};
 use crate::sandboxes::{
-    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy,
+    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy, wrong_state,
 };
 use crate::store::{Port, State};
 
@@ -72,7 +74,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         }
     }
 
-    /// Reads a program's output from `offset` on. If there is none yet, waits for it.
+    /// Reads a program's output from `offset` on. If there is no whole character yet, waits for it.
     ///
     /// # Errors
     /// Fails if the program doesn't exist, the wait is too long or the sandbox isn't running.
@@ -87,26 +89,49 @@ impl<O: Orchestrator> Sandboxes<O> {
             let message = format!("wait_seconds must be at most {MAX_WAIT_SECONDS}");
             return Err(invalid("invalid_timeout", message));
         }
+        let deadline = Instant::now() + Duration::from_secs(wait_seconds.into());
+        loop {
+            let wait_ms = left_ms(deadline);
+            let (found, start, mut body) = self.ask_output(id, process, offset, wait_ms).await?;
+            let end = start.saturating_add(body.len() as u64);
+            // The rest of a character that was cut in half comes with the next answer.
+            if found.running || body.len() >= MAX_READ_BYTES {
+                body.truncate(whole_characters(&body));
+            }
+            let only_half = body.is_empty() && end > start;
+            let wait_ms = left_ms(deadline);
+            if only_half && wait_ms > 0 {
+                // Asking for the same output again would be answered at once, so wait for what follows it.
+                self.ask_output(id, process, end, wait_ms).await?;
+                continue;
+            }
+            return Ok(Output {
+                process: found,
+                next_offset: start.saturating_add(body.len() as u64),
+                offset: start,
+                output: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+    }
+
+    /// Returns the program, where its output starts, and the output.
+    async fn ask_output(
+        &self,
+        id: &str,
+        process: u32,
+        offset: u64,
+        wait_ms: u32,
+    ) -> Result<(Process, u64, Vec<u8>), Error> {
         let request = Request::ReadProcess {
             id: process,
             offset,
-            wait_ms: wait_seconds * 1000,
+            wait_ms,
         };
-        let limit = std::time::Duration::from_secs(wait_seconds.into());
-        let (response, mut body) = self.ask(id, request, &[], limit).await?;
-        let Response::ProcessOutput { process, offset } = response else {
-            return Err(unexpected());
-        };
-        // The rest of a character that was cut in half comes with the next answer.
-        if process.running {
-            body.truncate(whole_characters(&body));
+        let limit = Duration::from_millis(wait_ms.into());
+        match self.ask(id, request, &[], limit).await? {
+            (Response::ProcessOutput { process, offset }, body) => Ok((process, offset, body)),
+            _ => Err(unexpected()),
         }
-        Ok(Output {
-            process,
-            next_offset: offset.saturating_add(body.len() as u64),
-            offset,
-            output: String::from_utf8_lossy(&body).into_owned(),
-        })
     }
 
     /// Everything a program prints, from the oldest kept output until it ends.
@@ -193,7 +218,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(invalid("invalid_port", message));
         }
         if !matches!(found.state, State::Running | State::Paused) {
-            return Err(self.why_not(id).await);
+            return Err(wrong_state(&found));
         }
         let port = Port {
             token: random_hex()?,
@@ -227,8 +252,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     }
 
     async fn ask_now(&self, id: &str, request: Request) -> Result<Response, Error> {
-        let limit = std::time::Duration::ZERO;
-        Ok(self.ask(id, request, &[], limit).await?.0)
+        Ok(self.ask(id, request, &[], Duration::ZERO).await?.0)
     }
 
     /// Sends a request after which the connection carries something else.
@@ -247,6 +271,11 @@ impl<O: Orchestrator> Sandboxes<O> {
             _ => Err(unexpected()),
         }
     }
+}
+
+fn left_ms(deadline: Instant) -> u32 {
+    let left = deadline.saturating_duration_since(Instant::now());
+    u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
 }
 
 /// How much of this is complete UTF-8, or not UTF-8 at all.

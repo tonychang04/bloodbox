@@ -431,8 +431,9 @@ fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
     });
     let path = format!("{}/exec", sandbox(&exec.id));
     let result: CommandResult = client.json("POST", &path, &body)?;
-    print!("{}", result.stdout);
-    eprint!("{}", result.stderr);
+    // Unlike `print!`, this doesn't panic if nobody reads the output anymore.
+    print(io::stdout(), &result.stdout)?;
+    print(io::stderr(), &result.stderr)?;
     if result.truncated {
         eprintln!("bloodbox: some output was cut off");
     }
@@ -489,6 +490,12 @@ fn programs(client: &Client, command: Command) -> Result<()> {
     Ok(())
 }
 
+fn print(mut to: impl Write, text: &str) -> Result<()> {
+    to.write_all(text.as_bytes())
+        .and_then(|()| to.flush())
+        .map_err(|error| error.to_string())
+}
+
 /// Asks for the next part of the output again and again.
 fn logs(client: &Client, path: &str, follow: bool) -> Result<()> {
     let mut stdout = io::stdout().lock();
@@ -497,10 +504,7 @@ fn logs(client: &Client, path: &str, follow: bool) -> Result<()> {
     loop {
         let path = format!("{path}?offset={offset}&wait_seconds={wait}");
         let next: Output = client.json("GET", &path, &Value::Null)?;
-        stdout
-            .write_all(next.output.as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(|error| error.to_string())?;
+        print(&mut stdout, &next.output)?;
         if next.output.is_empty() && !(follow && next.process.running) {
             return Ok(());
         }

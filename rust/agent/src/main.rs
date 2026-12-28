@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox_agent::Background;
+use bloodbox_agent::{Background, accept};
 use tokio::io::{AsyncWriteExt, copy, stdin, stdout};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -50,7 +50,7 @@ async fn listen_unix() -> io::Result<()> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
     let background = Background::default();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = accept(|| listener.accept()).await;
         let background = background.clone();
         tokio::spawn(async move {
             if let Err(error) = bloodbox_agent::serve(stream, &background).await {
@@ -101,15 +101,7 @@ async fn listen_for_setup() -> io::Result<()> {
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, SETUP_PORT))?;
     loop {
-        // Without this helper, the sandbox could never be restored again, so it goes on after a problem.
-        let (stream, from) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                eprintln!("bloodbox-agent: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+        let (stream, from) = accept(|| listener.accept()).await;
         if from.cid() != VMADDR_CID_HOST {
             continue;
         }
@@ -130,7 +122,7 @@ async fn listen() -> io::Result<()> {
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, VSOCK_PORT))?;
     let background = Background::default();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = accept(|| listener.accept()).await;
         let background = background.clone();
         tokio::spawn(async move {
             if let Err(error) = bloodbox_agent::serve(stream, &background).await {
