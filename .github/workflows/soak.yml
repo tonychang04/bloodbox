@@ -1,0 +1,93 @@
+name: Soak
+on:
+  push:
+    branches: [soak]
+permissions:
+  contents: read
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [firecracker]
+        version: [rust, blood]
+        code: [old, new-1, new-2, new-3]
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Use the newest stress test with either code
+        run: |
+          cp scripts/stress.py "$RUNNER_TEMP/stress.py"
+          if [ "${{ matrix.code }}" = old ]; then git checkout -q 0c1f44a; fi
+      - name: Build
+        working-directory: rust
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release -p bloodbox
+          cargo build --locked --release -p bloodbox-agent --target x86_64-unknown-linux-musl
+          echo "SERVER=$PWD/target/release/bloodbox" >> "$GITHUB_ENV"
+          echo "AGENT=$PWD/target/x86_64-unknown-linux-musl/release/bloodbox-agent" >> "$GITHUB_ENV"
+      - name: Install Blood
+        if: matrix.version == 'blood'
+        run: |
+          file="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
+      - name: Build the Blood version
+        if: matrix.version == 'blood'
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood build bloodbox.main -o "$RUNNER_TEMP/bloodbox-blood"
+          blood build agent.main -o "$RUNNER_TEMP/bloodbox-agent-blood"
+          echo "SERVER=$RUNNER_TEMP/bloodbox-blood" >> "$GITHUB_ENV"
+          echo "AGENT=$RUNNER_TEMP/bloodbox-agent-blood" >> "$GITHUB_ENV"
+      - name: Test the Blood agent with the Rust agent's tests
+        if: matrix.version == 'blood' && matrix.backend == 'docker'
+        working-directory: rust
+        run: |
+          "$AGENT" --unix /tmp/agent-test.sock &
+          "$AGENT" --check /tmp/agent-test.sock
+          AGENT_SOCKET=/tmp/agent-test.sock cargo test --locked -p bloodbox-agent --test agent -- --test-threads=1
+          kill %1
+      - name: Compare both websites
+        if: matrix.version == 'blood' && matrix.backend == 'docker'
+        run: scripts/compare-web.sh rust/target/release/bloodbox "$SERVER"
+      - name: Start with Docker
+        if: matrix.backend == 'docker'
+        run: |
+          deploy/build-image.sh default images/default
+          key=$(openssl rand -hex 32)
+          echo "::add-mask::$key"
+          echo "BLOODBOX_API_KEY=$key" >> "$GITHUB_ENV"
+          export BLOODBOX_API_KEY=$key BLOODBOX_BACKEND=docker
+          export BLOODBOX_AGENT=$AGENT
+          nohup "$SERVER" > server.log 2>&1 &
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8080/healthz && exit 0; sleep 0.2; done
+          cat server.log; exit 1
+      - name: Install with Firecracker
+        if: matrix.backend == 'firecracker'
+        run: |
+          sudo BLOODBOX_SERVER="$SERVER" BLOODBOX_AGENT_BINARY="$AGENT" deploy/install.sh
+          # Pretend this machine is small, so the test can oversell it.
+          printf 'BLOODBOX_MEMORY_MB=1024\nBLOODBOX_MEMORY_OVERSELL=2\n' | sudo tee -a /etc/bloodbox/bloodbox.env
+          sudo systemctl restart bloodbox
+          sleep 2
+          key=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+          echo "::add-mask::$key"
+          echo "BLOODBOX_API_KEY=$key" >> "$GITHUB_ENV"
+      - name: Stress it with real microVMs
+        run: sudo --preserve-env=BLOODBOX_API_KEY timeout 500 "$RUNNER_TEMP/stress.py" --installed 60
+      - name: Logs
+        if: failure()
+        run: sudo journalctl -u bloodbox --no-pager | tail -40
