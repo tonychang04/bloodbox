@@ -194,7 +194,8 @@ pub(crate) struct Inner<O> {
     work: TaskTracker,
     /// Sandboxes that are being started or stopped right now.
     busy: Mutex<HashSet<String>>,
-    /// How often each sandbox was paused or copied. Each time cuts its connections.
+    /// Saving a sandbox cuts its connections. The number is odd while it's being saved, and changes with
+    /// each save.
     saves: Mutex<HashMap<String, u64>>,
 }
 
@@ -598,35 +599,48 @@ impl<O: Orchestrator> Sandboxes<O> {
         body: &[u8],
         limit: Duration,
     ) -> Result<(Response, Vec<u8>), Error> {
-        let saves = self.saves().get(id).copied();
-        let asking = async {
-            let mut stream = self.connect(id).await?;
-            let asking = async {
-                write_message(&mut stream, &request, body).await?;
-                read_message(&mut stream).await
-            };
-            answer(timeout(limit + AGENT_GRACE, asking).await)
+        let saves = self.saves_of(id);
+        let mut stream = match self.connect(id).await {
+            Err(Error::Backend(reason)) => return Err(self.why_lost(id, saves, reason).await),
+            other => other?,
         };
-        match asking.await {
-            Err(Error::Backend(reason)) => Err(self.why_lost(id, saves, reason).await),
+        let asking = async {
+            write_message(&mut stream, &request, body).await?;
+            read_message(&mut stream).await
+        };
+        let result = timeout(limit + AGENT_GRACE, asking).await;
+        let is_lost = !matches!(result, Ok(Ok(_)));
+        match answer(result) {
+            Err(Error::Backend(reason)) if is_lost => Err(self.why_lost(id, saves, reason).await),
             other => other,
         }
+    }
+
+    fn saves_of(&self, id: &str) -> u64 {
+        self.saves().get(id).copied().unwrap_or_default()
     }
 
     fn saves(&self) -> MutexGuard<'_, HashMap<String, u64>> {
         self.0.saves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn note_save(&self, id: &str) {
+    pub(crate) fn begin_save(&self, id: &str) {
         *self.saves().entry(id.to_owned()).or_default() += 1;
     }
 
+    pub(crate) fn end_save(&self, id: &str, is_saved: bool) {
+        if let Some(count) = self.saves().get_mut(id) {
+            *count = if is_saved { *count + 1 } else { *count - 1 };
+        }
+    }
+
     /// Why a request got no answer. `saves` is from before it was sent.
-    async fn why_lost(&self, id: &str, saves: Option<u64>, reason: String) -> Error {
+    async fn why_lost(&self, id: &str, saves: u64, reason: String) -> Error {
         if let Err(error) = self.running(id).await {
             return error;
         }
-        if self.saves().get(id).copied() == saves {
+        let now = self.saves_of(id);
+        if now == saves && now.is_multiple_of(2) {
             return Error::Backend(reason);
         }
         Error::Conflict {
