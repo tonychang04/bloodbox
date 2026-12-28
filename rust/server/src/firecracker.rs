@@ -165,6 +165,8 @@ impl Firecracker {
             .map_err(|error| failed("VM folder", &error))?;
         if let Some(snapshot) = &spec.snapshot {
             let saved = self.saved.join(snapshot);
+            // This is quick and comes first, so the memory can't be deleted while the disk is copied.
+            link_memory(&saved, &folder)?;
             if spec.last_use {
                 fs::rename(saved.join(DISK), folder.join(DISK))
                     .map_err(|error| failed("disk", &error))?;
@@ -172,7 +174,6 @@ impl Firecracker {
                 self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
                 copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
             }
-            link_memory(&saved, &folder)?;
             self.restore(spec, slot).await?;
             return self.run_restored(spec, slot).await;
         }
@@ -1037,6 +1038,22 @@ mod tests {
             assert!(frozen.lock().is_ok_and(|frozen| !*frozen));
             assert!(vm.join(DISK).exists());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_memory_of_a_snapshot_is_kept_before_its_disk_is_copied() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        fs::create_dir(&firecracker.vms)?;
+        // The snapshot is being deleted, and its disk is already gone.
+        save(&firecracker.saved.join("snapshot"), &[MEMORY, STATE])?;
+        let spec = VmSpec {
+            snapshot: Some("snapshot".into()),
+            ..spec(false)
+        };
+        assert!(firecracker.boot(&spec, 0).await.is_err());
+        assert!(firecracker.vms.join("abc").join(MEMORY).exists());
         Ok(())
     }
 
