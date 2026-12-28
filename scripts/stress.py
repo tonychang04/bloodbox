@@ -249,11 +249,17 @@ def copy_while_used():
     clients = [threading.Thread(target=use) for _ in range(8)]
     for client in clients:
         client.start()
-    for _ in range(3):
+    copies = 0
+    # Clean-up can be busy with it for a moment, which is refused.
+    deadline = time.monotonic() + 90
+    while copies < 3 and time.monotonic() < deadline:
         if saved := ask("snapshot", "POST", f"{here}/snapshot", {}):
+            copies += 1
             ask("delete snapshot", "DELETE", f"/snapshots/{saved['id']}")
         else:
-            problems.append("a sandbox that is used couldn't be copied")
+            time.sleep(0.2)
+    if copies < 3:
+        problems.append(f"a sandbox that is used could only be copied {copies} times")
     copying.clear()
     for client in clients:
         client.join()

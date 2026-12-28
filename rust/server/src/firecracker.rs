@@ -97,6 +97,8 @@ struct Vm {
     proxy: Option<AbortOnDropHandle<()>>,
     /// It's being saved, so it can't answer.
     is_frozen: bool,
+    /// Its connections are gone once it goes on.
+    will_be_cut: bool,
     /// Changes each time the VM's connections were cut.
     cuts: watch::Sender<u64>,
 }
@@ -236,6 +238,7 @@ impl Firecracker {
                 process: None,
                 proxy: None,
                 is_frozen: false,
+                will_be_cut: false,
                 cuts: watch::Sender::new(0),
             },
         );
@@ -443,10 +446,18 @@ impl Firecracker {
         }
     }
 
+    fn will_be_cut(&self, id: &str) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.will_be_cut = true;
+        }
+    }
+
     fn thaw(&self, id: &str) {
         if let Some(vm) = self.running().get_mut(id) {
             vm.is_frozen = false;
-            vm.cuts.send_modify(|cuts| *cuts += 1);
+            if std::mem::take(&mut vm.will_be_cut) {
+                vm.cuts.send_modify(|cuts| *cuts += 1);
+            }
         }
     }
 
@@ -481,6 +492,7 @@ impl Firecracker {
 
     /// Writes the memory and state of a VM whose CPUs are paused.
     async fn write_memory(&self, id: &str, into: &Path) -> Result<(), VmError> {
+        self.will_be_cut(id);
         let paths = json!({
             "snapshot_type": "Full",
             "snapshot_path": into.join(STATE),
@@ -822,11 +834,11 @@ impl Orchestrator for Firecracker {
             }
             let cuts = self.running().get(id).map(|vm| vm.cuts.subscribe());
             let cuts = cuts.ok_or_else(|| VmError("agent: the VM is gone".into()))?;
-            match self.connect_to(id, VSOCK_PORT).await {
-                Ok(stream) => return Ok(Box::new(Connection::new(stream, cuts))),
-                // Nothing was sent yet, so it can be tried again once the VM goes on.
-                Err(error) if !self.is_frozen(id) => return Err(error),
-                Err(_) => {}
+            let connected = self.connect_to(id, VSOCK_PORT).await;
+            // If it was saved in between, this connection may be dead. Nothing was sent yet, so it can be
+            // tried again once the VM goes on.
+            if !self.is_frozen(id) && matches!(cuts.has_changed(), Ok(false) | Err(_)) {
+                return Ok(Box::new(Connection::new(connected?, cuts)));
             }
         }
     }
@@ -1168,6 +1180,9 @@ mod tests {
             assert!(firecracker.is_alive("abc"), "slow {slow}, pause {pause}");
             assert!(frozen.lock().is_ok_and(|frozen| !*frozen));
             assert!(!firecracker.is_frozen("abc"));
+            // Without a freeze that worked, nothing was saved.
+            let cuts = firecracker.running().get("abc").map(|vm| *vm.cuts.borrow());
+            assert_eq!(cuts, Some(0));
             assert!(vm.join(DISK).exists());
         }
         Ok(())
@@ -1199,6 +1214,7 @@ mod tests {
         };
         // The next save cuts it, although the other side stays open.
         firecracker.set_frozen("abc", true);
+        firecracker.will_be_cut("abc");
         firecracker.thaw("abc");
         let mut received = Vec::new();
         let ended = timeout(Duration::from_mins(1), connected.read_to_end(&mut received)).await;

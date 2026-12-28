@@ -33,3 +33,19 @@ test "a request ends when a save cut its connection" {
         assert took < 5_000_000_000
     }
 }
+
+test "only a real save cuts connections" {
+    let vms = new_vms()
+    std.sync.Shared.with_mutex(vms, { mut all => all.insert("abc", RunningVm { slot: 0, memory_mb: 128, pid: 1 }) })
+    // It could not be frozen, so nothing was saved.
+    set_frozen(vms, "abc", true)
+    thaw(vms, "abc")
+    let refused = cuts_of(vms, "abc")
+    set_frozen(vms, "abc", true)
+    will_be_cut(vms, "abc")
+    thaw(vms, "abc")
+    let saved = cuts_of(vms, "abc")
+    std.sync.Shared.release_mutex(move vms)
+    assert refused == 0
+    assert saved == 1
+}
