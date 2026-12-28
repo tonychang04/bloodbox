@@ -218,9 +218,20 @@ fn set_up(setup: Setup) needs { Vsock, std.sys.Process } fails { bloodbox.VmErro
     }
 }
 
-/// Only the server may change the clock and the address, not programs in the sandbox.
-fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+fn one_at_a_time() -> std.sync.Shared<std.sync.Mutex<u8>> { std.sync.Shared.new_mutex<u8>(0) }
+
+/// A connection from before a pause can look open for a while. With several workers, it doesn't hold up the
+/// next one.
+fn listen_for_setup() -> u8 needs { Vsock, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let listener = vsock_listen(SETUP_PORT) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
+    let applying = one_at_a_time()
+    defer std.sync.Shared.release_mutex(move applying)
+    std.tasks.parallel_for(8) { _ => answer_setups(listener, applying) }
+    1
+}
+
+/// Only the server may change the clock and the address, not programs in the sandbox.
+fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<u8>>) needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let failures: u64 = 0
     loop {
         let from = vsock_address(0, 0)
@@ -229,7 +240,7 @@ fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.P
         let raw = Vsock.accept(listener, mut from, mut length) catch {
             std.os.Errno { code } => {
                 failures += 1
-                if failures > 600 { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 }
+                if failures > 600 { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return }
                 std.sys.Clock.sleep(std.time.millis(100))
                 continue
             },
@@ -241,7 +252,9 @@ fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.P
                 let deadline = std.sys.Clock.now() + 10_000 * NS_PER_MS
                 let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, deadline)?
                 let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE, deadline)?
-                set_up(std.json.decode<Setup>(std.text.from_utf8_lossy(json))?)?
+                let setup = std.json.decode<Setup>(std.text.from_utf8_lossy(json))?
+                // The server asks again if an answer takes long. Two at once would undo each other's steps.
+                std.sync.Shared.with_mutex(applying, { mut _held => set_up(setup)? })
                 answer("written", [])
             } catch {
                 bloodbox.VmError { reason } => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: "other", message: reason }, body: [] },
