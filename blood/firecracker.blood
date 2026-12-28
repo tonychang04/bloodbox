@@ -439,13 +439,15 @@ fn set_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id:
     })
 }
 
-fn is_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> bool {
-    std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.is_frozen, .None => false } })
+/// Not if the VM has ended, because nothing may wait for it then.
+fn is_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> bool needs { Children } {
+    let is_marked = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.is_frozen, .None => false } })
+    is_marked && is_alive(vms, id)
 }
 
 /// Connects to the agent. A VM that is being saved can't answer, so this waits until it goes on.
 fn connect_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str) -> std.os.Fd
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError }
+    needs { Children, std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError }
 {
     loop {
         while is_frozen(vms, id) { std.sys.Clock.sleep(std.time.millis(50)) }

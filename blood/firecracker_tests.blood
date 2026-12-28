@@ -1,0 +1,18 @@
+namespace bloodbox
+
+test "nothing waits for a frozen VM that has ended" {
+    provide { std.sys.Host, std.os.Libc, Children } {
+        let vms = new_vms()
+        // No process of this test has this number, so it counts as ended.
+        std.sync.Shared.with_mutex(vms, { mut all => all.insert("abc", RunningVm { slot: 0, memory_mb: 128, pid: 999_999, is_frozen: true }) })
+        let is_waiting = is_frozen(vms, "abc")
+        // Without this check, the next step would never end.
+        assert !is_waiting
+        let is_refused = match move (try connect_agent(vms, "/tmp/bbx-no-such-folder", "abc")) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); false },
+            .Err(_) => true,
+        }
+        std.sync.Shared.release_mutex(move vms)
+        assert is_refused
+    }
+}
