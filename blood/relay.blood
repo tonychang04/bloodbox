@@ -226,6 +226,7 @@ fn wait_for_answer(client: std.os.Fd, program: Ends, mut request: Flow, mut afte
     let last = std.sys.Clock.now()
     loop {
         while head_end(after.view_of()) is .Some(end) {
+            if end > MAX_HEAD { return .Broken }
             let before = std.bytes.Bytes.new()
             before.push_bytes(after.view_of()[..end])
             let .Some(head) = split_head(mut after) else { return .Broken }
