@@ -3,16 +3,16 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::pin::pin;
 use std::process::Stdio;
+use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags, open};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep};
 
 use crate::exec::{OUTPUT_GRACE, kill_all};
 use crate::protocol::{Response, Size, TerminalFrame, write_message};
@@ -52,22 +52,10 @@ where
     let output = File::from_std(controller.try_clone()?.into());
     let input = File::from_std(controller.try_clone()?.into());
     let (from_client, mut to_client) = tokio::io::split(stream);
-    let code = {
-        let mut showing = pin!(show(output, &mut to_client));
-        tokio::select! {
-        // This fails if the client left. It ends if nothing uses the terminal anymore.
-        shown = &mut showing => match shown {
-            Ok(()) => Some(child.wait().await?.code()),
-            Err(_) => None,
-        },
-        status = child.wait() => {
-            // Background jobs can keep the terminal open. Only wait for the shell's last words.
-            let _ = timeout(OUTPUT_GRACE, &mut showing).await;
-            Some(status?.code())
-        }
+    let code = tokio::select! {
+        shown = show(output, &mut to_client, &mut child) => Some(shown?),
         // The client left, or it sent something that makes no sense.
         _ = follow(from_client, input, &controller) => None,
-        }
     };
     if let Some(id) = id {
         kill_all(id);
@@ -80,16 +68,38 @@ where
     Ok(())
 }
 
-/// Sends what the terminal shows, until nothing uses the terminal anymore.
-async fn show(mut output: File, client: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+/// Sends what the terminal shows, until the shell has ended. Returns its exit code.
+async fn show(
+    mut output: File,
+    client: &mut (impl AsyncWrite + Unpin),
+    shell: &mut Child,
+) -> io::Result<Option<i32>> {
     let mut buffer = vec![0; 16 * 1024];
-    // Linux reports an error, not the end, once the last program closed the terminal.
-    while let Ok(count @ 1..) = output.read(&mut buffer).await {
+    let mut ended = None;
+    // Background jobs can keep the terminal open, so this only waits a moment for the shell's last words.
+    let last_words = sleep(Duration::MAX);
+    tokio::pin!(last_words);
+    loop {
+        // A frame is only written outside of this, so it's never cut off in the middle.
+        let count = tokio::select! {
+            count = output.read(&mut buffer) => count,
+            status = shell.wait(), if ended.is_none() => {
+                ended = Some(status?.code());
+                last_words.as_mut().reset(Instant::now() + OUTPUT_GRACE);
+                continue;
+            }
+            () = &mut last_words => break,
+        };
+        // Linux reports an error, not the end, once the last program closed the terminal.
+        let Ok(count @ 1..) = count else { break };
         TerminalFrame::Data(buffer[..count].to_vec())
             .write(client)
             .await?;
     }
-    Ok(())
+    match ended {
+        Some(code) => Ok(code),
+        None => Ok(shell.wait().await?.code()),
+    }
 }
 
 /// Passes on what the client types.

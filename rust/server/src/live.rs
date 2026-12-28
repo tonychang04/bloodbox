@@ -1,13 +1,14 @@
 //! What goes on inside a running sandbox: background programs, terminals and shared ports.
 
 use std::collections::BTreeMap;
+use std::future::ready;
 
 use axum::body::Bytes;
 use bloodbox_agent::protocol::{
     Command, Process, Request, Response, Size, read_message, write_message,
 };
-use futures_util::Stream;
-use futures_util::stream::unfold;
+use futures_util::stream::{once, unfold};
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -117,8 +118,9 @@ impl<O: Orchestrator> Sandboxes<O> {
     ) -> Result<impl Stream<Item = Result<Bytes, Error>> + Send + 'static, Error> {
         let first = self.read_process(id, process, 0, 0).await?;
         let (sandboxes, id) = (self.clone(), id.to_owned());
-        let start = first.offset;
-        Ok(unfold(start, move |offset| {
+        let start = first.next_offset;
+        let first = once(ready(Ok(Bytes::from(first.output))));
+        Ok(first.chain(unfold(start, move |offset| {
             let (sandboxes, id) = (sandboxes.clone(), id.clone());
             async move {
                 loop {
@@ -132,7 +134,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                     }
                 }
             }
-        }))
+        })))
     }
 
     /// Kills a program and everything it started. An ended one stays as it is.

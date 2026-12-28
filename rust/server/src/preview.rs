@@ -16,6 +16,7 @@ use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
+use hyper::body::Body as _;
 use hyper::client::conn::http1;
 use hyper::upgrade;
 use hyper_util::rt::TokioIo;
@@ -187,7 +188,13 @@ async fn show<O: Orchestrator>(
 
     let client = upgrade::on(&mut request);
     prepare(&mut request, port, host, previews.url.https)?;
-    let mut response = timeout(ANSWER_TIMEOUT, program.send_request(request))
+    // Nobody knows how long an upload takes.
+    let limit = if request.body().is_end_stream() {
+        ANSWER_TIMEOUT
+    } else {
+        Duration::MAX
+    };
+    let mut response = timeout(limit, program.send_request(request))
         .await
         .map_err(|_| {
             let message = format!("The program on port {port} took too long to answer.");
