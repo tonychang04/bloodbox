@@ -13,13 +13,11 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::exec::{OUTPUT_GRACE, kill_all, shell};
-use crate::protocol::{Command, MAX_OUTPUT_BYTES, Process, Reply, Response};
+use crate::protocol::{Command, MAX_OUTPUT_BYTES, MAX_READ_BYTES, Process, Reply, Response};
 
 /// How many can run at once. As many finished ones are remembered.
 const MAX_PROCESSES: usize = 32;
 const CHECK_GROUP: Duration = Duration::from_millis(100);
-/// The most output in one answer.
-const MAX_READ_BYTES: usize = 256 * 1024;
 
 /// All programs of this sandbox, oldest first.
 #[derive(Clone, Default)]
