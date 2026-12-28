@@ -100,12 +100,25 @@ TOOLS: dict[str, Tool] = {
 }
 
 
+TYPES: dict[str, type] = {"string": str, "integer": int, "boolean": bool, "array": list}
+
+
+def _fits(value: Any, schema: dict[str, Any]) -> bool:
+    # In Python, True is also an int.
+    if not isinstance(value, TYPES[schema["type"]]) or (schema["type"] == "integer" and isinstance(value, bool)):
+        return False
+    return schema["type"] != "array" or all(_fits(item, schema["items"]) for item in value)
+
+
 def _call(server: Bloodbox, name: str, args: dict[str, Any]) -> dict[str, Any]:
     _, properties, required, run = TOOLS[name]
     try:
         unknown, missing = sorted(args.keys() - properties.keys()), [key for key in required if key not in args]
         if unknown or missing:
             raise ValueError(f"missing: {missing}, unknown: {unknown}")
+        for key, value in args.items():
+            if not _fits(value, properties[key]):
+                raise ValueError(f"{key} has to be of type {properties[key]['type']}")
         found = run(server, dict(args))
         text = found if isinstance(found, str) else json.dumps(found, ensure_ascii=False)
         return {"content": [{"type": "text", "text": text}], "isError": False}
@@ -123,7 +136,9 @@ def answer(server: Bloodbox, message: Any) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "not a request"}}
     if "id" not in message:
         return None
-    method, params = message["method"], message.get("params") or {}
+    method, params = message["method"], message.get("params", {})
+    if not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "params has to be an object"}}
     result: dict[str, Any]
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -140,8 +155,11 @@ def answer(server: Bloodbox, message: Any) -> dict[str, Any] | None:
             {"name": name, "description": text, "inputSchema": {"type": "object", "properties": properties, "required": required}}
             for name, (text, properties, required, _) in TOOLS.items()
         ]}
-    elif method == "tools/call" and params.get("name") in TOOLS:
-        result = _call(server, params["name"], params.get("arguments") or {})
+    elif method == "tools/call" and isinstance(params.get("name"), str) and params["name"] in TOOLS:
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "arguments has to be an object"}}
+        result = _call(server, params["name"], args)
     else:
         code, text = (-32602, "unknown tool") if method == "tools/call" else (-32601, "unknown method")
         return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": code, "message": text}}
@@ -153,7 +171,13 @@ def serve(server: Bloodbox, source: TextIO, sink: TextIO) -> None:
         if not line.strip():
             continue
         try:
-            reply = answer(server, json.loads(line))
+            message = json.loads(line)
+            reply: Any
+            if isinstance(message, list) and message:
+                # Version 2025-03-26 allows several messages at once.
+                reply = [one for one in (answer(server, each) for each in message) if one is not None] or None
+            else:
+                reply = answer(server, message)
         except ValueError:
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}}
         if reply is not None:

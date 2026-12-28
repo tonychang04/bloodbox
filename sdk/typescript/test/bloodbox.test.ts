@@ -1,7 +1,10 @@
 // Runs against a real server with the fake backend. Start them with sdk/test.sh.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, test } from "node:test";
-import { inspect } from "node:util";
+import { inspect, promisify } from "node:util";
 
 import { Bloodbox, BloodboxError } from "../src/index.js";
 
@@ -48,6 +51,23 @@ test("saving and copying", async () => {
   const copies = [...(await sandbox.fork({ count: 2 })), await server.create({ snapshot: snapshot.id })];
   for (const copy of copies) assert.equal(await copy.readText("/work/mark"), "1");
   assert.deepEqual(await server.snapshots(), [snapshot]);
+});
+
+test("the key goes to no proxy or redirect", async () => {
+  const seen: string[] = [];
+  const trap = createServer((request, response) => {
+    seen.push(`${request.url} ${request.headers.authorization}`);
+    response.writeHead(307, { Location: "/elsewhere" }).end();
+  });
+  await new Promise<void>((done) => trap.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(trap.address() as AddressInfo).port}`;
+  const env = { ...process.env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: url, http_proxy: url, NO_PROXY: "", no_proxy: "" };
+  const script = 'import { Bloodbox } from "./dist/src/index.js"; await new Bloodbox().list();';
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { env });
+  assert.deepEqual(seen, []);
+  await assert.rejects(new Bloodbox({ url, apiKey: "key" }).list(), refusedWith("unknown"));
+  assert.deepEqual(seen, ["/v1/sandboxes Bearer key"]);
+  trap.close();
 });
 
 test("mistakes are explained, and the key stays hidden", async () => {

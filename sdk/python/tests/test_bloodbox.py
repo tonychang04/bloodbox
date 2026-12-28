@@ -54,6 +54,8 @@ class Client(unittest.TestCase):
         secret = Secret("api.test.com", "X-Key", "hunter2")
         sandbox = self.server.create(allow_hosts=["*.pypi.org"], secrets=[secret])
         self.assertEqual(sandbox.data["allow_hosts"], ["*.pypi.org"])
+        plain = self.server.create(allow_hosts=["a.com"])
+        self.assertEqual(plain.snapshot().allow_hosts, ["a.com"])
         self.assertNotIn("hunter2", repr(secret) + json.dumps(sandbox.data))
 
     def test_mistakes(self) -> None:
@@ -74,7 +76,7 @@ class Client(unittest.TestCase):
         assert agent.stdin and agent.stdout
         count = 0
 
-        def ask(method: str, params: dict) -> dict:
+        def ask(method: str, params: object) -> dict:
             nonlocal count
             count += 1
             agent.stdin.write(json.dumps({"jsonrpc": "2.0", "id": count, "method": method, "params": params}) + "\n")
@@ -104,6 +106,18 @@ class Client(unittest.TestCase):
         self.assertTrue(use("run_command", sandbox_id=sandbox)[1])
         self.assertEqual(ask("tools/call", {"name": "nope"})["error"]["code"], -32602)
         self.assertEqual(ask("nope", {})["error"]["code"], -32601)
+        # Nothing that a client sends may end the server or change a file by accident.
+        for params in ([1], "x", 5, {"name": []}, {"name": "read_file", "arguments": [1]}):
+            for method in ("tools/call", "initialize") if not isinstance(params, dict) else ("tools/call",):
+                self.assertEqual(ask(method, params)["error"]["code"], -32602)
+        self.assertTrue(use("write_file", sandbox_id=sandbox, path="/work/x", content=None)[1])
+        self.assertTrue(use("create_sandbox", cpus=True)[1])
+        self.assertTrue(use("create_sandbox", allow_hosts=[1])[1])
+        self.assertEqual(use("read_file", sandbox_id=sandbox, path="/work/x"), ("1", False))
+        agent.stdin.write('[{"jsonrpc":"2.0","id":"a","method":"ping"},{"jsonrpc":"2.0","method":"x"},7]\n')
+        agent.stdin.flush()
+        batch = json.loads(agent.stdout.readline())
+        self.assertEqual([one["id"] for one in batch], ["a", None])
         self.assertEqual(use("delete_sandbox", sandbox_id=sandbox), ("deleted", False))
         agent.stdin.close()
         self.assertEqual(agent.wait(10), 0)

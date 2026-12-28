@@ -79,6 +79,7 @@ class Snapshot:
     cpus: int
     memory_mb: int
     internet: bool
+    allow_hosts: list[str]
 
 
 @dataclass(frozen=True)

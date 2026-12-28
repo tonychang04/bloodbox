@@ -11,6 +11,12 @@
  * because the key gives access to everything.
  */
 
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
+
+/** Longer than any command can take. */
+const TIMEOUT_MS = 660_000;
+
 /** The server refused a request. `code` stays the same between versions, and the message can change. */
 export class BloodboxError extends Error {
   constructor(
@@ -131,27 +137,49 @@ export class Bloodbox {
   }
 
   /** Sends one request to the API. `path` starts after `/v1`. */
-  async request(method: string, path: string, body?: string | Uint8Array): Promise<Response> {
-    const response = await fetch(`${this.#url}/v1${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${this.#key}` },
-      // A redirect could send files or commands somewhere else.
-      redirect: "manual",
-      ...(body === undefined ? {} : { body: body as BodyInit }),
+  async request(method: string, path: string, body?: string | Uint8Array): Promise<Uint8Array> {
+    const { status, content } = await this.#send(method, path, body);
+    if (status >= 200 && status < 300) return content;
+    let problem: { code?: string; message?: string } = {};
+    try {
+      problem = JSON.parse(new TextDecoder().decode(content)) ?? {};
+    } catch {
+      // Something in between answered, such as a proxy.
+    }
+    throw new BloodboxError(status, problem.code ?? "unknown", problem.message ?? `the server answered ${status}`);
+  }
+
+  /**
+   * `fetch` gives up after five minutes without an answer, but commands can take ten. This also never follows
+   * redirects, which could send files or commands somewhere else.
+   */
+  #send(method: string, path: string, body?: string | Uint8Array): Promise<{ status: number; content: Uint8Array }> {
+    const url = new URL(`${this.#url}/v1${path}`);
+    const headers: Record<string, string | number> = { Authorization: `Bearer ${this.#key}` };
+    if (body !== undefined) headers["Content-Length"] = Buffer.byteLength(body);
+    return new Promise((resolve, reject) => {
+      const answered = (response: IncomingMessage) => {
+        const parts: Buffer[] = [];
+        response.on("data", (part: Buffer) => parts.push(part));
+        response.on("error", reject);
+        response.on("end", () => resolve({ status: response.statusCode ?? 0, content: new Uint8Array(Buffer.concat(parts)) }));
+      };
+      const options = { method, headers, timeout: TIMEOUT_MS };
+      const request =
+        url.protocol === "https:"
+          ? https.request(url, options, answered)
+          : // Its own agent, because the default one can use a proxy, which would get the key.
+            http.request(url, { ...options, agent: new http.Agent() }, answered);
+      request.on("timeout", () => request.destroy(new Error("the server did not answer in time")));
+      request.on("error", reject);
+      request.end(body);
     });
-    if (response.ok) return response;
-    const problem = (await response.json().catch(() => ({}))) as { code?: string; message?: string };
-    throw new BloodboxError(
-      response.status,
-      problem.code ?? "unknown",
-      problem.message ?? `the server answered ${response.status}`,
-    );
   }
 
   /** Like {@link request}, but with JSON both ways. */
   async json<T>(method: string, path: string, body?: object): Promise<T> {
-    const response = await this.request(method, path, body && JSON.stringify(body));
-    return (await response.json()) as T;
+    const content = await this.request(method, path, body && JSON.stringify(body));
+    return JSON.parse(new TextDecoder().decode(content)) as T;
   }
 
   /** The server's images, limits and use. */
@@ -215,9 +243,8 @@ export class Sandbox {
     return this.#server.json("POST", `${this.#path}/exec`, { command, ...options });
   }
 
-  async read(path: string): Promise<Uint8Array> {
-    const response = await this.#server.request("GET", `${this.#path}/files?path=${encodeURIComponent(path)}`);
-    return new Uint8Array(await response.arrayBuffer());
+  read(path: string): Promise<Uint8Array> {
+    return this.#server.request("GET", `${this.#path}/files?path=${encodeURIComponent(path)}`);
   }
 
   async readText(path: string): Promise<string> {
