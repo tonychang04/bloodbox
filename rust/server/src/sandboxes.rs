@@ -605,20 +605,31 @@ impl<O: Orchestrator> Sandboxes<O> {
         body: &[u8],
         limit: Duration,
     ) -> Result<(Response, Vec<u8>), Error> {
+        Ok(self.ask_over(id, &request, body, limit).await?.0)
+    }
+
+    /// Also returns the connection, which can carry something else afterwards.
+    pub(crate) async fn ask_over(
+        &self,
+        id: &str,
+        request: &Request,
+        body: &[u8],
+        limit: Duration,
+    ) -> Result<((Response, Vec<u8>), Box<dyn Stream>), Error> {
         let saves = self.saves_of(id);
         let mut stream = match self.connect(id).await {
             Err(Error::Backend(reason)) => return Err(self.why_lost(id, saves, reason).await),
             other => other?,
         };
         let asking = async {
-            write_message(&mut stream, &request, body).await?;
+            write_message(&mut stream, request, body).await?;
             read_message(&mut stream).await
         };
         let result = timeout(limit + AGENT_GRACE, asking).await;
         let is_lost = !matches!(result, Ok(Ok(_)));
         match answer(result) {
             Err(Error::Backend(reason)) if is_lost => Err(self.why_lost(id, saves, reason).await),
-            other => other,
+            other => Ok((other?, stream)),
         }
     }
 
@@ -748,7 +759,7 @@ pub(crate) fn validate_command(command: &Command) -> Result<(), Error> {
 }
 
 /// Turns what came back from the agent into an answer or an error.
-pub(crate) fn answer(
+fn answer(
     result: Result<io::Result<(Response, Vec<u8>)>, Elapsed>,
 ) -> Result<(Response, Vec<u8>), Error> {
     let (response, body) = result

@@ -238,7 +238,11 @@ def copy_while_used():
 
     def use():
         while copying.is_set():
-            answer = ask("exec while copied", "POST", f"{here}/exec", {"command": "echo fine"})
+            try:
+                answer = ask("exec while copied", "POST", f"{here}/exec", {"command": "echo fine"})
+            except OSError as error:
+                problems.append(f"no answer: {type(error).__name__} {error}")
+                return
             if answer and "fine" not in answer["stdout"]:
                 problems.append(f"exec returned something else: {answer}")
 
@@ -253,6 +257,8 @@ def copy_while_used():
     copying.clear()
     for client in clients:
         client.join()
+    if slowest["exec while copied"] > 40:
+        problems.append(f"a command waited {slowest['exec while copied']:.0f} s for a copy")
 
 
 def storm(seconds, clients, rude):
