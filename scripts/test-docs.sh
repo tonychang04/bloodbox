@@ -16,10 +16,15 @@ url=http://127.0.0.1:8080
 # Prints the first code block below a heading.
 block() { # file, heading, language
   awk -v heading="$2" -v start="\`\`\`${3:-sh}" '
-    /^#+ / && !inside { found = ($0 == heading) }
-    found && $0 == start { inside = 1; next }
-    inside && /^```$/ { exit }
-    inside
+    /^```/ {
+      if (wanted) exit
+      # A comment in another block can look like a heading.
+      other = !other
+      if (other && found && $0 == start) wanted = 1
+      next
+    }
+    wanted
+    !other && /^#+ / { found = ($0 == heading) }
   ' "$docs/$1" | grep . || { echo "no code below \"$2\" in $1" >&2; exit 1; }
 }
 follow() { # name, folder, commands; prints what they print
@@ -61,7 +66,8 @@ stop
 
 follow "Deploy guide: $install" "$work/server" "$(block docs/DEPLOY.md "$install")"
 repo=$work/server/bloodbox
-check "the deploy guide's example works" 42 "$(follow 'Deploy guide: Try it' "$HOME" "$(block docs/DEPLOY.md '### Try it')")"
+printed=$(follow 'Deploy guide: Try it' "$HOME" "$(block docs/DEPLOY.md '### Try it')")
+check "the deploy guide's example works" 42 "$printed"
 
 echo "== Extending: Add an image"
 mkdir "$repo/images/data"
@@ -77,13 +83,16 @@ bloodbox rm "$id"
 
 example=$(block sdk/README.md '## Python' python)
 follow "SDK: Python" "$repo" "$(block sdk/README.md '## Python')"
-check "the Python example works" 42 "$("$repo/venv/bin/python" -c "$example" | head -1)"
+# Assigning first makes a failure count, even if it comes after the right output.
+printed=$("$repo/venv/bin/python" -c "$example")
+check "the Python example works" 42 "$(head -1 <<<"$printed")"
 check "the MCP server starts" '{"jsonrpc": "2.0", "id": 1, "result": {}}' \
   "$("$repo/venv/bin/bloodbox-mcp" <<<'{"jsonrpc":"2.0","id":1,"method":"ping"}')"
 follow "SDK: TypeScript" "$repo" "$(block sdk/README.md '## TypeScript')"
 block sdk/README.md '## TypeScript' ts >"$work/app/example.mjs"
 (cd "$work/app" && npm init -y >/dev/null && npm install --silent "$repo/sdk/typescript")
-check "the TypeScript example works" 42 "$(cd "$work/app" && node example.mjs | head -1)"
+printed=$(cd "$work/app" && node example.mjs)
+check "the TypeScript example works" 42 "$(head -1 <<<"$printed")"
 for id in $(bloodbox ls | tail -n +2 | cut -d' ' -f1); do bloodbox rm "$id"; done
 
 follow "Deploy guide: remove bloodbox" "$HOME" "$(block docs/DEPLOY.md '## Look after it')"

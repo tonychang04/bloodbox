@@ -194,8 +194,8 @@ Restart the server afterwards to remove the network devices.
 On a Linux machine with Docker, you can run sandboxes as containers. They share the machine's
 kernel and can reach its network, so **don't use this for code you don't trust**.
 
-Build bloodbox as in [Install](#install), without the last step, which runs the installer. Then, from the top folder of the
-repository:
+Build bloodbox as in [Install](#install), without the last step, which runs the installer. Then, from the
+top folder of the repository:
 
 ```sh
 deploy/build-image.sh default images/default
