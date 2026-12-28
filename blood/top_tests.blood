@@ -46,9 +46,9 @@ test "top shows the sandboxes and does what the keys say" {
         assert s.title == ""
 
         // Only problems that were never shown are told at the end.
-        for problem in ["shown", "missed"] { Watching.begin(); Watching.finish(problem) }
+        for problem in ["shown", "missed", "shown"] { Watching.begin(); Watching.finish(problem) }
         let _ = update_top(mut s, .Notice { text: "shown", bad: true }, work)
-        assert Watching.unseen() == ["missed"]
+        assert Watching.unseen() == ["missed", "shown"]
 
         // Deleting needs a second step.
         let _ = press_top(mut s, key('d'), work)

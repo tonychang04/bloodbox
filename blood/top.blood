@@ -184,7 +184,15 @@ layer Watching.Memory: Watching {
         if !problem.is_empty() { std.sync.Shared.with_mutex(problems, { mut all => all.push(problem.clone()) }) }
         std.sync.Shared.with_mutex(count, { mut n => n -= 1 })
     }
-    fn seen(problem: str) { std.sync.Shared.with_mutex(problems, { mut all => all = [one.clone() for one in all if one != problem] }) }
+    fn seen(problem: str) {
+        std.sync.Shared.with_mutex(problems, { mut all =>
+            // Only one, because several requests can fail for the same reason.
+            let left: Vec<str> = []
+            let is_found = false
+            for one in all { if !is_found && one == problem { is_found = true } else { left.push(one.clone()) } }
+            all = left
+        })
+    }
     fn unseen() -> Vec<str> { std.sync.Shared.with_mutex(problems, { mut all => all.clone() }) }
     fn unfinished() -> u64 { std.sync.Shared.with_mutex(count, { mut n => n }) }
 }
