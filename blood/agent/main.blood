@@ -202,10 +202,7 @@ struct Setup { now_ms: u64, address: Option<NewAddress> = .None }
 /// folders that the sandbox user can't change.
 fn set_up(setup: Setup, mut applied: Applied) needs { Vsock, std.sys.Process } fails { bloodbox.VmError } {
     let time = WallTime { seconds: (setup.now_ms / 1000).to_i64(), nanoseconds: (setup.now_ms % 1000 * NS_PER_MS).to_i64() }
-    if setup.now_ms > applied.now_ms {
-        let _ = Vsock.clock_settime(0, time) catch { std.os.Errno { code } => fail bloodbox.VmError { reason: "clock: errno $code" } }
-        applied.now_ms = setup.now_ms
-    }
+    let _ = Vsock.clock_settime(0, time) catch { std.os.Errno { code } => fail bloodbox.VmError { reason: "clock: errno $code" } }
     let .Some(address) = setup.address else { return }
     let wanted = "${address.guest}/${address.prefix} ${address.gateway}"
     if applied.address == wanted { return }
@@ -225,8 +222,8 @@ fn set_up(setup: Setup, mut applied: Applied) needs { Vsock, std.sys.Process } f
     applied.address = wanted
 }
 
-/// What the last request changed. After a restore, this still fits, because the system was saved with it.
-struct Applied { now_ms: u64 = 0, address: str = "" }
+/// The address that was set last. After a restore, this still fits, because the system was saved with it.
+struct Applied { address: str = "" }
 
 fn nothing_applied() -> std.sync.Shared<std.sync.Mutex<Applied>> { std.sync.Shared.new_mutex<Applied>(Applied {}) }
 
@@ -263,9 +260,9 @@ fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<Applied
                 let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, deadline)?
                 let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE, deadline)?
                 let setup = std.json.decode<Setup>(std.text.from_utf8_lossy(json))?
-                // The server asks again if an answer takes long, so copies of one request can arrive late or
-                // out of order.
-                std.sync.Shared.with_mutex(applying, { mut applied => set_up(setup, mut applied)? })
+                // The server asks again if an answer takes long, and then closes this connection. An old request
+                // must not undo a newer one.
+                std.sync.Shared.with_mutex(applying, { mut applied => if !bloodbox.wait_readable(fd, 0) { set_up(setup, mut applied)? } })
                 answer("written", [])
             } catch {
                 bloodbox.VmError { reason } => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: "other", message: reason }, body: [] },
