@@ -2,6 +2,11 @@ name: Benchmark
 # Both versions on the same machine, one after the other. Start it by hand.
 on:
   workflow_dispatch:
+    inputs:
+      filesystem:
+        description: Where the sandboxes are. XFS can copy disks without copying their content.
+        type: choice
+        options: [ext4, xfs]
 permissions:
   contents: read
 jobs:
@@ -39,10 +44,19 @@ jobs:
           blood pkg fetch
           blood build bloodbox.main -o ../out/blood
           blood build agent.main -o ../out/blood-agent
+      - name: Use XFS
+        if: inputs.filesystem == 'xfs'
+        run: |
+          sudo apt-get install -y -q xfsprogs
+          sudo truncate -s 40G /mnt/bloodbox.xfs
+          sudo mkfs.xfs -q -m reflink=1 /mnt/bloodbox.xfs
+          sudo mkdir -p /var/lib/bloodbox
+          sudo mount -o loop /mnt/bloodbox.xfs /var/lib/bloodbox
       - name: Measure
         run: |
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) CPUs, $(free -g | awk '/Mem/{print $2}') GB, Linux $(uname -r)"
           ls -l out
+          df -hT /var/lib | tail -1; df -hT /var/lib/bloodbox 2>/dev/null | tail -1
           for version in ${{ matrix.first == 'rust' && 'rust blood' || 'blood rust' }}; do
             sudo BLOODBOX_SERVER="out/$version" BLOODBOX_AGENT_BINARY="out/$version-agent" deploy/install.sh >/dev/null 2>&1
             export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
