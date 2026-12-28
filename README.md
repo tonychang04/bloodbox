@@ -71,7 +71,8 @@ The server doesn't run as root. A small script sets up the network once, when th
 bloodbox is also a test of [Blood](https://blood-lang.org), a new programming language. The whole
 project exists twice: [`rust/`](rust) and [`blood/`](blood) each have a server, website, command line,
 agent, and Docker and Firecracker backends. **They're interchangeable.** They use the same API, database and
-files, and each one's command line and agent work with the other's server.
+files, and each one's command line works with the other's server. A paused Firecracker sandbox can even be
+resumed by the other version. Only with Docker, the Rust server needs the Rust agent.
 
 CI runs the same checks on both: more than 80 API checks, a comparison of every page of the website, the
 same agent tests, and the same tests with real microVMs.
