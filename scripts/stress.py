@@ -263,6 +263,10 @@ def copy_while_used():
     copying.clear()
     for client in clients:
         client.join()
+    # Each client can lose one answer per copy. All others have to work.
+    worked, lost = seen["exec while copied"], seen["exec while copied: interrupted"]
+    if worked <= lost:
+        problems.append(f"only {worked} commands worked while a sandbox was copied, and {lost} were interrupted")
     if slowest["exec while copied"] > 40:
         problems.append(f"a command waited {slowest['exec while copied']:.0f} s for a copy")
 
