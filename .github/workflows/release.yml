@@ -1,0 +1,82 @@
+name: Release
+# A tag like v0.1.0 builds the downloads, tests them, and makes a draft of the release. A person publishes it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, deploy/**, images/**]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        # The oldest Ubuntu here, so that the programs also run on older systems.
+        include:
+          - { arch: x86_64, os: ubuntu-22.04 }
+          - { arch: aarch64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          TARGET: ${{ matrix.arch }}-unknown-linux-musl
+          NAME: bloodbox-linux-${{ matrix.arch }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          cd rust
+          rustup target add "$TARGET"
+          cargo build --locked --release -p bloodbox
+          cargo build --locked --release -p bloodbox-agent --target "$TARGET"
+          cd ..
+          mkdir -p "$NAME/bin"
+          cp rust/target/release/bloodbox "rust/target/$TARGET/release/bloodbox-agent" "$NAME/bin/"
+          strip "$NAME"/bin/*
+          cp -r deploy images docs README.md LICENSE "$NAME/"
+          tar czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          ls -l "$NAME/bin" "$NAME.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodbox-linux-${{ matrix.arch }}
+          path: bloodbox-linux-*.tar.gz*
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodbox-linux-x86_64
+      - name: Install the download and run code in a microVM
+        run: |
+          sha256sum -c bloodbox-linux-x86_64.tar.gz.sha256
+          tar xzf bloodbox-linux-x86_64.tar.gz
+          cd bloodbox-linux-x86_64
+          sudo ./deploy/install.sh
+          export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+          id=$(bloodbox create --name hello)
+          [ "$(bloodbox exec "$id" python3 -c 'print(6 * 7)')" = 42 ]
+          bloodbox rm "$id"
+  draft:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --generate-notes bloodbox-linux-*

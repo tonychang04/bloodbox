@@ -22,9 +22,16 @@ case $arch in
 esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Set BLOODBOX_SERVER and BLOODBOX_AGENT_BINARY to install the Blood version instead.
-server=${BLOODBOX_SERVER:-$root/rust/target/release/bloodbox}
-agent=${BLOODBOX_AGENT_BINARY:-$root/rust/target/$arch-unknown-linux-musl/release/bloodbox-agent}
+if [ -x "$root/bin/bloodbox" ]; then
+  # A download with ready-made programs.
+  server=$root/bin/bloodbox agent=$root/bin/bloodbox-agent
+else
+  server=$root/rust/target/release/bloodbox
+  agent=$root/rust/target/$arch-unknown-linux-musl/release/bloodbox-agent
+fi
+# Set these to install the Blood version instead.
+server=${BLOODBOX_SERVER:-$server}
+agent=${BLOODBOX_AGENT_BINARY:-$agent}
 data=/var/lib/bloodbox
 
 fail() { echo "install: $*" >&2; exit 1; }
