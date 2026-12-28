@@ -64,6 +64,11 @@ check "the printed key signs in" "303 $url/app" \
   "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $url" -d "key=$key" "$url/login")"
 stop
 
+# One of the two versions also tries this step.
+if [ "$version" = blood ]; then
+  follow "Deploy guide: Make copying faster" "$HOME" "$(block docs/DEPLOY.md '### Make copying faster')"
+  check "bloodbox has its own XFS disk" xfs "$(findmnt -no FSTYPE /var/lib/bloodbox)"
+fi
 follow "Deploy guide: $install" "$work/server" "$(block docs/DEPLOY.md "$install")"
 repo=$work/server/bloodbox
 printed=$(follow 'Deploy guide: Try it' "$HOME" "$(block docs/DEPLOY.md '### Try it')")
@@ -95,6 +100,12 @@ printed=$(cd "$work/app" && node example.mjs)
 check "the TypeScript example works" 42 "$(head -1 <<<"$printed")"
 for id in $(bloodbox ls | tail -n +2 | cut -d' ' -f1); do bloodbox rm "$id"; done
 
+if [ "$version" = blood ]; then
+  sudo systemctl restart bloodbox
+  sleep 2
+  check "it starts again with its own disk" active "$(systemctl is-active bloodbox)"
+  sudo systemctl stop bloodbox && sudo umount /var/lib/bloodbox
+fi
 follow "Deploy guide: remove bloodbox" "$HOME" "$(block docs/DEPLOY.md '## Look after it')"
 for path in /etc/bloodbox /var/lib/bloodbox /usr/local/bin/bloodbox; do
   check "$path is gone" gone "$([ -e "$path" ] && echo there || echo gone)"

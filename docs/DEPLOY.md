@@ -54,6 +54,26 @@ bloodbox exec "$id" python3 -c 'print(6 * 7)'
 bloodbox rm "$id"
 ```
 
+### Make copying faster
+
+With the usual ext4, copying a sandbox really copies its disk. XFS can share the content instead. In
+[our measurements](../README.md#how-fast-is-it), copying was about three times as fast with it, and creating a sandbox
+took a quarter less time.
+
+If your server doesn't use XFS, give bloodbox a disk of its own in a file. Do this **before the first install**, with
+as many GB as you can spare:
+
+```sh
+sudo apt install -y xfsprogs
+sudo truncate -s 40G /var/lib/bloodbox.xfs
+sudo mkfs.xfs -m reflink=1 /var/lib/bloodbox.xfs
+sudo mkdir /var/lib/bloodbox
+echo '/var/lib/bloodbox.xfs /var/lib/bloodbox xfs loop,nofail 0 0' | sudo tee -a /etc/fstab
+sudo mount /var/lib/bloodbox
+```
+
+The file only takes the space that is used, so keep an eye on the free space of the real disk too.
+
 ### Install the Blood version
 
 This replaces the steps in [Install](#install). Blood needs Clang 16 or newer, which Ubuntu 24.04 and Debian 13
@@ -192,7 +212,9 @@ sudo rm /usr/local/bin/bloodbox /usr/local/bin/firecracker /etc/systemd/system/b
 sudo userdel bloodbox
 ```
 
-Restart the server afterwards to remove the network devices.
+Restart the server afterwards to remove the network devices. If you [made a disk for bloodbox](#make-copying-faster), run
+`sudo systemctl stop bloodbox && sudo umount /var/lib/bloodbox` before all of this. Afterwards, remove
+`/var/lib/bloodbox.xfs` and its line in `/etc/fstab`.
 
 ## If something goes wrong
 

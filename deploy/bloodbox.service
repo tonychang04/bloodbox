@@ -1,4 +1,6 @@
 [Unit]
+# The sandboxes can be on a disk of their own.
+RequiresMountsFor=/var/lib/bloodbox
 Description=bloodbox server
 Requires=bloodbox-network.service
 After=bloodbox-network.service
