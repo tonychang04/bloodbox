@@ -5,6 +5,11 @@ namespace bloodbox
 const MAX_REPLY_JSON: u64 = 2_097_152
 const NS_PER_MS: u64 = 1_000_000
 
+/// Reads a big-endian number from four bytes.
+fn u32_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+}
+
 fn put_frame(mut out: std.bytes.Bytes, content: [u8]) {
     out.push_u32_be(content.len().to_u32())
     out.push_bytes(content)
@@ -28,8 +33,7 @@ fn take_frame(mut socket: http.Socket, most: u64, deadline: u64) -> Vec<u8>
 {
     let head = std.bytes.Bytes.new()
     fill(mut socket, mut head, 4, deadline)?
-    let h = head.view_of()
-    let length = (h[0].to_u64() << 24) | (h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64()
+    let length = u32_be(head.view_of(), 0)
     if length > most { fail VmError { reason: "the sandbox did not answer: message is too large" } }
     let content = std.bytes.Bytes.new()
     fill(mut socket, mut content, length, deadline)?

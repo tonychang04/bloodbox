@@ -18,6 +18,9 @@ RestartSec=2
 TimeoutStopSec=90
 KillMode=mixed
 
+# Every connection needs a few.
+LimitNOFILE=65536
+
 # If memory runs out, Linux stops a sandbox first (see OOM_SCORE in firecracker.rs).
 OOMScoreAdjust=-500
 OOMPolicy=continue

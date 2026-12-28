@@ -3,6 +3,8 @@ namespace bloodbox
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30
 pub const MAX_TIMEOUT_MINUTES: u32 = 1440
+/// The agent sends at most this much of a program's output at once.
+const MAX_OUTPUT_PART: u64 = 262_144
 const DEFAULT_COMMAND_SECONDS: u32 = 60
 const MAX_COMMAND_SECONDS: u32 = 600
 const MAX_NAME_LEN: u64 = 40
@@ -734,12 +736,15 @@ pub fn stop_program(id: str, program: u32) -> Program needs { Records, Vm } fail
 /// Reads a program's output from `offset` on. If there is none yet, waits for it.
 pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> ProgramOutput needs { Records, Vm } fails { Problem, RecordError, VmError } {
     if wait_seconds > 30 { fail invalid("invalid_timeout", "wait_seconds must be at most 30") }
-    let request = AgentRequest { kind: "read_process", id: program, offset, wait_ms: wait_seconds * 1000 }
-    let answer = ask(id, request, [], wait_seconds.to_u64() * 1000)?
-    expect(answer, "process_output")?
+    let answer = ask_for_output(id, program, offset, wait_seconds)?
+    if wait_seconds > 0 && answer.reply.process.running && !answer.body.is_empty() && whole_characters(answer.body) == 0 {
+        // Only half a character has arrived. The program answers at once as long as it's there, so wait for more.
+        let _ = ask_for_output(id, program, answer.reply.offset + answer.body.len(), wait_seconds)?
+        answer = ask_for_output(id, program, offset, 0)?
+    }
     let found = answer.reply.process.clone()
     // The rest of a character that was cut in half comes with the next answer.
-    let whole = if found.running { whole_characters(answer.body) } else { answer.body.len() }
+    let whole = if found.running || answer.body.len() >= MAX_OUTPUT_PART { whole_characters(answer.body) } else { answer.body.len() }
     ProgramOutput {
         id: found.id,
         command: found.command,
@@ -749,6 +754,13 @@ pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> Pr
         offset: answer.reply.offset,
         next_offset: answer.reply.offset + whole,
     }
+}
+
+fn ask_for_output(id: str, program: u32, offset: u64, wait_seconds: u32) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let request = AgentRequest { kind: "read_process", id: program, offset, wait_ms: wait_seconds * 1000 }
+    let answer = ask(id, request, [], wait_seconds.to_u64() * 1000)?
+    expect(answer, "process_output")?
+    answer
 }
 
 /// How much of this is complete UTF-8, or not UTF-8 at all.

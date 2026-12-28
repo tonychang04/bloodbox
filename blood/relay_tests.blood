@@ -1,0 +1,92 @@
+namespace bloodbox
+
+fn listen_at(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    std.sys.Fs.remove(path) catch { _ => {} }
+    std.os.unix_listen(path, 4)?
+}
+
+/// Two connected sockets, as numbers so that tasks can use them.
+fn pair(name: str) -> (i32, i32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net } fails { std.os.Errno } {
+    let path = "/tmp/bbx-$name-${std.sys.Clock.now()}"
+    let listener = listen_at(path)?
+    defer std.sys.Net.close_quiet(move listener)
+    let here = std.os.unix_connect(path)?
+    errdefer std.sys.Net.close_quiet(move here)
+    let there = std.os.unix_accept(listener)?
+    std.sys.Fs.remove(path) catch { _ => {} }
+    (std.os.into_raw(move here), std.os.into_raw(move there))
+}
+
+/// Sends this many bytes, and says that there are no more.
+fn send_many(raw: i32, count: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let part: Vec<u8> = Vec.filled(65536, 7u8)
+    let is_sent = true
+    for _ in 0..count / 65536 { if is_sent { is_sent = send_all(fd, part) } }
+    std.sys.Net.shutdown_write(fd) catch { _ => is_sent = false }
+    let _ = std.os.into_raw(move fd)
+    is_sent
+}
+
+fn count_all(raw: i32) -> u64 needs { std.sys.Net, std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let total: u64 = 0
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        // The other half of the test may use the socket without waiting at the same time.
+        if !wait_readable(fd, 20_000) { break }
+        match try std.sys.Net.recv_upto(fd, mut bytes, 65536) {
+            .Ok(0) => break,
+            .Ok(count) => total += count,
+            .Err(e) => if !(e.kind is .WouldBlock) { break },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    total
+}
+
+fn close_all(all: Vec<i32>) needs { std.sys.Net } { for raw in all { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+
+fn run_relay(a: i32, b: i32, ends_at: u64) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    relay(Ends { input: a, output: a, is_socket: true }, Ends { input: b, output: b, is_socket: true }, Flow {}, { => std.sys.Clock.now() > ends_at }, { _ => {} })
+}
+
+test "a side that only sends doesn't stop the other direction" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (client, a) = pair("both")?
+        let (program, b) = pair("both2")?
+        let (sent, seen_by_client, seen_by_program) = (false, 0u64, 0u64)
+        scope {
+            let relaying = fork { run_relay(a, b, std.sys.Clock.now() + 60_000_000_000) }
+            let sending = fork { send_many(client, 8_388_608) }
+            let reading = fork { count_all(client) }
+            // This program reads nothing before it has sent everything.
+            sent = send_many(program, 8_388_608)
+            seen_by_program = count_all(program)
+            seen_by_client = std.tasks.Task.join_ok(move reading)
+            sent = std.tasks.Task.join_ok(move sending) && sent
+            std.tasks.Task.join_ok(move relaying)
+        }
+        close_all([client, a, program, b])
+        assert sent && seen_by_client == 8_388_608 && seen_by_program == 8_388_608
+    }
+}
+
+test "a client that stops reading can't keep a worker" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (client, a) = pair("stuck")?
+        let (program, b) = pair("stuck2")?
+        let took: u64 = 0
+        scope {
+            // Nobody ever reads at `client`.
+            let sending = fork { let _ = send_many(program, 67_108_864) }
+            let start = std.sys.Clock.now()
+            run_relay(a, b, start + 1_000_000_000)
+            took = (std.sys.Clock.now() - start) / NS_PER_MS
+            close_all([client, a, b])
+            std.tasks.Task.join_ok(move sending)
+        }
+        close_all([program])
+        assert took < 12_000
+    }
+}

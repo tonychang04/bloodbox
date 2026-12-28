@@ -121,6 +121,8 @@ check "but never shortened" "$later" "$(filter=.expires_at json POST "$one/exten
 same "a program starts" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json POST "$one/processes" '{"command":"serve"}')"
 same "programs are listed" '[{"id":1,"command":"serve","running":false,"exit_code":0}]' "$(json GET "$one/processes")"
 same "its output is read from an offset" '{"id":1,"command":"serve","running":false,"exit_code":0,"output":"serve\n","offset":6,"next_offset":12}' "$(json GET "$one/processes/1?offset=6&wait_seconds=1")"
+check "its output can be followed" 'fake: serve' "$(curl -s -m 10 -H "Authorization: Bearer $key" "$url$one/processes/1/follow")"
+check "following a missing program" 404 "$(call GET "$one/processes/9/follow")"
 same "it can be stopped" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json DELETE "$one/processes/1")"
 check "a missing program" 404 "$(call GET "$one/processes/9")"
 check "a program that isn't a number" invalid_id "$(call GET "$one/processes/x")"

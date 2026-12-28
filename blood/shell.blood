@@ -44,7 +44,7 @@ fn shell_session(c: Client, id: str, host: str, socket: std.os.Fd, input: std.os
     if !send_all(socket, std.bytes.of_str(request)) { return .Err(stop_with("could not reach ${c.url}")) }
     let rx = std.bytes.Bytes.new()
     let .Some(head) = read_head(socket, mut rx, 30_000) else { return .Err(stop_with("the server did not answer")) }
-    let status = head.first.split(" ").get_cloned(1) ?? ""
+    let status = head.word(1)
     if status != "101" {
         while (std.sys.Net.recv_upto(socket, mut rx, 65536) ?? 0) > 0 {}
         let known = std.json.decode<http.ErrorEnvelope>(std.text.from_utf8_lossy(rx.view_of())) catch { _ => return .Err(stop_with("the server answered $status")) }
@@ -56,13 +56,13 @@ fn shell_session(c: Client, id: str, host: str, socket: std.os.Fd, input: std.os
     .Ok(reason)
 }
 
-fn send_masked(socket: std.os.Fd, opcode: u8, content: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+fn send_masked(socket: std.os.Fd, opcode: u8, content: [u8]) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let random = std.sys.Random.bytes(4) catch { _ => return false }
     send_all(socket, http.ws_encode_frame(true, opcode, content, .Some([random[0], random[1], random[2], random[3]])))
 }
 
 fn pass_keys(socket: std.os.Fd, input: std.os.Fd, output: std.os.Fd, mut rx: std.bytes.Bytes, start: TerminalSize) -> str
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Random, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock }
 {
     let shown = start
     loop {

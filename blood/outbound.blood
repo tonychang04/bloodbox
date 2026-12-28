@@ -51,24 +51,33 @@ fn is_this_machine(ip: std.sys.Ipv4Addr) -> bool needs { std.sys.Net } {
     bound
 }
 
-/// Looks the host up. Returns only an address that isn't this server or in a private network.
-fn find_address(target: Target) -> std.sys.Ipv4Addr needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
+/// Looks the host up. Returns only addresses that aren't this server or in a private network.
+fn find_addresses(target: Target) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
     // The same ports that the firewall blocks for other sandboxes.
     if target.port == 25 || target.port == 465 || target.port == 587 { fail forbidden("${target.host}:${target.port}") }
-    let found = std.sys.Dns.resolve(target.host) catch { _ => fail unreachable(target.host, "unknown host") }
-    for address in found {
+    let found: Vec<std.sys.Ipv4Addr> = []
+    for address in std.sys.Dns.resolve(target.host) catch { _ => fail unreachable(target.host, "unknown host") } {
         let ip = std.sys.Ipv4Addr.parse(address) catch { _ => continue }
-        if is_public(ip) && !is_this_machine(ip) { return ip }
+        if is_public(ip) && !is_this_machine(ip) { found.push(ip) }
     }
-    fail Refusal { status: "403 Forbidden", message: "bloodbox: ${target.host} isn't a public address" }
+    if found.is_empty() { fail Refusal { status: "403 Forbidden", message: "bloodbox: ${target.host} isn't a public address" } }
+    found
 }
 
-/// This uses the address that was just checked, so the name can't change in between.
-fn connect_outside(target: Target) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
-    let ip = find_address(target)?
-    std.sys.Net.connect(std.sys.SocketAddr.v4(ip, target.port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
-        std.sys.IoError { kind, .. } => fail unreachable(target.host, std.text.show(kind)),
+/// Connects to the first address that answers. It uses the addresses that were just checked, so the name can't
+/// change in between.
+fn connect_outside(target: Target) -> (std.os.Fd, std.sys.Ipv4Addr) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let deadline = std.sys.Clock.now() + CONNECT_MS * NS_PER_MS
+    let problem = "it took too long"
+    for ip in find_addresses(target)? {
+        let left = ms_left(deadline).to_i64()
+        if left <= 0 { break }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, target.port), .Some(std.os.Timespec { sec: left / 1000, nsec: left % 1000 * 1_000_000 }))) {
+            .Ok(fd) => return (move fd, ip),
+            .Err(std.sys.IoError { kind, .. }) => { problem = std.text.show(kind) },
+        }
     }
+    fail unreachable(target.host, problem)
 }
 
 fn slow_down(id: str, bytes: u64) needs { Proxies, std.sys.Clock } {
@@ -88,7 +97,7 @@ pub fn secret_location(location: str, host: str) -> str {
 
 /// Answers one connection from a program in the sandbox.
 fn serve_outbound(program: std.os.Fd, proxy: Proxy)
-    needs { Proxies, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc }
+    needs { Proxies, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc }
 {
     let rest = std.bytes.Bytes.new()
     let .Some(head) = read_head(program, mut rest, 30_000) else { return }
@@ -98,7 +107,7 @@ fn serve_outbound(program: std.os.Fd, proxy: Proxy)
 }
 
 fn answer_outbound(program: std.os.Fd, move head: Head, rest: [u8], proxy: Proxy)
-    needs { Proxies, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Refusal }
+    needs { Proxies, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { Refusal }
 {
     let words = head.first.split(" ")
     if words.len() != 3 || !words[2].starts_with("HTTP/1.") { fail not_understood() }
@@ -107,9 +116,9 @@ fn answer_outbound(program: std.os.Fd, move head: Head, rest: [u8], proxy: Proxy
         let target = parse_target(address, 0)?
         if target.port == 0 { fail not_understood() }
         if !is_allowed(proxy.allow_hosts, target.host) { fail forbidden(target.host) }
-        let outside = connect_outside(target)?
+        let (outside, _) = connect_outside(target)?
         defer std.sys.Net.close_quiet(move outside)
-        if send_all(program, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n")) && send_all(outside, rest) { relay(program, outside, { => !Proxies.is_open(proxy.id) }, { bytes => slow_down(proxy.id, bytes) }) }
+        if send_all(program, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n")) { relay(socket_ends(program), socket_ends(outside), flow_of("", rest), { => !Proxies.is_open(proxy.id) }, { bytes => slow_down(proxy.id, bytes) }) }
         return
     }
     if address.starts_with("http://") {
@@ -119,9 +128,9 @@ fn answer_outbound(program: std.os.Fd, move head: Head, rest: [u8], proxy: Proxy
         let target = parse_target(authority, 80)?
         if !is_allowed(proxy.allow_hosts, target.host) { fail forbidden(target.host) }
         prepare(mut head, method, path, authority)
-        let outside = connect_outside(target)?
+        let (outside, _) = connect_outside(target)?
         defer std.sys.Net.close_quiet(move outside)
-        if send_all(outside, std.bytes.of_str(head.to_text())) && send_all(outside, rest) { relay(program, outside, { => !Proxies.is_open(proxy.id) }, { bytes => slow_down(proxy.id, bytes) }) }
+        relay(socket_ends(program), socket_ends(outside), flow_of(head.to_text(), rest), { => !Proxies.is_open(proxy.id) }, { bytes => slow_down(proxy.id, bytes) })
         return
     }
     if !address.starts_with("/") { fail not_understood() }
@@ -136,10 +145,10 @@ fn answer_outbound(program: std.os.Fd, move head: Head, rest: [u8], proxy: Proxy
     if secrets.is_empty() { fail Refusal { status: "403 Forbidden", message: "bloodbox: this sandbox has no secret for \"$host\"" } }
     prepare(mut head, method, rest_of_path, host)
     for secret in secrets { head.set(secret.header, secret.value) }
-    let ip = find_address(Target { host: host.clone(), port: 443 })?
-    let request = std.bytes.of_str(head.to_text())
-    request.append_copy(std.slice.to_vec(rest))
-    relay_encrypted(program, ip, host, request, proxy.id)?
+    // Finds out here whether the host can be reached, because openssl would wait for it much longer.
+    let (reached, ip) = connect_outside(Target { host: host.clone(), port: 443 })?
+    std.sys.Net.close_quiet(move reached)
+    relay_encrypted(program, ip, host, flow_of(head.to_text(), rest), proxy.id)?
 }
 
 /// Turns a request to the proxy into one for the host itself.
@@ -151,9 +160,10 @@ fn prepare(mut head: Head, method: str, path: str, host: str) {
     head.set("Connection", "close")
 }
 
-/// `openssl` checks the certificate and the host name, and ends if they're wrong.
-fn relay_encrypted(program: std.os.Fd, ip: std.sys.Ipv4Addr, host: str, request: Vec<u8>, id: str)
-    needs { Proxies, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Refusal }
+/// `openssl` checks the certificate and the host name, and ends if they're wrong. It reads the request only
+/// afterwards, so nothing is sent before.
+fn relay_encrypted(program: std.os.Fd, ip: std.sys.Ipv4Addr, host: str, move request: Flow, id: str)
+    needs { Proxies, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { Refusal }
 {
     let command = std.sys.command("openssl")
     for a in ["s_client", "-quiet", "-verify_return_error", "-verify_quiet", "-verify_hostname", host.clone(), "-servername", host.clone(), "-connect", "${ip.text()}:443"] {
@@ -163,38 +173,19 @@ fn relay_encrypted(program: std.os.Fd, ip: std.sys.Ipv4Addr, host: str, request:
     options.stderr = .Null
     let tunnel = std.sys.spawn_io(command, options) catch { _ => fail unreachable(host, "openssl could not start") }
     defer std.sys.IoChild.abort(move tunnel)
-    // Nothing is sent before the certificate was checked, because openssl reads this only afterwards.
-    tunnel.write_all(request) catch { _ => fail unreachable(host, "no secure connection") }
-    // The start of the answer is kept until it's complete, because a redirect in it may have to be changed.
-    let start = std.bytes.Bytes.new()
-    let answered = false
-    let last = std.sys.Clock.now()
-    loop {
-        if wait_readable(program, 0) {
-            let more = std.bytes.Bytes.new()
-            if (std.sys.Net.recv_upto(program, mut more, 65536) ?? 0) == 0 { return }
-            tunnel.write_all(more) catch { _ => return }
-            slow_down(id, more.len())
-        }
-        let shown = std.bytes.Bytes.new()
-        match try tunnel.read_stdout_within(mut shown, 20_000_000) {
-            .Ok(0) => if answered { return } else { fail unreachable(host, "no secure connection") },
-            .Ok(_) => {
-                last = std.sys.Clock.now()
-                slow_down(id, shown.len())
-                if answered { if !send_all(program, shown) { return } }
-                else {
-                    start.push_bytes(shown)
-                    if start.len() > MAX_HEAD { fail unreachable(host, "its answer makes no sense") }
-                    if split_head(mut start) is .Some(head) {
-                        answered = true
-                        if head.get("location") is .Some(location) { head.set("Location", secret_location(location, host)) }
-                        if !send_all(program, std.bytes.of_str(head.to_text())) || !send_all(program, start) { return }
-                    }
-                }
-            },
-            .Err(e) => if !(e.kind is .TimedOut) { return },
-        }
-        if (std.sys.Clock.now() - last) / 1_000_000 > IDLE_MS || !Proxies.is_open(id) { return }
+    // Its pipes again, but in a form that can be used without waiting.
+    let to_it = std.sys.Fs.open("/proc/${tunnel.pid()}/fd/0", .WriteOnly) catch { _ => fail unreachable(host, "openssl ended") }
+    defer std.sys.Fs.close_quiet(move to_it)
+    let from_it = std.sys.Fs.open("/proc/${tunnel.pid()}/fd/1", .Read) catch { _ => fail unreachable(host, "openssl ended") }
+    defer std.sys.Fs.close_quiet(move from_it)
+    let ends = Ends { input: from_it.borrow().raw_fd(), output: to_it.borrow().raw_fd(), is_socket: false }
+    let after = std.bytes.Bytes.new()
+    let head = match move wait_for_answer(program, ends, mut request, mut after, { => !Proxies.is_open(id) }, { bytes => slow_down(id, bytes) }) {
+        .Whole(head) => head,
+        .Broken => fail unreachable(host, "no secure connection"),
+        .Silent => fail unreachable(host, "it took too long"),
     }
+    if head.get("location") is .Some(location) { head.set("Location", secret_location(location, host)) }
+    if !send_all(program, std.bytes.of_str(head.to_text())) || !send_all(program, after) { return }
+    relay(socket_ends(program), ends, move request, { => !Proxies.is_open(id) }, { bytes => slow_down(id, bytes) })
 }

@@ -132,6 +132,9 @@ fn vm_config(kernel: str, spec: VmSpec, slot: u32) -> str {
 }
 
 /// Sends one request to Firecracker's API.
+@derive(std.Json)
+struct Fault { fault_message: str }
+
 fn vmm(folder: str, method: str, path: str, body: str, wait_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
 {
@@ -145,7 +148,9 @@ fn vmm(folder: str, method: str, path: str, body: str, wait_ms: u64)
     loop {
         if (try http.parse_reply(rx.view_of(), false)).ok() is .Some(reply) {
             if reply.status >= 200 && reply.status < 300 { return }
-            fail VmError { reason: "firecracker: ${std.text.from_utf8_lossy(reply.body)}" }
+            let text = std.text.from_utf8_lossy(reply.body)
+            let fault = (try std.json.decode<Fault>(text)).ok() ?? Fault { fault_message: text }
+            fail VmError { reason: "firecracker: ${fault.fault_message}" }
         }
         let count = socket.read(mut rx, 65536, deadline) catch { _ => fail VmError { reason: "firecracker: $path took too long" } }
         if count == 0 { fail VmError { reason: "firecracker: it stopped" } }
@@ -333,9 +338,11 @@ fn restore(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder
     needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
 {
     launch(vms, folder, spec.id, [])?
-    for _ in 0..2000 {
-        if exists("$folder/api.sock") { break }
-        if !is_alive(vms, spec.id) { fail VmError { reason: "firecracker did not start: ${last_line(folder)}" } }
+    // The file is there a moment before anyone listens, so only a connection counts.
+    let deadline = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    loop {
+        if move (try connect_unix("$folder/api.sock")) is .Ok(fd) { std.sys.Net.close_quiet(move fd); break }
+        if std.sys.Clock.now() > deadline || !is_alive(vms, spec.id) { fail VmError { reason: "firecracker did not start: ${last_line(folder)}" } }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     let network = if spec.internet {

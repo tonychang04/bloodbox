@@ -5,7 +5,7 @@ fn spec_with(allow_hosts: Vec<str>, secrets: Vec<Secret>) -> VmSpec { VmSpec { i
 
 /// Sends a request to the proxy and returns its answer.
 fn through_proxy(path: str, request: str) -> str
-    needs { Proxies, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.os.Errno }
+    needs { Proxies, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.os.Errno }
 {
     let program = std.os.unix_connect(path)?
     defer std.sys.Net.close_quiet(move program)
@@ -107,4 +107,14 @@ test "the end of a long output is shown" {
     assert newest("short") == "short"
     let long = "é".repeat(200_000)
     assert newest(long).len() <= MAX_SHOWN + 1
+}
+
+test "a header value can't hide another request" {
+    for value in ["a\n\nPOST /store HTTP/1.1", "a\rb", "a\0b", "a\x7fb"] {
+        assert parse_head("GET / HTTP/1.1\r\nX: $value\r\n\r\n") is .None
+    }
+    assert parse_head("GET / HTTP/1.1\nX: y\r\n\r\n") is .None
+    assert parse_head("GET /\x01 HTTP/1.1\r\n\r\n") is .None
+    let .Some(head) = parse_head("GET / HTTP/1.1\r\nX: a\tb é\r\n\r\n") else { assert false; return }
+    assert head.get("x") == .Some("a\tb é")
 }

@@ -511,6 +511,50 @@ async fn terminal_frames_survive_the_trip() {
     assert!(TerminalFrame::read(&mut too_long.as_slice()).await.is_err());
 }
 
+/// The program prints everything it reads, so the agent has to read and write at the same time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_large_paste_does_not_freeze_a_terminal() {
+    const PASTED: usize = 400_000;
+    let (mut here, _agent) = connect(&Background::default()).await;
+    let terminal = Request::Terminal {
+        size: Size { cols: 80, rows: 24 },
+        env: BTreeMap::new(),
+    };
+    write_message(&mut here, &terminal, b"").await.unwrap();
+    let (answer, _): (Response, _) = read_message(&mut here).await.unwrap();
+    assert_eq!(answer, Response::Started);
+    let (mut from_agent, mut to_agent) = tokio::io::split(here);
+    let start = TerminalFrame::Data(b"stty raw -echo; echo ready; cat\n".to_vec());
+    start.write(&mut to_agent).await.unwrap();
+    let mut pasting = None;
+    let mut to_agent = Some(to_agent);
+    let mut count = 0;
+    let reading = async {
+        while count < PASTED {
+            let TerminalFrame::Data(bytes) = TerminalFrame::read(&mut from_agent).await.unwrap()
+            else {
+                panic!("the terminal ended")
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            count += text.matches('x').count();
+            // The echo of the command has this word too, but not on a line of its own.
+            if pasting.is_none() && text.contains("ready\n") {
+                let mut to_agent = to_agent.take().unwrap();
+                pasting = Some(tokio::spawn(async move {
+                    for part in vec![b'x'; PASTED].chunks(10_000) {
+                        let frame = TerminalFrame::Data(part.to_vec());
+                        frame.write(&mut to_agent).await.unwrap();
+                    }
+                    to_agent
+                }));
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(30), reading).await;
+    assert!(finished.is_ok(), "only {count} bytes came back");
+}
+
 /// macOS has no `setsid` program.
 #[cfg(target_os = "linux")]
 #[tokio::test]
