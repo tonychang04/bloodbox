@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bloodbox::api::{ApiKey, router};
-use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::fake::FakeOrchestrator;
+use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use bloodbox::public_url::PublicUrl;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Sandbox, State, Store};
