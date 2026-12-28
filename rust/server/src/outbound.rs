@@ -42,6 +42,9 @@ const MAX_CONNECTIONS: usize = 128;
 /// Both ways together. The same as one direction of a network device.
 const BYTES_PER_SECOND: u64 = 50 * 1024 * 1024;
 const BURST: Duration = Duration::from_secs(1);
+/// For all sandboxes together. A lookup keeps one of Tokio's threads busy until it ends, even if nobody waits
+/// for it anymore, and the database needs those threads too.
+static LOOKUPS: Semaphore = Semaphore::const_new(32);
 const MAX_HOSTS: usize = 100;
 const MAX_SECRETS: usize = 20;
 const MAX_VALUE_LEN: usize = 8 * 1024;
@@ -437,6 +440,19 @@ async fn forward(
     Ok(response.map(Body::new))
 }
 
+/// Finishes the work even if nobody waits for it anymore, and only then gives the permit back.
+async fn finish_with_permit<T: Send + 'static>(
+    free: &'static Semaphore,
+    work: impl Future<Output = io::Result<T>> + Send + 'static,
+) -> io::Result<T> {
+    let permit = free.acquire().await.map_err(io::Error::other)?;
+    let working = tokio::spawn(async move {
+        let _permit = permit;
+        work.await
+    });
+    working.await.map_err(io::Error::other)?
+}
+
 /// Looks the host up and connects to it, but never to this server or a private network.
 async fn connect(host: &str, port: u16) -> Result<TcpStream, Refusal> {
     if MAIL_PORTS.contains(&port) {
@@ -447,7 +463,9 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, Refusal> {
             StatusCode::FORBIDDEN,
             format!("{host} isn't a public address"),
         );
-        let found = lookup_host((host, port)).await;
+        let name = (host.to_owned(), port);
+        let looking = async { lookup_host(name).await.map(Iterator::collect::<Vec<_>>) };
+        let found = finish_with_permit(&LOOKUPS, looking).await;
         for address in found.map_err(|error| unreachable(host, error))? {
             if !is_public(address.ip()) || is_this_machine(address.ip()) {
                 continue;
@@ -743,6 +761,20 @@ mod tests {
         let took = started.elapsed().as_secs_f64();
         assert!((3.5..4.5).contains(&took), "{took}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_counts_until_it_ends() -> io::Result<()> {
+        static FREE: Semaphore = Semaphore::const_new(1);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let slow = finish_with_permit(&FREE, async { ended.await.map_err(io::Error::other) });
+        let short = Duration::from_millis(20);
+        assert!(timeout(short, slow).await.is_err());
+        // Nobody waits for the first one anymore, but it still runs.
+        let next = finish_with_permit(&FREE, async { Ok(()) });
+        assert!(timeout(short, next).await.is_err());
+        assert!(end.send(()).is_ok());
+        finish_with_permit(&FREE, async { Ok(()) }).await
     }
 
     /// Allowed names still can't lead to this server.
