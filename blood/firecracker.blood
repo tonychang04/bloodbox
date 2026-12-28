@@ -27,7 +27,7 @@ const SAVE_MS: u64 = 300_000
 
 /// The process is 0 while the VM's disk is still being copied, and after the VM ended.
 @derive(Copy)
-struct RunningVm { slot: u32, memory_mb: u32, pid: u32 }
+struct RunningVm { slot: u32, memory_mb: u32, pid: u32, is_frozen: bool = false }
 
 @repr(C)
 @derive(Copy)
@@ -38,6 +38,11 @@ pub shareable extern service Children {
 }
 
 const WNOHANG: i32 = 1
+
+/// How long a frozen VM gets to go on before it's ended.
+const UNFREEZE_SECONDS: u64 = 300
+/// The same if Firecracker answers, but always refuses.
+const MAX_REFUSED: u64 = 50
 
 fn new_vms() -> std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>> {
     std.sync.Shared.new_mutex<std.Map<str, RunningVm>>(std.Map.new<str, RunningVm>())
@@ -428,11 +433,43 @@ fn check_setup(folder: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock } fa
     if !can_connect(folder, SETUP_PORT) { fail VmError { reason: "this sandbox's image is too old for this. Build the image again." } }
 }
 
+fn set_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str, is_frozen: bool) {
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { is_frozen, ..vm }) }
+    })
+}
+
+fn is_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> bool {
+    std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.is_frozen, .None => false } })
+}
+
+/// Connects to the agent. A VM that is being saved can't answer, so this waits until it goes on.
+fn connect_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError }
+{
+    loop {
+        while is_frozen(vms, id) { std.sys.Clock.sleep(std.time.millis(50)) }
+        match move (try connect_vm(folder, VSOCK_PORT)) {
+            .Ok(fd) => return move fd,
+            // Nothing was sent yet, so it can be tried again.
+            .Err(e) => if !is_frozen(vms, id) { fail e },
+        }
+    }
+}
+
 /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
 fn unfreeze(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str)
     needs { Children, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
 {
-    for _ in 0..3 { if (try set_running(folder, true)).is_ok() { return } }
+    // Firecracker does one thing after another, so it only answers once a slow save is done.
+    let deadline = std.sys.Clock.now() + UNFREEZE_SECONDS * 1000 * NS_PER_MS
+    let refused: u64 = 0
+    while refused < MAX_REFUSED && std.sys.Clock.now() < deadline && is_alive(vms, id) {
+        let asked = std.sys.Clock.now()
+        if (try set_running(folder, true)).is_ok() { set_frozen(vms, id, false); return }
+        if std.sys.Clock.now() - asked < 1000 * NS_PER_MS { refused += 1 }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
     end_process(vms, id)
     fail VmError { reason: "the VM could not go on after saving" }
 }
@@ -443,8 +480,10 @@ fn pause_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, dat
     needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
 {
     let folder = "$data/vms/$id"
-    set_running(folder, false)?
+    set_frozen(vms, id, true)
+    // A request to freeze it that wasn't answered in time may still have worked.
     let written: Result<(), VmError> = try {
+        set_running(folder, false)?
         write_memory(folder, part)?
         // What an earlier resume left. It has no disk, so it can't be used anymore.
         remove_folder("$data/saved/$id")?
@@ -477,8 +516,8 @@ fn snapshot_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, 
     needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
 {
     let folder = "$data/vms/$id"
-    set_running(folder, false)?
-    let saved: Result<(), VmError> = try { write_memory(folder, part)?; copy_disk("$folder/$DISK", "$part/$COPY")? }
+    set_frozen(vms, id, true)
+    let saved: Result<(), VmError> = try { set_running(folder, false)?; write_memory(folder, part)?; copy_disk("$folder/$DISK", "$part/$COPY")? }
     // Whatever happened, the sandbox has to go on.
     let goes_on = try unfreeze(vms, folder, id)
     saved?
@@ -545,9 +584,9 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
     }
 
     fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } {
-        ask_over(connect_vm("$data/vms/$id", VSOCK_PORT)?, std.json.encode(request), body, wait_ms)?
+        ask_over(connect_agent(vms, "$data/vms/$id", id)?, std.json.encode(request), body, wait_ms)?
     }
-    fn connect(id: str) -> std.os.Fd fails { VmError } { connect_vm("$data/vms/$id", VSOCK_PORT)? }
+    fn connect(id: str) -> std.os.Fd fails { VmError } { connect_agent(vms, "$data/vms/$id", id)? }
     fn can_filter() -> bool { true }
     fn can_save() -> bool { true }
 

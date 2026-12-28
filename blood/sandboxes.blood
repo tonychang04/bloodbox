@@ -379,7 +379,12 @@ pub fn delete_sandbox(id: str) needs { Records, Vm, Busy } fails { Problem, Reco
 /// Keeps a running sandbox for at least this many minutes from now. Never shortens its time.
 pub fn extend_sandbox(id: str, minutes: u32) -> Sandbox needs { Records, std.sys.Clock } fails { Problem, RecordError } {
     check_timeout(minutes)?
-    if !Records.extend(id, in_minutes(minutes))? { fail state_problem(get_sandbox(id)?) }
+    if !Records.extend(id, in_minutes(minutes))? {
+        let found = get_sandbox(id)?
+        // It was read after the problem, for example because it was resumed in between.
+        if found.state == "running" { fail conflict("busy", "sandbox $id changed just now, try again") }
+        fail state_problem(found)
+    }
     get_sandbox(id)?
 }
 
@@ -391,8 +396,10 @@ pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } f
     let room = Records.begin_pause(id, Settings.limits())?
     if room is .WrongState { fail state_problem(get_sandbox(id)?) }
     no_room(room, Settings.limits())?
-    Records.note_save(id)
-    try { Vm.pause(id)? } catch {
+    Records.begin_save(id)
+    let paused = try Vm.pause(id)
+    Records.end_save(id, paused.is_ok())
+    try { paused? } catch {
         VmError { reason } => {
             // It may still be running, for example because the disk is full.
             if Vm.list()?.contains(id) {
@@ -439,8 +446,10 @@ pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
 }
 
 fn save_copy(id: str, saved_as: str) needs { Records, Vm } fails { Problem } {
-    Records.note_save(id)
-    Vm.snapshot(id, saved_as) catch { VmError { reason } => fail backend("could not save: $reason") }
+    Records.begin_save(id)
+    let saved = try Vm.snapshot(id, saved_as)
+    Records.end_save(id, saved.is_ok())
+    if move saved is .Err(VmError { reason }) { fail backend("could not save: $reason") }
 }
 
 fn forget_saved(id: str) needs { Vm, std.sys.Stdio } {
@@ -674,7 +683,8 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
 fn why_lost(id: str, saves: u64, reason: str) -> Problem needs { Records } fails { RecordError } {
     let .Some(found) = Records.find(id)? else { return missing("sandbox not found") }
     if found.state != "running" { return state_problem(found) }
-    if Records.saves(id) == saves { return backend(reason) }
+    let now = Records.saves(id)
+    if now == saves && now % 2 == 0 { return backend(reason) }
     conflict("interrupted", "sandbox $id was saved just now, so the answer was lost. What you asked for may still have happened")
 }
 

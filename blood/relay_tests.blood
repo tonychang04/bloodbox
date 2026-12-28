@@ -126,3 +126,24 @@ test "a client that only stopped sending still gets its answer" {
         close_all([client, a, program, b])
     }
 }
+
+test "a client that left ends the request" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (client, a) = pair("gone")?
+        let (program, b) = pair("gone2")?
+        close_all([client])
+        let after = std.bytes.Bytes.new()
+        let inside = std.os.from_raw(a)
+        let request = flow_of("GET / HTTP/1.1\r\n\r\n", [])
+        let start = std.sys.Clock.now()
+        let answer = wait_for_answer(inside, Ends { input: b, output: b, is_socket: true }, mut request, mut after, { => std.sys.Clock.now() - start > 4_000_000_000 }, { _ => {} })
+        let _ = std.os.into_raw(move inside)
+        let is_broken = answer is .Broken
+        let took = std.sys.Clock.now() - start
+        close_all([a, program, b])
+        assert is_broken
+        // macOS doesn't tell at once, so there it only notices when `stop` is asked.
+        let is_linux = (try std.sys.Fs.list("/proc/self")).is_ok()
+        assert took < (if is_linux { 1_000_000_000 } else { 6_000_000_000 })
+    }
+}
