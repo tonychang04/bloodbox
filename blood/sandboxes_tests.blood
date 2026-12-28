@@ -50,7 +50,7 @@ test "a sandbox that can't start or stop is kept with its reason" {
 test "a crash while saving loses only what wasn't saved" {
     provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
         let (saved, lost, other) = (made()?, made()?, made()?)
-        for id in [saved.clone(), lost.clone()] { assert Records.begin_pause(id, SMALL)? == .Free }
+        for id in [saved.clone(), lost.clone()] { assert Records.begin_pause(id, SMALL, "")? == .Free }
         Vm.pause(saved)?
         Vm.stop(lost)?
         // A snapshot whose record was never written.
@@ -144,7 +144,7 @@ test "only known addresses are accepted" {
 
 test "a sandbox can be paused instead of deleted when its time is up" {
     provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
-        let made = create_sandbox(NewSandbox { pause_on_timeout: true })?
+        let made = create_sandbox(NewSandbox { pause_on_timeout: .Some(true) })?
         assert made.pause_on_timeout
         // Created sandboxes can't be over already, so this makes the record directly.
         let over = Sandbox { id: "over", expires_at: "2026-01-01T00:00:00Z", ..made.clone() }
@@ -153,6 +153,8 @@ test "a sandbox can be paused instead of deleted when its time is up" {
         Vm.start(VmSpec { id: "over" })?
         clean_up()?
         assert state_of("over")? == "running"
+        // An extension at the last moment counts.
+        assert Records.begin_pause("over", SMALL, "2025-12-31T23:59:59Z")? == .WrongState
         pause_expired()?
         assert state_of("over")? == "paused"
         assert state_of(made.id)? == "running"
@@ -177,4 +179,20 @@ test "a lost answer is explained" {
         assert why_lost(id, saves, "the connection was closed")?.code == "not_found"
         assert Records.saves(id) == 0
     }
+}
+
+test "a sandbox goes on for a while if nothing more can be saved" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(Limits { max_saved: 0, ..SMALL }, "http://preview.localhost:8080", "") } {
+        let _ = Records.insert([Sandbox { id: "over", state: "running", expires_at: "2026-01-01T00:00:00Z", pause_on_timeout: true }], [], SMALL)?
+        Vm.start(VmSpec { id: "over" })?
+        pause_expired()?
+        assert state_of("over")? == "running"
+        assert get_sandbox("over")?.expires_at > "2026-12-01"
+    }
+}
+
+test "older servers can still create sandboxes" {
+    // They refuse fields that they don't know.
+    assert !std.json.encode(NewSandbox {}).contains("pause_on_timeout")
+    assert std.json.encode(NewSandbox { pause_on_timeout: .Some(true) }).contains("pause_on_timeout")
 }

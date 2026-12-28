@@ -472,16 +472,23 @@ impl Store {
         .await
     }
 
-    /// Moves a running sandbox to `pausing`, if there is room for one more saved sandbox.
+    /// Moves a running sandbox to `pausing`, if there is room for one more saved sandbox. With `over_at`, only
+    /// if its time was up then, so an extension at the last moment counts.
     ///
     /// # Errors
     /// Fails if the database does.
-    pub async fn begin_pause(&self, id: String, max_saved: u32) -> Result<Move, StoreError> {
+    pub async fn begin_pause(
+        &self,
+        id: String,
+        max_saved: u32,
+        over_at: Option<String>,
+    ) -> Result<Move, StoreError> {
         self.run(move |db| {
             let transaction = db.transaction()?;
             let changed = transaction.execute(
-                "UPDATE sandboxes SET state = ?2 WHERE id = ?1 AND state = ?3",
-                params![id, State::Pausing, State::Running],
+                "UPDATE sandboxes SET state = ?2 WHERE id = ?1 AND state = ?3
+                 AND (?4 IS NULL OR expires_at <> '' AND expires_at <= ?4)",
+                params![id, State::Pausing, State::Running, over_at],
             )?;
             if changed == 0 {
                 return Ok(Move::WrongState);
@@ -681,7 +688,7 @@ impl Store {
         self.run(move |db| {
             db.execute(
                 "UPDATE sandboxes SET state = ?2, reason = ''
-                 WHERE (state = ?4 OR state = ?3 AND NOT pause_on_timeout)
+                 WHERE state IN (?3, ?4) AND NOT pause_on_timeout
                  AND expires_at <> '' AND expires_at <= ?1",
                 params![now, State::Stopping, State::Running, State::Failed],
             )?;

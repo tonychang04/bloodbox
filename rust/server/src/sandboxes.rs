@@ -64,7 +64,7 @@ pub struct NewSandbox {
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret>,
     /// Pauses the sandbox instead of deleting it when its time is up.
-    pub pause_on_timeout: bool,
+    pub pause_on_timeout: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -300,7 +300,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             internet: new.internet.unwrap_or(new.allow_hosts.is_none()),
             allow_hosts: new.allow_hosts.clone().unwrap_or_default(),
             secrets: new.secrets,
-            pause_on_timeout: new.pause_on_timeout,
+            pause_on_timeout: new.pause_on_timeout.unwrap_or_default(),
         };
         if sandbox.pause_on_timeout {
             self.need_saving("pause sandboxes")?;

@@ -250,7 +250,7 @@ fn run_client(args: Vec<str>) -> u8
                 snapshot: w.get("--snapshot"),
                 allow_hosts: if hosts.is_empty() { .None } else { .Some(hosts) },
                 secrets: secrets_from(w)?,
-                pause_on_timeout: w.get("--pause-on-timeout").is_some(),
+                pause_on_timeout: if w.get("--pause-on-timeout").is_some() { .Some(true) } else { .None },
             }
             print(call_json<Sandbox>(c, "POST", "/sandboxes", std.json.encode(new))?.id)?
         },

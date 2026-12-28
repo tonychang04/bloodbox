@@ -76,8 +76,8 @@ impl<O: Orchestrator> Sandboxes<O> {
             if found.state != State::Running || !found.pause_on_timeout || !is_over {
                 continue;
             }
-            match self.pause(&id).await {
-                // Something else is using it. The next run tries it again.
+            match self.pause_if_over(&id, Some(now)).await {
+                // Something else is using it, or its time was just extended. The next run tries it again.
                 Ok(_) | Err(Error::Conflict { .. }) => {}
                 Err(error) => {
                     eprintln!(

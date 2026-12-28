@@ -115,7 +115,8 @@ pub shareable service Records {
     /// Moves a sandbox to `stopping`, unless it's still starting. Returns false if it's starting or missing.
     fn begin_stop(id: str) -> bool fails { RecordError }
     fn record_stop_failure(id: str, reason: str) fails { RecordError }
-    fn begin_pause(id: str, limits: Limits) -> Room fails { RecordError }
+    /// With `over_at`, only if its time was up then, so an extension at the last moment counts.
+    fn begin_pause(id: str, limits: Limits, over_at: str) -> Room fails { RecordError }
     fn begin_resume(id: str, expires_at: str, limits: Limits) -> Room fails { RecordError }
     /// A paused sandbox doesn't expire.
     fn finish_pause(id: str, from: str, reason: str) -> bool fails { RecordError }
@@ -263,10 +264,12 @@ fn insert_all(mut db: bsqlite.Database, all: Vec<Sandbox>, secrets: Vec<Secret>,
     })?
 }
 
-fn move_to_pausing(mut db: bsqlite.Database, id: str, limits: Limits) -> Room needs { std.sys.Fs } fails { bsqlite.Error } {
+fn move_to_pausing(mut db: bsqlite.Database, id: str, limits: Limits, over_at: str) -> Room needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate({ mut tx =>
-        let state = tx.query_params("SELECT state FROM sandboxes WHERE id = ?", [text(id)])?
-        if text_at(state, 0, 0) != "running" { Room.WrongState }
+        let found = tx.query_params("SELECT state, expires_at FROM sandboxes WHERE id = ?", [text(id)])?
+        let expires_at = text_at(found, 0, 1)
+        let is_over = over_at.is_empty() || (!expires_at.is_empty() && expires_at <= over_at)
+        if text_at(found, 0, 0) != "running" || !is_over { Room.WrongState }
         else if usage_of(mut tx)?.saved >= limits.max_saved { Room.TooManySaved }
         else {
             let _ = tx.exec_params("UPDATE sandboxes SET state = 'pausing' WHERE id = ?", [text(id)])?
@@ -385,9 +388,9 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
         } catch { e => fail broken(e) }
     }
 
-    fn begin_pause(id: str, limits: Limits) -> Room fails { RecordError } {
+    fn begin_pause(id: str, limits: Limits, over_at: str) -> Room fails { RecordError } {
         try {
-            std.sync.Shared.with_mutex(lock, { mut db => move_to_pausing(mut db, id, limits)? })
+            std.sync.Shared.with_mutex(lock, { mut db => move_to_pausing(mut db, id, limits, over_at)? })
         } catch { e => fail broken(e) }
     }
 
@@ -417,7 +420,7 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     fn stop_expired(now: str) fails { RecordError } {
         try {
             let _ = std.sync.Shared.with_mutex(lock, { mut db =>
-                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE (state = 'failed' OR state = 'running' AND NOT pause_on_timeout) AND expires_at <> '' AND expires_at <= ?", [text(now)])?
+                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE state IN ('running', 'failed') AND NOT pause_on_timeout AND expires_at <> '' AND expires_at <= ?", [text(now)])?
             })
         } catch { e => fail broken(e) }
     }

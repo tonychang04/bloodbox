@@ -69,7 +69,7 @@ impl Orchestrator for Backend {
         let alive = self.fake.list().await?;
         let pausing = self.pause_after_list.lock().unwrap().take();
         if let Some((store, id)) = pausing {
-            store.begin_pause(id.clone(), 9).await.unwrap();
+            store.begin_pause(id.clone(), 9, None).await.unwrap();
             self.fake.pause(&id).await?;
             let paused = store.finish_pause(id, State::Pausing, String::new());
             assert!(paused.await.unwrap().is_some());
@@ -378,7 +378,7 @@ async fn a_crash_while_saving_is_cleaned_up() {
     // This one was completely saved before the crash, and the next one was not.
     let (saved, lost) = (server.create().await, server.create().await);
     for id in [&saved, &lost] {
-        let moved = server.store.begin_pause(id.clone(), 2).await.unwrap();
+        let moved = server.store.begin_pause(id.clone(), 2, None).await.unwrap();
         assert_eq!(moved, Move::Moved);
     }
     server.backend.fake.pause(&saved).await.unwrap();
@@ -491,6 +491,10 @@ async fn a_sandbox_can_be_paused_instead_of_deleted_when_its_time_is_up() {
             rules: Rules::default(),
         };
         server.backend.fake.start(&spec).await.unwrap();
+        // An extension at the last moment counts.
+        let early = Some("2025-12-31T23:59:59Z".to_owned());
+        let moved = server.store.begin_pause(id.into(), 9, early).await.unwrap();
+        assert_eq!(moved, Move::WrongState);
         // Clean-up must leave it alone.
         server.sandboxes.clean_up().await.unwrap();
         assert_eq!(server.state(id).await, State::Running);

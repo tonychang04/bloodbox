@@ -287,10 +287,22 @@ fn accept_proxies(queue: std.sync.Channel<Job>) needs { Proxies, std.sys.Net, st
     }
 }
 
-fn clean_up_forever() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } {
+fn clean_up_forever() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } {
     loop {
         std.sys.Clock.sleep(std.time.seconds(CLEAN_UP_SECONDS))
-        try { clean_up()?; pause_expired()? } catch {
+        try { clean_up()? } catch {
+            RecordError { cause } => std.sys.Stdio.eprintln("bloodbox: clean-up: $cause"),
+            VmError { reason } => std.sys.Stdio.eprintln("bloodbox: clean-up: $reason"),
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// Saving can take minutes, and the clean-up must not wait for it.
+fn pause_forever() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        std.sys.Clock.sleep(std.time.seconds(CLEAN_UP_SECONDS))
+        try { pause_expired()? } catch {
             RecordError { cause } => std.sys.Stdio.eprintln("bloodbox: clean-up: $cause"),
             VmError { reason } => std.sys.Stdio.eprintln("bloodbox: clean-up: $reason"),
         }
@@ -314,6 +326,7 @@ pub fn serve(listener: std.os.Fd)
         let accepting = fork { accept_all(listener, queue) }
         let proxying = fork { accept_proxies(outbound) }
         let cleaning = fork { clean_up_forever() }
+        let pausing = fork { pause_forever() }
         let first = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
         let second = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
         let third = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
@@ -330,5 +343,6 @@ pub fn serve(listener: std.os.Fd)
         std.tasks.Task.join_ok(move accepting)
         std.tasks.Task.join_ok(move proxying)
         std.tasks.Task.join_ok(move cleaning)
+        std.tasks.Task.join_ok(move pausing)
     }
 }

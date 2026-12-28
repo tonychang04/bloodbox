@@ -401,7 +401,7 @@ async fn create<O: Orchestrator>(
                 .collect()
         }),
         secrets: Vec::new(),
-        pause_on_timeout: form.when_over == "pause",
+        pause_on_timeout: Some(form.when_over == "pause"),
     };
     let made = web.sandboxes.create(new).await?;
     Ok(Redirect::to(&format!("/app/sandboxes/{}", made.id)))

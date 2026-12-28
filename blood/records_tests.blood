@@ -18,9 +18,9 @@ test "all sandboxes are recorded, or none" {
 test "a paused sandbox frees its place and needs one again" {
     provide { std.sys.Host, Records.Sqlite("") } {
         let _ = Records.insert([record("a")], [], LIMITS)?
-        assert Records.begin_pause("a", LIMITS)? == .WrongState
+        assert Records.begin_pause("a", LIMITS, "")? == .WrongState
         assert Records.change("a", "starting", "running", "")?
-        assert Records.begin_pause("a", LIMITS)? == .Free
+        assert Records.begin_pause("a", LIMITS, "")? == .Free
         assert Records.finish_pause("a", "pausing", "")?
         assert Records.usage()? == Usage { sandboxes: 0, cpus: 0, memory_mb: 0, saved: 1 }
         let big = Sandbox { memory_mb: 2000, ..record("b") }
