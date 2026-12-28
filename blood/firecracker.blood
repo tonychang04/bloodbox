@@ -8,6 +8,7 @@
 namespace bloodbox
 
 const MAX_CONSOLE: u64 = 1_048_576
+const RESTORE_MS: u64 = 20_000
 const DISK: str = "disk.ext4"
 /// A disk that is still being copied.
 const COPY: str = "copy.ext4"
@@ -344,20 +345,39 @@ fn restore(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder
 }
 
 /// Lets a restored VM run, then corrects its clock and its address.
-fn run_restored(folder: str, spec: VmSpec, slot: u32)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+fn run_restored(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, spec: VmSpec, slot: u32)
+    needs { Children, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
 {
     // This has to come first. If the VM ran while the mark was still there, a crash could combine a changed
     // disk with the old memory.
     std.sys.Fs.remove("$folder/$UNTOUCHED") catch { e => if !(e.kind is .NotFound) { fail io_failed("VM folder", e) } }
     set_running(folder, true)?
+    // The VM closes its old connections when it goes on, and a new one can get lost at that moment. A busy disk
+    // can also make its first steps slow. Doing this twice does no harm, so ask until it answers.
+    let deadline = std.sys.Clock.now() + RESTORE_MS * NS_PER_MS
+    loop {
+        match move (try set_up(folder, spec, slot)) {
+            .Ok(answer) => {
+                if answer.reply.kind != "written" { fail VmError { reason: "setup after restoring: ${answer.reply.message}" } }
+                break
+            },
+            .Err(e) => if std.sys.Clock.now() > deadline || !is_alive(vms, spec.id) { fail VmError { reason: "setup after restoring: ${e.reason}" } },
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    while !can_connect(folder, VSOCK_PORT) {
+        if std.sys.Clock.now() > deadline || !is_alive(vms, spec.id) { fail VmError { reason: "agent: no answer after restoring" } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    offer_proxy(folder, spec)?
+}
+
+/// Gives a restored VM the right time and address. Fails if the VM doesn't answer.
+fn set_up(folder: str, spec: VmSpec, slot: u32) -> AgentAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError } {
     let network = slot_network(slot)
     let address = if spec.internet { "{\"guest\":\"${network.guest}\",\"prefix\":30,\"gateway\":\"${network.host}\"}" } else { "null" }
     let setup = "{\"now_ms\":${std.sys.Clock.wall().ns / 1_000_000},\"address\":$address}"
-    let answer = ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], 10_000)?
-    if answer.reply.kind != "written" { fail VmError { reason: "setup after restoring: ${answer.reply.message}" } }
-    if !can_connect(folder, VSOCK_PORT) { fail VmError { reason: "agent: no answer after restoring" } }
-    offer_proxy(folder, spec)?
+    ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], 5000)?
 }
 
 /// Without this, a program could think that it has the proxy and get no answer.
@@ -385,7 +405,7 @@ fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str
     } else {
         link_memory("$data/saved/${spec.snapshot}", folder)?
         restore(vms, folder, spec, slot)?
-        run_restored(folder, spec, slot)?
+        run_restored(vms, folder, spec, slot)?
     }
 }
 
@@ -533,7 +553,7 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
             forget_vm(vms, data, spec.id)?
             fail e
         }
-        let ran = try run_restored(running, spec, slot)
+        let ran = try run_restored(vms, running, spec, slot)
         if move ran is .Err(e) {
             // It ran, so its disk may have changed. Save it again as it is now.
             let again = std.sync.Shared.with_mutex(saving, { mut _held => try save_and_end(vms, data, spec.id) })

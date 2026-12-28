@@ -35,6 +35,8 @@ use crate::outbound::{self, Rules};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const COPY_TIMEOUT: Duration = Duration::from_mins(1);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(20);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Saving writes all of the sandbox's memory to the disk.
 const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -278,6 +280,36 @@ impl Firecracker {
         // changed disk with the old memory.
         remove_file(&self.vms.join(&spec.id).join(UNTOUCHED))?;
         self.set_running(&spec.id, true).await?;
+        // The VM closes its old connections when it goes on, and a new one can get lost at that moment. A busy
+        // disk can also make its first steps slow. Doing this twice does no harm, so ask until it answers.
+        let deadline = Instant::now() + RESTORE_TIMEOUT;
+        let answer = loop {
+            match self.set_up(spec, slot).await {
+                Ok(answer) => break answer,
+                Err(error) if Instant::now() > deadline || !self.is_alive(&spec.id) => {
+                    return Err(failed("setup after restoring", &error));
+                }
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+        };
+        match answer {
+            Response::Written => {}
+            Response::Error { message, .. } => {
+                return Err(VmError(format!("setup after restoring: {message}")));
+            }
+            _ => return Err(VmError("setup after restoring: unexpected answer".into())),
+        }
+        while let Err(error) = self.connect(&spec.id).await {
+            if Instant::now() > deadline || !self.is_alive(&spec.id) {
+                return Err(error);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        self.offer_proxy(spec).await
+    }
+
+    /// Gives a restored VM the right time and address. Fails if the VM doesn't answer.
+    async fn set_up(&self, spec: &VmSpec, slot: u32) -> io::Result<Response> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -298,17 +330,8 @@ impl Firecracker {
             write_message(&mut stream, &setup, &[]).await?;
             read_message(&mut stream).await
         };
-        match timeout(REQUEST_TIMEOUT, asking).await {
-            Ok(Ok((Response::Written, _))) => {}
-            Ok(Ok((Response::Error { message, .. }, _))) => {
-                return Err(VmError(format!("setup after restoring: {message}")));
-            }
-            Ok(Ok(_)) => return Err(VmError("setup after restoring: unexpected answer".into())),
-            Ok(Err(error)) => return Err(failed("setup after restoring", &error)),
-            Err(_) => return Err(VmError("setup after restoring: no answer".into())),
-        }
-        self.connect(&spec.id).await?;
-        self.offer_proxy(spec).await
+        let (answer, _) = timeout(SETUP_TIMEOUT, asking).await??;
+        Ok(answer)
     }
 
     /// Pauses or continues the VM's CPUs.
