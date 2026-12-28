@@ -307,8 +307,9 @@ fn keep_working(c: Client, work: std.sync.Channel<TopWork>, inbox: std.sync.Chan
             .Ok(text) => .Notice { text, bad: false },
             .Err(CliError { message, .. }) => .Notice { text: message, bad: true },
         }
+        let is_sent = inbox.send(done).is_ok()
         Watching.finish()
-        if inbox.send(done).is_err() { return }
+        if !is_sent { return }
         // Show the result now, not in a second.
         if (try load(c)).ok() is .Some(loaded) { if inbox.send(loaded).is_err() { return } }
         let _ = waker.wake()
@@ -350,6 +351,13 @@ fn run_top(c: Client) -> u8
         for _ in 0..QUIT_SECONDS * 20 {
             if Watching.unfinished() == 0 { break }
             std.sys.Clock.sleep(std.time.millis(50))
+        }
+        // The screen is gone, so problems have to be told here.
+        while inbox.try_recv().ok() is .Some(news) {
+            match move news {
+                .Notice { text, bad } => if bad { std.sys.Stdio.eprintln("bloodbox: $text"); status = 1 },
+                _ => {},
+            }
         }
         std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         std.tasks.Task.join_ok(move loading)
