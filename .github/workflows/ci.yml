@@ -140,3 +140,25 @@ jobs:
           cat server.log || true
           sudo journalctl -u bloodbox -u bloodbox-network --no-pager | tail -100
           sudo nft list table inet bloodbox || true
+  # Follows the guides word for word on a clean machine.
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [rust, blood]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Make this machine like a new server
+        run: |
+          # GitHub's machines come with another package of Docker, which a new server doesn't have.
+          sudo apt-get remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          # The guides clone from GitHub. This gives them the version to test.
+          git config --global "url.file://$PWD.insteadOf" https://github.com/tonychang04/bloodbox
+      - run: scripts/test-docs.sh ${{ matrix.version }}
+      - name: Logs
+        if: failure()
+        run: sudo journalctl -u bloodbox -u bloodbox-network --no-pager | tail -50

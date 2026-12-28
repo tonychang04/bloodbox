@@ -1,9 +1,8 @@
 # Run bloodbox on your own server
 
-This sets up the server with Firecracker microVMs. It takes about 15 minutes. To try the
-[Blood version](../README.md#two-languages) instead, build it with
-`blood build bloodbox.main -o ../bloodbox` and `blood build agent.main -o ../agent`, and start the
-installer with `sudo BLOODBOX_SERVER=../bloodbox BLOODBOX_AGENT_BINARY=../agent ../deploy/install.sh`.
+This sets up the server with Firecracker microVMs. It takes about 15 minutes. These are the
+steps for the Rust version, which is the better choice for a real server. There are also
+[steps for the Blood version](#install-the-blood-version).
 
 ## What you need
 
@@ -32,7 +31,7 @@ sudo ../deploy/install.sh
 Docker is only used to build sandbox images. The installer checks the checksums of everything it
 downloads, creates a `bloodbox` user, and starts two services: `bloodbox-network` and `bloodbox`.
 
-Try it:
+### Try it
 
 ```sh
 export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
@@ -40,6 +39,27 @@ id=$(bloodbox create --name hello)
 bloodbox exec "$id" python3 -c 'print(6 * 7)'
 bloodbox rm "$id"
 ```
+
+### Install the Blood version
+
+This replaces the steps in [Install](#install). Blood needs Clang 16 or newer, which Ubuntu 24.04 and Debian 13
+have.
+
+```sh
+sudo apt update
+sudo apt install -y clang curl docker.io e2fsprogs git iptables nftables openssl util-linux
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/tonychang04/bloodbox && cd bloodbox/blood
+blood pkg fetch
+blood build bloodbox.main -o ../bloodbox-server
+blood build agent.main -o ../bloodbox-agent
+sudo BLOODBOX_SERVER=../bloodbox-server BLOODBOX_AGENT_BINARY=../bloodbox-agent ../deploy/install.sh
+```
+
+Then [try it](#try-it) in the same way. To switch later, build the other version and run its installer. Paused
+sandboxes and snapshots stay.
 
 ## Open it to other machines
 
@@ -174,7 +194,7 @@ Restart the server afterwards to remove the network devices.
 On a Linux machine with Docker, you can run sandboxes as containers. They share the machine's
 kernel and can reach its network, so **don't use this for code you don't trust**.
 
-Build bloodbox as in [Install](#install), without the last step. Then, from the top folder of the
+Build bloodbox as in [Install](#install), without the last step, which runs the installer. Then, from the top folder of the
 repository:
 
 ```sh
@@ -182,4 +202,16 @@ deploy/build-image.sh default images/default
 export BLOODBOX_API_KEY=$(openssl rand -hex 32) BLOODBOX_BACKEND=docker
 export BLOODBOX_AGENT=$PWD/rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
 rust/target/release/bloodbox
+```
+
+If Docker says `permission denied`, run `sudo usermod -aG docker "$USER"` and sign in again.
+
+For the Blood version, build it as in [Install the Blood version](#install-the-blood-version), again without the
+last step. Then:
+
+```sh
+deploy/build-image.sh default images/default
+export BLOODBOX_API_KEY=$(openssl rand -hex 32) BLOODBOX_BACKEND=docker
+export BLOODBOX_AGENT=$PWD/bloodbox-agent
+./bloodbox-server
 ```

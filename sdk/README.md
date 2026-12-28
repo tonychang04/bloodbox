@@ -8,7 +8,13 @@ They aren't on PyPI or npm yet, so install them from a copy of this repository. 
 
 ## Python
 
-Needs Python 3.10 or newer: `pip install ./sdk/python`
+Needs Python 3.10 or newer. From the top folder of this repository:
+
+```sh
+python3 -m venv venv
+. venv/bin/activate
+pip install ./sdk/python
+```
 
 ```python
 from bloodbox import Bloodbox
@@ -23,8 +29,13 @@ with Bloodbox().create(name="demo") as sandbox:  # deleted at the end
 
 ## TypeScript
 
-Needs Node.js 20 or newer: `(cd sdk/typescript && npm ci && npm run build)`, then
-`npm install ./path/to/bloodbox/sdk/typescript`
+Needs Node.js 20 or newer. From the top folder of this repository, build it once:
+
+```sh
+(cd sdk/typescript && npm ci)
+```
+
+Then add it to your own project with `npm install /path/to/bloodbox/sdk/typescript`.
 
 ```ts
 import { Bloodbox } from "bloodbox";
@@ -44,7 +55,7 @@ servers and share them. Add it to your agent's settings:
 {
   "mcpServers": {
     "bloodbox": {
-      "command": "bloodbox-mcp",
+      "command": "/path/to/venv/bin/bloodbox-mcp",
       "env": { "BLOODBOX_URL": "http://127.0.0.1:8080", "BLOODBOX_API_KEY": "..." }
     }
   }

@@ -3,6 +3,10 @@
 .DS_Store
 *.db
 *.db-*
+*.db.*
 /blood/bloodbox
+/bloodbox-server
+/bloodbox-agent
+venv/
 *.o
 /rust/target/

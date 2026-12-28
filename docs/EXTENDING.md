@@ -23,6 +23,8 @@ agent=rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
 sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
 ```
 
+With the Blood version, use `agent=bloodbox-agent`.
+
 Then use it with `bloodbox create --image data`. No restart is needed. For bigger Firecracker
 disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
 

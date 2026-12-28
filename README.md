@@ -86,8 +86,20 @@ same agent tests, and the same tests with real microVMs.
 - It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
   internet access can have 32 connections open, and all of them together 180.
 
-To run it, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer, set
-`BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch && blood run`.
+To try it, you need Clang 16 or newer. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
+line installs [Blood](https://github.com/anomalyco/blood) 0.0.25 in your home folder.
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/tonychang04/bloodbox && cd bloodbox/blood
+export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
+blood pkg fetch
+blood run
+```
+
+For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) has the steps.
 
 ## Test it
 
@@ -98,6 +110,7 @@ To run it, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started
 | Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
 | Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
 | Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
+| These guides | `scripts/test-docs.sh rust` or `scripts/test-docs.sh blood`, on a clean Ubuntu machine that you can throw away |
 | Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |
 
 CI runs all of them for every pull request, including real microVMs.
