@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::orchestrator::{self, Orchestrator};
 use crate::sandboxes::{
-    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy,
+    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy, wrong_state,
 };
 use crate::store::{Port, State};
 
@@ -218,7 +218,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(invalid("invalid_port", message));
         }
         if !matches!(found.state, State::Running | State::Paused) {
-            return Err(self.why_not(id).await);
+            return Err(wrong_state(&found));
         }
         let port = Port {
             token: random_hex()?,

@@ -488,7 +488,17 @@ impl<O: Orchestrator> Sandboxes<O> {
         let moved = store.begin_resume(id.clone(), expires_at, *limits).await?;
         match moved {
             Move::Moved => {}
-            Move::WrongState => return Err(self.why_not(&id).await),
+            Move::WrongState => {
+                let found = self.get(&id).await?;
+                return Err(if found.state == State::Running {
+                    Error::Conflict {
+                        code: "already_running",
+                        message: format!("sandbox {id} is running"),
+                    }
+                } else {
+                    wrong_state(&found)
+                });
+            }
             Move::Full(what) => no_room(what, *limits)?,
         }
         let sandbox = self.get(&id).await?;
@@ -734,7 +744,8 @@ impl<O: Orchestrator> Sandboxes<O> {
         if found.state == State::Running {
             Ok(found)
         } else {
-            Err(self.why_not(id).await)
+            // Reading it again could find that it runs by now, which would explain nothing.
+            Err(wrong_state(&found))
         }
     }
 
@@ -851,19 +862,11 @@ impl<O: Orchestrator> Sandboxes<O> {
         answer(timeout(limit + AGENT_GRACE, asking).await)
     }
 
-    /// Why something can't be done with this sandbox now.
-    pub(crate) async fn why_not(&self, id: &str) -> Error {
-        match self.get(id).await {
-            Ok(found) => Error::Conflict {
-                code: match found.state {
-                    State::Running => "already_running",
-                    State::Paused => "paused",
-                    _ => "not_running",
-                },
-                message: format!("sandbox {id} is {}", found.state.as_str()),
-            },
-            Err(error) => error,
-        }
+    /// Why something couldn't be done with this sandbox just now.
+    async fn why_not(&self, id: &str) -> Error {
+        self.get(id)
+            .await
+            .map_or_else(|error| error, |found| wrong_state(&found))
     }
 
     /// Makes the records and the real VMs agree again, and deletes expired sandboxes. Runs when the
@@ -1143,6 +1146,18 @@ fn still_starting(id: &str) -> Error {
     }
 }
 
+/// Why something that needs a running sandbox can't be done with this one.
+pub(crate) fn wrong_state(found: &Sandbox) -> Error {
+    let Sandbox { id, state, .. } = found;
+    let (code, message) = match state {
+        // It was read after the problem, for example because it was resumed in between.
+        State::Running => ("busy", format!("sandbox {id} changed just now, try again")),
+        State::Paused => ("paused", format!("sandbox {id} is paused")),
+        _ => ("not_running", format!("sandbox {id} is {}", state.as_str())),
+    };
+    Error::Conflict { code, message }
+}
+
 /// Something else is happening to this sandbox right now.
 fn busy(found: &Sandbox) -> Error {
     let id = &found.id;
@@ -1179,4 +1194,38 @@ pub(crate) fn random_hex() -> Result<String, Error> {
     getrandom::fill(&mut bytes)
         .map_err(|error| Error::Internal(format!("random bytes: {error}")))?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_sandbox_is_never_refused_because_it_runs() {
+        for (state, wanted, text) in [
+            (State::Running, "busy", "changed just now, try again"),
+            (State::Paused, "paused", "is paused"),
+            (State::Pausing, "not_running", "is pausing"),
+            (State::Starting, "not_running", "is starting"),
+            (State::Failed, "not_running", "is failed"),
+        ] {
+            let found = Sandbox {
+                id: "abc".into(),
+                name: String::new(),
+                state,
+                reason: String::new(),
+                created_at: String::new(),
+                expires_at: String::new(),
+                image: DEFAULT_IMAGE.into(),
+                cpus: 1,
+                memory_mb: 512,
+                internet: true,
+                allow_hosts: Vec::new(),
+                secrets: Vec::new(),
+            };
+            let error = wrong_state(&found);
+            assert_eq!(error.to_string(), format!("sandbox abc {text}"));
+            assert!(matches!(error, Error::Conflict { code, .. } if code == wanted));
+        }
+    }
 }
