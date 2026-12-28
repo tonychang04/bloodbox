@@ -379,8 +379,10 @@ impl Firecracker {
         }
     }
 
+    /// Not if the VM has ended, because nothing may wait for it then.
     fn is_frozen(&self, id: &str) -> bool {
-        self.running().get(id).is_some_and(|vm| vm.is_frozen)
+        let is_marked = self.running().get(id).is_some_and(|vm| vm.is_frozen);
+        is_marked && self.is_alive(id)
     }
 
     /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
@@ -1105,6 +1107,10 @@ mod tests {
         let vm = firecracker.vms.join("abc");
         fs::create_dir_all(&vm)?;
         assert!(firecracker.take_slot(&spec(false)).is_ok());
+        let process = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+        if let Some(vm) = firecracker.running().get_mut("abc") {
+            vm.process = Some(process);
+        }
         let agent = UnixListener::bind(vm.join("agent.sock"))?;
         firecracker.set_frozen("abc", true);
         let goes_on = async {
@@ -1116,6 +1122,12 @@ mod tests {
         };
         let (connected, stream) = tokio::join!(firecracker.connect("abc"), goes_on);
         assert!(connected.is_ok() && stream.is_ok());
+        // It could not go on, so it was ended.
+        firecracker.set_frozen("abc", true);
+        drop(agent);
+        assert!(firecracker.end_process("abc").await.is_ok());
+        let refused = timeout(Duration::from_mins(1), firecracker.connect("abc")).await;
+        assert!(refused.is_ok_and(|result| result.is_err()));
         Ok(())
     }
 
