@@ -226,6 +226,35 @@ def delete_all(when):
             problems.append(f"{when}: left behind: {running} microVMs and {folders}")
 
 
+def copy_while_used():
+    """A microVM can't answer while it's being copied, so requests have to wait. Few of them may be interrupted."""
+    made = ask("create", "POST", "/sandboxes", {"name": "copied", "memory_mb": 128})
+    if not made:
+        problems.append("couldn't create a sandbox to copy")
+        return
+    here = f"/sandboxes/{made['id']}"
+    copying = threading.Event()
+    copying.set()
+
+    def use():
+        while copying.is_set():
+            answer = ask("exec while copied", "POST", f"{here}/exec", {"command": "echo fine"})
+            if answer and "fine" not in answer["stdout"]:
+                problems.append(f"exec returned something else: {answer}")
+
+    clients = [threading.Thread(target=use) for _ in range(8)]
+    for client in clients:
+        client.start()
+    for _ in range(3):
+        if saved := ask("snapshot", "POST", f"{here}/snapshot", {}):
+            ask("delete snapshot", "DELETE", f"/snapshots/{saved['id']}")
+        else:
+            problems.append("a sandbox that is used couldn't be copied")
+    copying.clear()
+    for client in clients:
+        client.join()
+
+
 def storm(seconds, clients, rude):
     until = time.monotonic() + seconds
     threads = [threading.Thread(target=random_client, args=(n, until)) for n in range(clients)]
@@ -252,6 +281,10 @@ second = server.use()
 print(f"memory and open files: {first[0]} MB and {first[1]}, then {second[0]} MB and {second[1]}")
 if second[0] > first[0] * 1.5 + 20 or second[1] > first[1] + 20:
     problems.append(f"the server keeps growing: {first}, then {second}")
+
+copy_while_used()
+everything_works("after copying")
+delete_all("after copying")
 
 for round_number in range(4):
     threads = storm(SECONDS / 12, 12, 2)
