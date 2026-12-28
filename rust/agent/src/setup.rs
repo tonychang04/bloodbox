@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use rustix::time::{ClockId, Timespec, clock_settime};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -14,17 +14,8 @@ use crate::protocol::{Address, Response, Setup, read_message, write_message};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What the last request changed. After a restore, this still fits, because the system was saved with it.
-#[derive(Default)]
-struct Applied {
-    now_ms: u64,
-    address: Option<Address>,
-}
-
-static APPLIED: Mutex<Applied> = Mutex::const_new(Applied {
-    now_ms: 0,
-    address: None,
-});
+/// The address that was set last. After a restore, this still fits, because the system was saved with it.
+static ADDRESS: Mutex<Option<Address>> = Mutex::const_new(None);
 
 /// Answers one [`Setup`] request.
 ///
@@ -32,9 +23,13 @@ static APPLIED: Mutex<Applied> = Mutex::const_new(Applied {
 /// Fails if the connection breaks or stays silent, or the request can't be understood.
 pub async fn serve_setup<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<()> {
     let (setup, _): (Setup, _) = timeout(READ_TIMEOUT, read_message(&mut stream)).await??;
-    // The server asks again if an answer takes long, so copies of one request can arrive late or out of order.
-    let mut applied = APPLIED.lock().await;
-    let response = match apply(&setup, &mut applied).await {
+    let mut current = ADDRESS.lock().await;
+    // The server asks again if an answer takes long, and then closes this connection. An old request must not
+    // undo a newer one.
+    if timeout(Duration::ZERO, stream.read_u8()).await.is_ok() {
+        return Ok(());
+    }
+    let response = match apply(&setup, &mut current).await {
         Ok(()) => Response::Written,
         Err(error) => Response::Error {
             kind: error.kind().into(),
@@ -44,27 +39,24 @@ pub async fn serve_setup<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io
     write_message(&mut stream, &response, &[]).await
 }
 
-async fn apply(setup: &Setup, applied: &mut Applied) -> io::Result<()> {
+async fn apply(setup: &Setup, current: &mut Option<Address>) -> io::Result<()> {
     let too_large = |_| io::Error::from(io::ErrorKind::InvalidInput);
     let now = Timespec {
         tv_sec: i64::try_from(setup.now_ms / 1000).map_err(too_large)?,
         tv_nsec: i64::try_from(setup.now_ms % 1000 * 1_000_000).map_err(too_large)?,
     };
-    if setup.now_ms > applied.now_ms {
-        clock_settime(ClockId::Realtime, now)?;
-        applied.now_ms = setup.now_ms;
-    }
+    clock_settime(ClockId::Realtime, now)?;
     if let Some(address) = &setup.address
-        && applied.address.as_ref() != Some(address)
+        && current.as_ref() != Some(address)
     {
-        applied.address = None;
+        *current = None;
         let guest = format!("{}/{}", address.guest, address.prefix);
         let gateway = address.gateway.to_string();
         // Removing the old address also removes the old route.
         ip(&["address", "flush", "dev", "eth0"]).await?;
         ip(&["address", "add", &guest, "dev", "eth0"]).await?;
         ip(&["route", "replace", "default", "via", &gateway]).await?;
-        applied.address = Some(address.clone());
+        *current = Some(address.clone());
     }
     Ok(())
 }
