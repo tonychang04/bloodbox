@@ -739,7 +739,7 @@ pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> Pr
     let answer = ask_for_output(id, program, offset, wait_seconds)?
     if wait_seconds > 0 && answer.reply.process.running && !answer.body.is_empty() && whole_characters(answer.body) == 0 {
         // Only half a character has arrived. The program answers at once as long as it's there, so wait for more.
-        let _ = ask_for_output(id, program, answer.reply.offset + answer.body.len(), wait_seconds)?
+        let _ = ask_for_output(id, program, answer.reply.offset + answer.body.len(), std.num.min(wait_seconds, 5))?
         answer = ask_for_output(id, program, offset, 0)?
     }
     let found = answer.reply.process.clone()

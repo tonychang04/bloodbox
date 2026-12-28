@@ -158,7 +158,7 @@ fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest:
     } else { request.set("Connection", "close") }
     let unreachable = backend("The program on port ${shared.port} didn't answer correctly.")
     let (sent, after) = (flow_of(request.to_text(), rest), std.bytes.Bytes.new())
-    let answer = match move wait_for_answer(client, socket_ends(program), mut sent, mut after, { => !link_exists(shared.token) }, { _ => {} }) {
+    let answer = match move wait_for_answer(client, socket_ends(program), false, mut sent, mut after, { => !link_exists(shared.token) }, { _ => {} }) {
         .Whole(head) => head,
         .Broken => fail unreachable,
         .Silent => fail Problem { status: 504, code: "backend_failed", message: "The program on port ${shared.port} didn't answer in time." },
