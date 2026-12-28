@@ -11,8 +11,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         first: [rust, blood]
+        run: [1, 2]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -42,3 +44,11 @@ jobs:
             echo "=== $version"
             sudo --preserve-env=BLOODBOX_API_KEY scripts/bench.py 30
           done
+      - name: Logs
+        if: failure()
+        run: |
+          sudo journalctl -u bloodbox --no-pager | tail -30
+          sudo dmesg | tail -15
+          free -m
+          df -h /var/lib/bloodbox
+          sudo ls -la /var/lib/bloodbox/vms /var/lib/bloodbox/saved

@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 URL = os.environ.get("BLOODBOX_URL", "http://127.0.0.1:8080")
@@ -26,8 +27,12 @@ def call(method, path, body=None):
     data = body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(f"{URL}/v1{path}", data=data, method=method)
     request.add_header("Authorization", f"Bearer {KEY}")
-    with urllib.request.urlopen(request, timeout=120) as response:
-        content = response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            content = response.read()
+    except urllib.error.HTTPError as error:
+        done = len(times.get("Create a sandbox", []))
+        sys.exit(f"{method} {path} failed in round {done}: {error.code} {error.read().decode()}")
     return json.loads(content) if response.headers.get("Content-Type", "").startswith("application/json") else content
 
 
