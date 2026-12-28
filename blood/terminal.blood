@@ -47,10 +47,11 @@ fn serve_terminal(client: std.os.Fd, head: Head, rest: [u8], id: str, size: Term
     let tx = std.bytes.Bytes.new()
     if !http.write_websocket_upgrade(mut tx, key, "", date()) { fail invalid("invalid_request", "this route needs a WebSocket") }
     if !send_all(client, tx) { return }
-    connect_terminal(client, shell, rest)
+    connect_terminal(client, shell, rest, id)
 }
 
-fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8], id: str) needs { Vm, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let cuts = Vm.cuts(id)
     let from_client = std.bytes.Bytes.new()
     from_client.push_bytes(rest)
     let from_shell = std.bytes.Bytes.new()
@@ -59,7 +60,11 @@ fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std
         let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
         batch.items[0] = std.os.PollFd.new(client.borrow(), std.os.POLLIN)
         batch.items[1] = std.os.PollFd.new(shell.borrow(), std.os.POLLIN)
-        if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1) ?? 0) <= 0 { continue }
+        if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 1000) ?? 0) <= 0 {
+            if Vm.cuts(id) == cuts { continue }
+            send_close(client, "the sandbox was saved, which ends its terminals")
+            return
+        }
         if batch.items[0].revents != 0 {
             if (std.sys.Net.recv_upto(client, mut from_client, MAX_MESSAGE) ?? 0) == 0 { return }
         }

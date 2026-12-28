@@ -13,8 +13,10 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bloodbox_agent::protocol::{
@@ -24,9 +26,10 @@ use bloodbox_agent::protocol::{
 use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -94,6 +97,66 @@ struct Vm {
     proxy: Option<AbortOnDropHandle<()>>,
     /// It's being saved, so it can't answer.
     is_frozen: bool,
+    /// Changes each time the VM's connections were cut.
+    cuts: watch::Sender<u64>,
+}
+
+/// A connection to the agent. Saving makes the VM drop all its connections, but nobody closes them on this
+/// side, so this ends them. What arrived before that is still read.
+struct Connection {
+    inner: UnixStream,
+    /// `None` once it was cut.
+    cut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Connection {
+    fn new(inner: UnixStream, mut cuts: watch::Receiver<u64>) -> Self {
+        let cut = async move {
+            let _ = cuts.changed().await;
+        };
+        Self {
+            inner,
+            cut: Some(Box::pin(cut)),
+        }
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let read = Pin::new(&mut self.inner).poll_read(context, into);
+        if read.is_ready() {
+            return read;
+        }
+        if let Some(cut) = &mut self.cut {
+            if cut.as_mut().poll(context).is_pending() {
+                return Poll::Pending;
+            }
+            self.cut = None;
+        }
+        Poll::Ready(Err(io::Error::other("a save cut the connection")))
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
 }
 
 impl Firecracker {
@@ -173,6 +236,7 @@ impl Firecracker {
                 process: None,
                 proxy: None,
                 is_frozen: false,
+                cuts: watch::Sender::new(0),
             },
         );
         Ok(slot)
@@ -379,6 +443,13 @@ impl Firecracker {
         }
     }
 
+    fn thaw(&self, id: &str) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.is_frozen = false;
+            vm.cuts.send_modify(|cuts| *cuts += 1);
+        }
+    }
+
     /// Not if the VM has ended, because nothing may wait for it then.
     fn is_frozen(&self, id: &str) -> bool {
         let is_marked = self.running().get(id).is_some_and(|vm| vm.is_frozen);
@@ -394,7 +465,7 @@ impl Firecracker {
             let asked = Instant::now();
             let result = self.set_running(id, true).await;
             if result.is_ok() {
-                self.set_frozen(id, false);
+                self.thaw(id);
                 return result;
             }
             if asked.elapsed() < Duration::from_secs(1) {
@@ -749,8 +820,10 @@ impl Orchestrator for Firecracker {
             while self.is_frozen(id) {
                 sleep(Duration::from_millis(50)).await;
             }
+            let cuts = self.running().get(id).map(|vm| vm.cuts.subscribe());
+            let cuts = cuts.ok_or_else(|| VmError("agent: the VM is gone".into()))?;
             match self.connect_to(id, VSOCK_PORT).await {
-                Ok(stream) => return Ok(Box::new(stream)),
+                Ok(stream) => return Ok(Box::new(Connection::new(stream, cuts))),
                 // Nothing was sent yet, so it can be tried again once the VM goes on.
                 Err(error) if !self.is_frozen(id) => return Err(error),
                 Err(_) => {}
@@ -1117,11 +1190,20 @@ mod tests {
             sleep(Duration::from_secs(20)).await;
             firecracker.set_frozen("abc", false);
             let (mut stream, _) = agent.accept().await?;
-            stream.write_all(b"OK 1\n").await?;
+            stream.write_all(b"OK 1\nhi").await?;
             io::Result::Ok(stream)
         };
-        let (connected, stream) = tokio::join!(firecracker.connect("abc"), goes_on);
-        assert!(connected.is_ok() && stream.is_ok());
+        let (connected, agent_side) = tokio::join!(firecracker.connect("abc"), goes_on);
+        let (Ok(mut connected), Ok(_agent_side)) = (connected, agent_side) else {
+            panic!("no connection");
+        };
+        // The next save cuts it, although the other side stays open.
+        firecracker.set_frozen("abc", true);
+        firecracker.thaw("abc");
+        let mut received = Vec::new();
+        let ended = timeout(Duration::from_mins(1), connected.read_to_end(&mut received)).await;
+        assert!(ended.is_ok_and(|result| result.is_err()));
+        assert_eq!(received, b"hi");
         // It could not go on, so it was ended.
         firecracker.set_frozen("abc", true);
         drop(agent);
