@@ -48,6 +48,8 @@ class Client(unittest.TestCase):
             sandbox.run("ls")
         self.assertEqual((refused.exception.status, refused.exception.code), (409, "paused"))
         self.assertEqual(sandbox.resume(5).state, "running")
+        self.assertFalse(sandbox.data["pause_on_timeout"])
+        self.assertTrue(self.server.create(pause_on_timeout=True).data["pause_on_timeout"])
         snapshot = sandbox.snapshot("ready")
         copies = [*sandbox.fork(2, name="copy"), self.server.create(snapshot=snapshot)]
         self.assertEqual([copy.read("/work/mark") for copy in copies], [b"1"] * 3)

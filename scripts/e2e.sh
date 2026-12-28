@@ -249,6 +249,16 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "but not paused ones" paused "$(state "$base")"
   api POST "/sandboxes/$base/resume" >/dev/null
   check "their programs go on after a restart" 4 "$(count "$base")"
+
+  # Two with one minute, but only one of them is kept.
+  kept=$(create '{"memory_mb":256,"timeout_minutes":1,"pause_on_timeout":true}')
+  lost=$(create '{"memory_mb":256,"timeout_minutes":1}')
+  run "$kept" 'echo precious > work.txt' >/dev/null
+  sleep 45
+  check "a sandbox can be paused when its time is up" paused "$(wait_for "$kept" paused)"
+  check "others are deleted" not_found "$(wait_for "$lost" not_found)"
+  api POST "/sandboxes/$kept/resume" >/dev/null
+  check "nothing in it is lost" $'precious\nexit 0' "$(run "$kept" 'cat work.txt')"
 fi
 
 remove_created

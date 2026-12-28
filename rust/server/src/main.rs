@@ -10,8 +10,9 @@ use std::time::Duration;
 use bloodbox::cli::{self, Command};
 use bloodbox::config::Config;
 use bloodbox::docker::Docker;
+use bloodbox::fake::FakeOrchestrator;
 use bloodbox::firecracker::Firecracker;
-use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator};
+use bloodbox::orchestrator::Orchestrator;
 use bloodbox::sandboxes::Sandboxes;
 use bloodbox::store::Store;
 use bloodbox::{api, preview, web};
@@ -141,6 +142,9 @@ async fn serve(
             loop {
                 ticks.tick().await;
                 if let Err(error) = sandboxes.clean_up().await {
+                    eprintln!("bloodbox: clean-up: {error}");
+                }
+                if let Err(error) = sandboxes.pause_expired().await {
                     eprintln!("bloodbox: clean-up: {error}");
                 }
             }

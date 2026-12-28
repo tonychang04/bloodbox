@@ -15,7 +15,20 @@ fn terminal_frame(kind: u8, content: [u8]) -> std.bytes.Bytes {
     frame
 }
 
-fn send_close(client: std.os.Fd, reason: str) needs { std.sys.Net } {
+enum TerminalPart { Whole { kind: u8, content: Vec<u8> }, Incomplete, Bad }
+
+/// Takes the next frame off the front of `rx`.
+fn next_terminal_frame(mut rx: std.bytes.Bytes) -> TerminalPart {
+    if rx.len() < 5 { return .Incomplete }
+    let length = u32_be(rx.view_of(), 1)
+    if length > MAX_MESSAGE { return .Bad }
+    if rx.len() < 5 + length { return .Incomplete }
+    let part = TerminalPart.Whole { kind: rx.view_of()[0], content: std.slice.to_vec(rx.view_of()[5..5 + length]) }
+    rx = tail_of(rx, 5 + length)
+    part
+}
+
+fn send_close(client: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let content = std.bytes.Bytes.new()
     content.push_byte(3)
     content.push_byte(232)
@@ -29,15 +42,16 @@ fn serve_terminal(client: std.os.Fd, head: Head, rest: [u8], id: str, size: Term
 {
     let .Some(key) = head.get("sec-websocket-key") else { fail invalid("invalid_request", "this route needs a WebSocket") }
     let env = with_proxy(running_sandbox(id)?, std.Map.new<str, str>())
-    let shell = open_stream(id, AgentRequest { kind: "terminal", cols: size.cols, rows: size.rows, env })?
+    let cuts: u64 = 0
+    let shell = open_stream(id, AgentRequest { kind: "terminal", cols: size.cols, rows: size.rows, env }, mut cuts)?
     defer std.sys.Net.close_quiet(move shell)
     let tx = std.bytes.Bytes.new()
     if !http.write_websocket_upgrade(mut tx, key, "", date()) { fail invalid("invalid_request", "this route needs a WebSocket") }
     if !send_all(client, tx) { return }
-    connect_terminal(client, shell, rest)
+    connect_terminal(client, shell, rest, id, cuts)
 }
 
-fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std.sys.Net, std.os.Libc } {
+fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8], id: str, cuts: u64) needs { Vm, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let from_client = std.bytes.Bytes.new()
     from_client.push_bytes(rest)
     let from_shell = std.bytes.Bytes.new()
@@ -46,7 +60,11 @@ fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std
         let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
         batch.items[0] = std.os.PollFd.new(client.borrow(), std.os.POLLIN)
         batch.items[1] = std.os.PollFd.new(shell.borrow(), std.os.POLLIN)
-        if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1) ?? 0) <= 0 { continue }
+        if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 1000) ?? 0) <= 0 {
+            if Vm.cuts(id) == cuts { continue }
+            send_close(client, "the sandbox was saved, which ends its terminals")
+            return
+        }
         if batch.items[0].revents != 0 {
             if (std.sys.Net.recv_upto(client, mut from_client, MAX_MESSAGE) ?? 0) == 0 { return }
         }
@@ -61,27 +79,23 @@ fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std
 }
 
 /// Sends everything complete from the shell to the client. Returns false when it's over.
-fn show_frames(client: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    while rx.len() >= 5 {
-        let bytes = rx.view_of()
-        let length = (bytes[1].to_u64() << 24) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 8) | bytes[4].to_u64()
-        if length > MAX_MESSAGE { return false }
-        if rx.len() < 5 + length { return true }
-        let kind = bytes[0]
-        let content = std.slice.to_vec(bytes[5..5 + length])
-        rx = tail_of(rx, 5 + length)
+fn show_frames(client: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        let (kind, content) = match next_terminal_frame(mut rx) {
+            .Whole { kind, content } => (kind, content),
+            .Incomplete => return true,
+            .Bad => return false,
+        }
         if kind == 0 {
             if !send_all(client, http.ws_encode_frame(true, 2, content, .None)) { return false }
         } else {
             let reason = if content.len() == 4 {
-                let code = (content[0].to_u32() << 24) | (content[1].to_u32() << 16) | (content[2].to_u32() << 8) | content[3].to_u32()
-                "exit code ${code.to_i32()}"
+                "exit code ${u32_be(content, 0).to_u32().to_i32()}"
             } else { "the shell was killed" }
             send_close(client, reason)
             return false
         }
     }
-    true
 }
 
 fn tail_of(rx: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
@@ -92,7 +106,7 @@ fn tail_of(rx: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
 
 /// Passes on everything complete from the client to the shell. Returns false if the client left or sent
 /// something that makes no sense.
-fn handle_messages(client: std.os.Fd, shell: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+fn handle_messages(client: std.os.Fd, shell: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     loop {
         match http.ws_decode_frame(rx.view_of(), MAX_MESSAGE) {
             .Incomplete => return true,

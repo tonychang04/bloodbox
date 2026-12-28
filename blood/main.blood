@@ -109,8 +109,14 @@ fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Waits for a signal, then lets work finish that would leave something half done. The exit ends the rest.
-fn wait_for_end(signals: std.sys.SignalWatcher) needs { Busy, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+fn wait_for_end(signals: std.sys.SignalWatcher) needs { Traffic, Busy, std.sys.Signals, std.sys.Clock, std.sys.Process } {
     let _ = std.sys.Signals.wait(signals, .None) catch { _ => .None }
+    // Nothing new starts from here on, and requests get a moment to be answered.
+    Traffic.stop()
+    for _ in 0..100 {
+        if Traffic.is_idle() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
     for _ in 0..800 {
         if Busy.is_idle() { break }
         std.sys.Clock.sleep(std.time.millis(100))
@@ -143,7 +149,7 @@ pub fn main() -> u8 {
             let db_path = std.sys.Fs.resolve(config.db_path)?
             let database = lock_file("$db_path.lock")?
             defer std.sys.Fs.close_quiet(move database)
-            provide { Records.Sqlite(db_path), Busy.Memory, LinkUse.Memory, Proxies.Live, Sessions.Memory, Settings.Fixed(config.limits, config.preview_url.clone(), config.public_url.clone()), Access.Key(config.key.clone()), std.os.Libc, Children } {
+            provide { Records.Sqlite(db_path), Busy.Memory, LinkUse.Memory, Traffic.Memory, Proxies.Live, Sessions.Memory, Settings.Fixed(config.limits, config.preview_url.clone(), config.public_url.clone()), Access.Key(config.key.clone()), std.os.Libc, Children } {
                 match config.backend {
                     "firecracker" => {
                         let vms = lock_file("${config.data_dir}/lock")?
@@ -178,7 +184,7 @@ fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { BadSetting, st
 }
 
 fn run(listener: std.os.Fd, config: Config)
-    needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Signals }
+    needs { Traffic, Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Signals }
     fails { RecordError, VmError, std.sys.IoError }
 {
     clean_up()?

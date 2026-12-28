@@ -9,7 +9,7 @@ pub struct Sandbox {
     /// Why it failed.
     pub reason: str = "",
     pub created_at: str = "",
-    /// When it's deleted. Empty means never.
+    /// When its time is up. Empty means never.
     pub expires_at: str = "",
     pub image: str = "default",
     pub cpus: u32 = 1,
@@ -20,6 +20,8 @@ pub struct Sandbox {
     pub allow_hosts: Vec<str> = [],
     /// What clients can see of the secrets.
     pub secrets: Vec<SecretName> = [],
+    /// Whether it's paused instead of deleted when its time is up.
+    pub pause_on_timeout: bool = false,
 }
 
 /// A header that the proxy adds to requests for one host.
@@ -98,6 +100,11 @@ pub shareable service Records {
     /// Records all of these sandboxes, or none if there isn't room for all.
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError }
     fn find(id: str) -> Option<Sandbox> fails { RecordError }
+    /// Saving a sandbox cuts its connections. The number is odd while it's being saved, and changes with each save.
+    fn begin_save(id: str)
+    /// A save that failed can have cut them too.
+    fn end_save(id: str)
+    fn saves(id: str) -> u64
     /// Oldest first.
     fn list() -> Vec<Sandbox> fails { RecordError }
     /// The only operation that returns secret values.
@@ -149,10 +156,11 @@ fn migrations() -> Vec<Vec<str>> {
             "ALTER TABLE sandboxes ADD COLUMN secrets TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE snapshots ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]'",
         ],
+        ["ALTER TABLE sandboxes ADD COLUMN pause_on_timeout INTEGER NOT NULL DEFAULT 0"],
     ]
 }
 
-const COLUMNS: str = "id, name, state, reason, created_at, expires_at, image, cpus, memory_mb, internet, allow_hosts, secrets"
+const COLUMNS: str = "id, name, state, reason, created_at, expires_at, image, cpus, memory_mb, internet, allow_hosts, secrets, pause_on_timeout"
 const SNAPSHOT_COLUMNS: str = "id, name, created_at, image, cpus, memory_mb, internet, allow_hosts"
 const USAGE: str = "SELECT coalesce(sum(state <> 'paused'), 0), coalesce(sum(CASE WHEN state IN ('failed', 'paused') THEN 0 ELSE cpus END), 0), coalesce(sum(CASE WHEN state IN ('failed', 'paused') THEN 0 ELSE memory_mb END), 0), coalesce(sum(state IN ('paused', 'pausing')), 0) + (SELECT count(*) FROM snapshots) FROM sandboxes"
 
@@ -183,6 +191,7 @@ fn sandbox_at(rows: bsqlite.RowSet, row: u64) -> Sandbox {
         internet: number_at(rows, row, 9) != 0,
         allow_hosts: std.json.decode<Vec<str>>(text_at(rows, row, 10)) ?? [],
         secrets: std.json.decode<Vec<SecretName>>(text_at(rows, row, 11)) ?? [],
+        pause_on_timeout: number_at(rows, row, 12) != 0,
     }
 }
 
@@ -242,11 +251,11 @@ fn insert_all(mut db: bsqlite.Database, all: Vec<Sandbox>, secrets: Vec<Secret>,
         }
         if answer is .Free {
             for new in all {
-                let _ = tx.exec_params("INSERT INTO sandboxes($COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                let _ = tx.exec_params("INSERT INTO sandboxes($COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
                     text(new.id), text(new.name), text(new.state), text(new.reason), text(new.created_at),
                     text(new.expires_at), text(new.image), number(new.cpus), number(new.memory_mb),
                     bsqlite.OwnedVal.bool(new.internet), text(std.json.encode(new.allow_hosts)),
-                    text(std.json.encode(secrets)),
+                    text(std.json.encode(secrets)), bsqlite.OwnedVal.bool(new.pause_on_timeout),
                 ])?
             }
         }
@@ -314,6 +323,12 @@ fn add_port(mut db: bsqlite.Database, shared: SharedPort) -> bsqlite.RowSet need
 pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlite.Error } {
     let lock: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = lock_records(path)?
     defer close_records(move lock)
+
+    let counts: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = no_counts()
+
+    fn begin_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 0) + 1) }) }
+    fn end_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 1) + 1) }) }
+    fn saves(id: str) -> u64 { std.sync.Shared.with_mutex(counts, { mut all => all.get_cloned(id) ?? 0 }) }
 
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError } {
         try {
@@ -402,12 +417,13 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     fn stop_expired(now: str) fails { RecordError } {
         try {
             let _ = std.sync.Shared.with_mutex(lock, { mut db =>
-                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE state IN ('running', 'failed') AND expires_at <> '' AND expires_at <= ?", [text(now)])?
+                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE (state = 'failed' OR state = 'running' AND NOT pause_on_timeout) AND expires_at <> '' AND expires_at <= ?", [text(now)])?
             })
         } catch { e => fail broken(e) }
     }
 
     fn remove(id: str) fails { RecordError } {
+        std.sync.Shared.with_mutex(counts, { mut all => let _ = all.remove(id) })
         try {
             std.sync.Shared.with_mutex(lock, { mut db => remove_with_links(mut db, id)? })
         } catch { e => fail broken(e) }

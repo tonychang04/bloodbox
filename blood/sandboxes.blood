@@ -3,6 +3,8 @@ namespace bloodbox
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30
 pub const MAX_TIMEOUT_MINUTES: u32 = 1440
+/// The agent sends at most this much of a program's output at once.
+const MAX_OUTPUT_PART: u64 = 262_144
 const DEFAULT_COMMAND_SECONDS: u32 = 60
 const MAX_COMMAND_SECONDS: u32 = 600
 const MAX_NAME_LEN: u64 = 40
@@ -15,6 +17,9 @@ const AGENT_GRACE_MS: u64 = 10_000
 /// Why something can't be done. `internal` ones are logged, and clients don't see their cause.
 @derive(Eq, Show)
 pub struct Problem { pub status: u16, pub code: str, pub message: str }
+
+/// How long a sandbox goes on if it could not be paused when its time was up.
+const PAUSE_AGAIN_MINUTES: u32 = 5
 
 /// Everything is optional. A snapshot already decides the image, size and internet access.
 @derive(std.Json)
@@ -31,6 +36,8 @@ pub struct NewSandbox {
     pub allow_hosts: Option<Vec<str>> = .None,
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret> = [],
+    /// Pauses the sandbox instead of deleting it when its time is up.
+    pub pause_on_timeout: bool = false,
 }
 
 @derive(std.Json)
@@ -292,7 +299,9 @@ pub fn create_sandbox(new: NewSandbox) -> Sandbox
         internet: new.internet ?? new.allow_hosts.is_none(),
         allow_hosts: new.allow_hosts.clone() ?? [],
         secrets: [SecretName { host: s.host.clone(), header: s.header.clone() } for s in new.secrets],
+        pause_on_timeout: new.pause_on_timeout,
     }
+    if new.pause_on_timeout && !Vm.can_save() { fail not_supported("pause sandboxes") }
     let snapshot = new.snapshot.clone() ?? ""
     if new.snapshot.is_some() {
         if !Vm.can_save() { fail not_supported("start from snapshots") }
@@ -370,7 +379,12 @@ pub fn delete_sandbox(id: str) needs { Records, Vm, Busy } fails { Problem, Reco
 /// Keeps a running sandbox for at least this many minutes from now. Never shortens its time.
 pub fn extend_sandbox(id: str, minutes: u32) -> Sandbox needs { Records, std.sys.Clock } fails { Problem, RecordError } {
     check_timeout(minutes)?
-    if !Records.extend(id, in_minutes(minutes))? { fail state_problem(get_sandbox(id)?) }
+    if !Records.extend(id, in_minutes(minutes))? {
+        let found = get_sandbox(id)?
+        // It was read after the problem, for example because it was resumed in between.
+        if found.state == "running" { fail conflict("busy", "sandbox $id changed just now, try again") }
+        fail state_problem(found)
+    }
     get_sandbox(id)?
 }
 
@@ -382,7 +396,10 @@ pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } f
     let room = Records.begin_pause(id, Settings.limits())?
     if room is .WrongState { fail state_problem(get_sandbox(id)?) }
     no_room(room, Settings.limits())?
-    try { Vm.pause(id)? } catch {
+    Records.begin_save(id)
+    let paused = try Vm.pause(id)
+    Records.end_save(id)
+    try { paused? } catch {
         VmError { reason } => {
             // It may still be running, for example because the disk is full.
             if Vm.list()?.contains(id) {
@@ -428,8 +445,11 @@ pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
     get_sandbox(id)?
 }
 
-fn save_copy(id: str, saved_as: str) needs { Vm } fails { Problem } {
-    Vm.snapshot(id, saved_as) catch { VmError { reason } => fail backend("could not save: $reason") }
+fn save_copy(id: str, saved_as: str) needs { Records, Vm } fails { Problem } {
+    Records.begin_save(id)
+    let saved = try Vm.snapshot(id, saved_as)
+    Records.end_save(id)
+    if move saved is .Err(VmError { reason }) { fail backend("could not save: $reason") }
 }
 
 fn forget_saved(id: str) needs { Vm, std.sys.Stdio } {
@@ -610,6 +630,28 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
     }
 }
 
+/// Pauses the sandboxes whose time is up and that should be kept. Saving takes a while, so this isn't part of
+/// the clean-up that has to end before the server starts.
+pub fn pause_expired() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } fails { RecordError, VmError } {
+    for listed in Records.list()? {
+        // Read it again, because its time may have been extended while others were saved.
+        let .Some(found) = Records.find(listed.id)? else { continue }
+        let is_over = !found.expires_at.is_empty() && found.expires_at <= now()
+        if found.state != "running" || !found.pause_on_timeout || !is_over { continue }
+        let problem = try { let _ = pause_sandbox(found.id)?; "" } catch {
+            // Something else is using it. The next run tries it again.
+            Problem { status, message, .. } => if status == 409 { "" } else { message },
+            VmError { reason } => reason,
+            RecordError { cause } => fail RecordError { cause },
+        }
+        if !problem.is_empty() {
+            std.sys.Stdio.eprintln("bloodbox: could not pause sandbox ${found.id} when its time was up: $problem")
+            // It keeps running, because deleting it would lose what's inside.
+            let _ = Records.extend(found.id, in_minutes(PAUSE_AGAIN_MINUTES))?
+        }
+    }
+}
+
 /// Fixes a record that doesn't fit what really exists. Nothing else can change this sandbox now, but it may
 /// have changed since the lists were made, so anything suspicious is checked again.
 fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm } fails { RecordError, VmError } {
@@ -637,9 +679,19 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
     }
 }
 
+/// Why a request got no answer. `saves` is from before it was sent.
+fn why_lost(id: str, saves: u64, reason: str) -> Problem needs { Records } fails { RecordError } {
+    let .Some(found) = Records.find(id)? else { return missing("sandbox not found") }
+    if found.state != "running" { return state_problem(found) }
+    let now = Records.saves(id)
+    if now == saves && now % 2 == 0 { return backend(reason) }
+    conflict("interrupted", "sandbox $id was being saved, so the answer was lost. What you asked for may still have happened")
+}
+
 fn ask(id: str, request: AgentRequest, body: [u8], extra_ms: u64) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {
     let _ = running_sandbox(id)?
-    let answer = Vm.ask(id, request, body, extra_ms + AGENT_GRACE_MS)?
+    let saves = Records.saves(id)
+    let answer = Vm.ask(id, request, body, extra_ms + AGENT_GRACE_MS) catch { VmError { reason } => fail why_lost(id, saves, reason)? }
     if answer.reply.kind == "error" {
         match answer.reply.error_kind {
             "not_found" => fail missing(answer.reply.message),
@@ -734,12 +786,15 @@ pub fn stop_program(id: str, program: u32) -> Program needs { Records, Vm } fail
 /// Reads a program's output from `offset` on. If there is none yet, waits for it.
 pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> ProgramOutput needs { Records, Vm } fails { Problem, RecordError, VmError } {
     if wait_seconds > 30 { fail invalid("invalid_timeout", "wait_seconds must be at most 30") }
-    let request = AgentRequest { kind: "read_process", id: program, offset, wait_ms: wait_seconds * 1000 }
-    let answer = ask(id, request, [], wait_seconds.to_u64() * 1000)?
-    expect(answer, "process_output")?
+    let answer = ask_for_output(id, program, offset, wait_seconds)?
+    if wait_seconds > 0 && answer.reply.process.running && !answer.body.is_empty() && whole_characters(answer.body) == 0 {
+        // Only half a character has arrived. The program answers at once as long as it's there, so wait for more.
+        let _ = ask_for_output(id, program, answer.reply.offset + answer.body.len(), std.num.min(wait_seconds, 5))?
+        answer = ask_for_output(id, program, offset, 0)?
+    }
     let found = answer.reply.process.clone()
     // The rest of a character that was cut in half comes with the next answer.
-    let whole = if found.running { whole_characters(answer.body) } else { answer.body.len() }
+    let whole = if found.running || answer.body.len() >= MAX_OUTPUT_PART { whole_characters(answer.body) } else { answer.body.len() }
     ProgramOutput {
         id: found.id,
         command: found.command,
@@ -749,6 +804,13 @@ pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> Pr
         offset: answer.reply.offset,
         next_offset: answer.reply.offset + whole,
     }
+}
+
+fn ask_for_output(id: str, program: u32, offset: u64, wait_seconds: u32) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let request = AgentRequest { kind: "read_process", id: program, offset, wait_ms: wait_seconds * 1000 }
+    let answer = ask(id, request, [], wait_seconds.to_u64() * 1000)?
+    expect(answer, "process_output")?
+    answer
 }
 
 /// How much of this is complete UTF-8, or not UTF-8 at all.

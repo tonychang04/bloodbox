@@ -12,13 +12,36 @@ mod setup;
 mod terminal;
 
 use std::io;
+use std::time::Duration;
 
 use protocol::{Reply, Request, Response, read_message, write_message};
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpStream;
+use tokio::time::sleep;
 
 pub use background::Background;
 pub use setup::serve_setup;
+
+/// `outbound.rs` serves as many for each sandbox.
+#[cfg(target_os = "linux")]
+const MAX_PROXY_CONNECTIONS: usize = 128;
+
+/// Waits for the next connection. The sandbox can't be used without its agent, so this goes on after a problem.
+pub async fn accept<T, F>(mut next: impl FnMut() -> F) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
+    loop {
+        match next().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                eprintln!("bloodbox-agent: {error}");
+                // Usually too many open files. Trying again at once would keep a CPU busy.
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
 
 /// Answers one request. All connections of an agent share `background`.
 ///
@@ -80,17 +103,22 @@ async fn start_proxy() -> io::Result<protocol::Reply> {
     Ok(Response::Written.into())
 }
 
-/// Connects programs to the server's proxy.
+/// Connects programs to the server's proxy. More programs than the server serves at once wait here, so they
+/// can't use up the agent's open files.
 #[cfg(target_os = "linux")]
 async fn forward_proxy(listener: tokio::net::TcpListener) {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
     use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
+    let free = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
     loop {
-        let Ok((mut program, _)) = listener.accept().await else {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            continue;
+        let Ok(permit) = free.clone().acquire_owned().await else {
+            return;
         };
+        let (mut program, _) = accept(|| listener.accept()).await;
         tokio::spawn(async move {
+            let _permit = permit;
             let proxy = VsockAddr::new(VMADDR_CID_HOST, protocol::PROXY_VSOCK_PORT);
             if let Ok(mut proxy) = VsockStream::connect(proxy).await {
                 let _ = copy_bidirectional(&mut program, &mut proxy).await;
@@ -110,5 +138,24 @@ async fn connect(port: u16) -> io::Result<TcpStream> {
     match TcpStream::connect(("127.0.0.1", port)).await {
         Ok(stream) => Ok(stream),
         Err(error) => TcpStream::connect(("::1", port)).await.map_err(|_| error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_accept_does_not_end_the_agent() {
+        let mut tries = 0;
+        let accepted = accept(|| {
+            tries += 1;
+            std::future::ready(if tries < 3 {
+                Err(io::Error::other("too many open files"))
+            } else {
+                Ok(tries)
+            })
+        });
+        assert_eq!(accepted.await, 3);
     }
 }

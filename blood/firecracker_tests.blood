@@ -1,0 +1,51 @@
+namespace bloodbox
+
+test "nothing waits for a frozen VM that has ended" {
+    provide { std.sys.Host, std.os.Libc, Children } {
+        let vms = new_vms()
+        // No process of this test has this number, so it counts as ended.
+        std.sync.Shared.with_mutex(vms, { mut all => all.insert("abc", RunningVm { slot: 0, memory_mb: 128, pid: 999_999, is_frozen: true }) })
+        let is_waiting = is_frozen(vms, "abc")
+        // Without this check, the next step would never end.
+        assert !is_waiting
+        let cuts: u64 = 0
+        let is_refused = match move (try connect_agent(vms, "/tmp/bbx-no-such-folder", "abc", mut cuts)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); false },
+            .Err(_) => true,
+        }
+        std.sync.Shared.release_mutex(move vms)
+        assert is_refused
+    }
+}
+
+test "a request ends when a save cut its connection" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The other side stays open, but never says anything.
+        let (here, there) = pair("cut")?
+        let start = std.sys.Clock.now()
+        let problem = match try ask_over(std.os.from_raw(here), "{}", [], 30_000, { => true }) {
+            .Ok(_) => "",
+            .Err(VmError { reason }) => reason,
+        }
+        let took = std.sys.Clock.now() - start
+        close_all([there])
+        assert problem.contains("a save cut the connection")
+        assert took < 5_000_000_000
+    }
+}
+
+test "only a real save cuts connections" {
+    let vms = new_vms()
+    std.sync.Shared.with_mutex(vms, { mut all => all.insert("abc", RunningVm { slot: 0, memory_mb: 128, pid: 1 }) })
+    // It could not be frozen, so nothing was saved.
+    set_frozen(vms, "abc", true)
+    thaw(vms, "abc")
+    let refused = cuts_of(vms, "abc")
+    set_frozen(vms, "abc", true)
+    will_be_cut(vms, "abc")
+    thaw(vms, "abc")
+    let saved = cuts_of(vms, "abc")
+    std.sync.Shared.release_mutex(move vms)
+    assert refused == 0
+    assert saved == 1
+}

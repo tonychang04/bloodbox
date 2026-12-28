@@ -9,6 +9,7 @@ const PROXY_PORT: u16 = 3128
 const AF_VSOCK: i32 = 40
 const HOST_CID: u32 = 2
 const ANY_CID: u32 = 4_294_967_295
+const TYPED_AT_ONCE: u64 = 1024
 
 @repr(C)
 @derive(Copy)
@@ -62,7 +63,7 @@ layer Bridge.Live(listener_for: std.sync.Sink<i32>): Bridge needs { std.sys.Net 
     }
 }
 
-fn send_answer(fd: std.os.Fd, reply: bloodbox.AgentAnswer) needs { std.sys.Net } {
+fn send_answer(fd: std.os.Fd, reply: bloodbox.AgentAnswer) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let tx = std.bytes.Bytes.new()
     bloodbox.put_frame(mut tx, std.bytes.of_str(bloodbox.reply_json(reply.reply)))
     bloodbox.put_frame(mut tx, reply.body)
@@ -85,14 +86,14 @@ fn serve(fd: std.os.Fd, runners: std.sync.Channel<NewProgram>)
 {
     let result = try {
         let request = read_request(fd)?
-        let body = bloodbox.raw_exact_or_fail(fd, MAX_FILE, request_deadline())?
+        let body = bloodbox.read_frame(fd, MAX_FILE, request_deadline())?
         match request.kind {
             "terminal" => { run_terminal(fd, request)?; return },
             "connect" => {
                 let program = connect_local(request.port)?
                 defer std.sys.Net.close_quiet(move program)
                 send_answer(fd, started())
-                bloodbox.relay(fd, program, { => false }, { _ => {} })
+                bloodbox.relay(bloodbox.socket_ends(fd), bloodbox.socket_ends(program), bloodbox.Flow {}, { => false }, { _ => {} })
                 return
             },
             "exec" => exec(request)?,
@@ -116,7 +117,7 @@ fn serve(fd: std.os.Fd, runners: std.sync.Channel<NewProgram>)
 fn request_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 60_000 * NS_PER_MS }
 
 fn read_request(fd: std.os.Fd) -> bloodbox.AgentRequest needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Failure, bloodbox.Problem } {
-    let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, request_deadline())?
+    let json = bloodbox.read_frame(fd, MAX_REQUEST, request_deadline())?
     std.json.decode<bloodbox.AgentRequest>(std.text.from_utf8_lossy(json)) catch { _ => fail invalid("the agent doesn't understand this request") }
 }
 
@@ -134,7 +135,7 @@ fn run_terminal(fd: std.os.Fd, request: bloodbox.AgentRequest)
     let options = pty.SpawnOptions { env: .Clear(variables), size: pty.WinSize { rows: std.num.max(request.rows, 1), cols: std.num.max(request.cols, 1) } }
     let terminal = pty.Pty.spawn(shell, ["-i"], options) catch { e => fail io_failure(e) }
     send_answer(fd, started())
-    let code = follow_terminal(fd, mut terminal)
+    let code = follow_terminal(fd, master_of(terminal), mut terminal)
     let _ = pty.Pty.kill_and_close(move terminal)
     if code is .Some(ended) {
         let content = std.bytes.Bytes.new()
@@ -144,8 +145,32 @@ fn run_terminal(fd: std.os.Fd, request: bloodbox.AgentRequest)
 }
 
 /// Returns how the shell ended, or `.None` if the client left or sent something that makes no sense.
-fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let typed = std.bytes.Bytes.new()
+/// The package keeps the number of its connection to itself, but writing without waiting needs it. Both ends of a
+/// terminal have the same index. Returns -1 if it isn't found, for example on macOS.
+fn master_of(terminal: pty.Pty) -> i32 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let pid = terminal.process_id().raw()
+    // The program may still be starting.
+    for _ in 0..20 {
+        let other_end = std.sys.Fs.read_link("/proc/$pid/fd/0") ?? ""
+        if other_end.starts_with("/dev/pts/") {
+            for entry in std.sys.Fs.list("/proc/self/fd") ?? [] {
+                if !(std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? "").ends_with("ptmx") { continue }
+                let about = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/fdinfo/${entry.name}") ?? [])
+                if !about.lines().contains("tty-index:\t${other_end[9..]}") { continue }
+                let raw = (std.num.parse_u64(entry.name) ?? 0).to_i32()
+                let master = std.os.from_raw(raw)
+                std.sys.Net.set_nonblocking(master, true) catch { _ => {} }
+                let _ = std.os.into_raw(move master)
+                return raw
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    -1
+}
+
+fn follow_terminal(fd: std.os.Fd, master: i32, mut terminal: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let (typed, waiting) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let ended: Option<pty.ExitStatus> = .None
     let last_words: u64 = 0
     loop {
@@ -154,13 +179,24 @@ fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatu
             // Background jobs can keep the terminal open, so this only waits a moment for the shell's last words.
             if ended.is_some() { last_words = std.sys.Clock.now() + OUTPUT_GRACE_NS }
         } else if std.sys.Clock.now() > last_words || terminal.is_eof() { return ended }
-        if bloodbox.wait_readable(fd, 0) {
+        // A long paste waits here, and the client waits too.
+        if waiting.len() < TYPED_AT_ONCE && bloodbox.wait_readable(fd, 0) {
             if (std.sys.Net.recv_upto(fd, mut typed, 65536) ?? 0) == 0 { return .None }
-            if !type_frames(mut terminal, mut typed) { return .None }
+            if !take_frames(mut terminal, mut typed, mut waiting) { return .None }
+        }
+        // A program that doesn't read can only wait for its own output to be read, so this never waits here.
+        if !waiting.is_empty() {
+            let step = std.num.min(waiting.len(), TYPED_AT_ONCE)
+            let count = if master < 0 { terminal.write_some(waiting.view_of()[..step]) catch { _ => return .None } } else {
+                (std.os.Libc.write(master, waiting.view_of()[..step]) catch {
+                    std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { return .None },
+                }).to_u64()
+            }
+            waiting = bloodbox.tail_of(waiting, count)
         }
         let shown = std.bytes.Bytes.new()
-        match try terminal.read_within(mut shown, std.time.millis(10)) {
-            .Ok(0) => if ended.is_none() { std.sys.Clock.sleep(std.time.millis(5)) },
+        match try terminal.read_within(mut shown, std.time.millis(if waiting.is_empty() { 10 } else { 1 })) {
+            .Ok(0) => if ended.is_none() && waiting.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) },
             .Ok(_) => {
                 for start in 0..(shown.len() + 32767) / 32768 {
                     let end = std.num.min((start + 1) * 32768, shown.len())
@@ -172,24 +208,22 @@ fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatu
     }
 }
 
-fn type_frames(mut terminal: pty.Pty, mut rx: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
-    while rx.len() >= 5 {
-        let bytes = rx.view_of()
-        let length = (bytes[1].to_u64() << 24) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 8) | bytes[4].to_u64()
-        if length > 65536 { return false }
-        if rx.len() < 5 + length { return true }
-        let kind = bytes[0]
-        let content = std.slice.to_vec(bytes[5..5 + length])
-        rx = bloodbox.tail_of(rx, 5 + length)
-        if kind == 0 {
-            terminal.write_all(content) catch { _ => return false }
-        } else if kind == 1 && content.len() == 4 {
-            let cols = (content[0].to_u16() << 8) | content[1].to_u16()
-            let rows = (content[2].to_u16() << 8) | content[3].to_u16()
-            terminal.resize(pty.WinSize { rows: std.num.max(rows, 1), cols: std.num.max(cols, 1) }) catch { _ => {} }
-        } else { return false }
+/// Takes everything complete from the client. What is typed goes to `waiting`. Returns false if something makes
+/// no sense.
+fn take_frames(mut terminal: pty.Pty, mut rx: std.bytes.Bytes, mut waiting: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+    loop {
+        match bloodbox.next_terminal_frame(mut rx) {
+            .Incomplete => return true,
+            .Bad => return false,
+            .Whole { kind: 0, content } => waiting.push_bytes(content),
+            .Whole { kind: 1, content } if content.len() == 4 => {
+                let cols = (content[0].to_u16() << 8) | content[1].to_u16()
+                let rows = (content[2].to_u16() << 8) | content[3].to_u16()
+                terminal.resize(pty.WinSize { rows: std.num.max(rows, 1), cols: std.num.max(cols, 1) }) catch { _ => {} }
+            },
+            _ => return false,
+        }
     }
-    true
 }
 
 @derive(std.Json)
@@ -257,8 +291,8 @@ fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<Applied
         if from.cid == HOST_CID {
             let reply = try {
                 let deadline = std.sys.Clock.now() + 10_000 * NS_PER_MS
-                let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, deadline)?
-                let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE, deadline)?
+                let json = bloodbox.read_frame(fd, MAX_REQUEST, deadline)?
+                let _ = bloodbox.read_frame(fd, MAX_FILE, deadline)?
                 let setup = std.json.decode<Setup>(std.text.from_utf8_lossy(json))?
                 // The server asks again if an answer takes long, and then closes this connection. An old request
                 // must not undo a newer one.
@@ -294,7 +328,7 @@ fn bridge(program: std.os.Fd) needs { Vsock, std.sys.Net, std.sys.Clock, std.os.
     let raw = Vsock.socket(AF_VSOCK, 1, 0) catch { _ => return }
     keep_from_programs(raw)
     let proxy = std.os.from_raw(raw)
-    if (try Vsock.connect(raw, vsock_address(HOST_CID, bloodbox.PROXY_VSOCK_PORT), 16)).is_ok() { bloodbox.relay(program, proxy, { => false }, { _ => {} }) }
+    if (try Vsock.connect(raw, vsock_address(HOST_CID, bloodbox.PROXY_VSOCK_PORT), 16)).is_ok() { bloodbox.relay(bloodbox.socket_ends(program), bloodbox.socket_ends(proxy), bloodbox.Flow {}, { => false }, { _ => {} }) }
     std.sys.Net.close_quiet(move proxy)
 }
 

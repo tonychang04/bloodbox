@@ -93,7 +93,7 @@ same() { # name, wanted, got. Exactly the same JSON.
 box() { json POST /v1/sandboxes "${1:-}" | jq -r '.id // .code'; }
 
 id=$(box '{"name":"demo","cpus":2,"memory_mb":256,"timeout_minutes":5}')
-filter='del(.id, .created_at, .expires_at)' same "a sandbox has these fields" '{"name":"demo","state":"running","reason":"","image":"default","cpus":2,"memory_mb":256,"internet":true,"allow_hosts":[],"secrets":[]}' \
+filter='del(.id, .created_at, .expires_at)' same "a sandbox has these fields" '{"name":"demo","state":"running","reason":"","image":"default","cpus":2,"memory_mb":256,"internet":true,"allow_hosts":[],"secrets":[],"pause_on_timeout":false}' \
   "$(filter='del(.id, .created_at, .expires_at)' json GET "/v1/sandboxes/$id")"
 check "times are whole seconds in UTC" true "$(filter='[.created_at, .expires_at] | map(test("^[0-9-]{10}T[0-9:]{8}Z$")) | all' json GET "/v1/sandboxes/$id")"
 same "the server describes itself" '{"images":["default"],"can_save":true,"can_filter":true,"limits":{"max_sandboxes":5,"cpus":16,"memory_mb":6144,"min_free_memory_mb":0,"max_saved":2},"used":{"sandboxes":2,"cpus":2,"memory_mb":256,"saved":0}}' \
@@ -121,6 +121,8 @@ check "but never shortened" "$later" "$(filter=.expires_at json POST "$one/exten
 same "a program starts" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json POST "$one/processes" '{"command":"serve"}')"
 same "programs are listed" '[{"id":1,"command":"serve","running":false,"exit_code":0}]' "$(json GET "$one/processes")"
 same "its output is read from an offset" '{"id":1,"command":"serve","running":false,"exit_code":0,"output":"serve\n","offset":6,"next_offset":12}' "$(json GET "$one/processes/1?offset=6&wait_seconds=1")"
+check "its output can be followed" 'fake: serve' "$(curl -s -m 10 -H "Authorization: Bearer $key" "$url$one/processes/1/follow")"
+check "following a missing program" 404 "$(call GET "$one/processes/9/follow")"
 same "it can be stopped" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json DELETE "$one/processes/1")"
 check "a missing program" 404 "$(call GET "$one/processes/9")"
 check "a program that isn't a number" invalid_id "$(call GET "$one/processes/x")"

@@ -15,6 +15,16 @@ pub fn Head.get(h: Head, name: str) -> Option<str> {
     .None
 }
 
+/// The method, the address or the version of a request, or the status of an answer.
+pub fn Head.word(h: Head, at: u64) -> str { h.first.split(" ").get_cloned(at) ?? "" }
+
+/// The address without its query, and the query.
+pub fn Head.path_and_query(h: Head) -> (str, str) {
+    let address = h.word(1)
+    let parts = address.split("?")
+    (parts.get_cloned(0) ?? "", parts.get_cloned(1) ?? "")
+}
+
 pub fn Head.remove(mut h: Head, name: str) {
     h.headers.retain { header => std.text.ascii_lower_str(header.0) != name }
 }
@@ -47,6 +57,16 @@ pub fn Head.to_text(h: Head) -> str {
     text
 }
 
+/// Some servers also end a line at a bare line break. A value with one could hide a second request, and what is
+/// added after it, such as a secret, would then belong to that request.
+fn is_one_line(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
 /// Returns `.None` if this isn't the start of an HTTP message.
 pub fn parse_head(text: str) -> Option<Head> {
     let lines = text.split("\r\n")
@@ -54,6 +74,7 @@ pub fn parse_head(text: str) -> Option<Head> {
     for i in 1..lines.len() {
         let line = lines[i].clone()
         if line.is_empty() { continue }
+        if !is_one_line(line) { return .None }
         // A line that starts with a space would continue the one before, which some programs misread.
         if line.starts_with(" ") || line.starts_with("\t") { return .None }
         let colon = line.find(":") catch { _ => return .None }
@@ -62,30 +83,23 @@ pub fn parse_head(text: str) -> Option<Head> {
         headers.push((name, line[colon + 1..].trim()))
     }
     let first = lines.get_cloned(0) ?? ""
-    if first.is_empty() || first.contains("\n") { .None } else { .Some(Head { first, headers }) }
+    if first.is_empty() || !is_one_line(first) { .None } else { .Some(Head { first, headers }) }
 }
 
-/// Takes the head off the front of `rx`. Returns `.None` if it isn't complete, or if it makes no sense.
-fn split_head(mut rx: std.bytes.Bytes) -> Option<Head> {
-    let bytes = rx.view_of()
+/// Where the head ends, if all of it has arrived.
+fn head_end(bytes: [u8]) -> Option<u64> {
     for i in 3..bytes.len() {
-        if bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' && bytes[i - 3] == '\r' {
-            let head = std.bytes.to_str(bytes[..i + 1]) catch { _ => return .None }
-            let after = std.bytes.Bytes.new()
-            after.push_bytes(bytes[i + 1..])
-            rx = after
-            return parse_head(head)
-        }
+        if bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' && bytes[i - 3] == '\r' { return .Some(i + 1) }
     }
     .None
 }
 
-fn has_whole_head(rx: std.bytes.Bytes) -> bool {
-    let bytes = rx.view_of()
-    for i in 3..bytes.len() {
-        if bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' && bytes[i - 3] == '\r' { return true }
-    }
-    false
+/// Takes the head off the front of `rx`. Returns `.None` if it isn't complete, or if it makes no sense.
+fn split_head(mut rx: std.bytes.Bytes) -> Option<Head> {
+    let .Some(end) = head_end(rx.view_of()) else { return .None }
+    let head = std.bytes.to_str(rx.view_of()[..end]) catch { _ => return .None }
+    rx = tail_of(rx, end)
+    parse_head(head)
 }
 
 fn ms_left(deadline: u64) -> i32 needs { std.sys.Clock } {
@@ -97,26 +111,180 @@ fn ms_left(deadline: u64) -> i32 needs { std.sys.Clock } {
 /// sending it one byte at a time doesn't help.
 fn read_head(fd: std.os.Fd, mut rest: std.bytes.Bytes, wait_ms: u64) -> Option<Head> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
-    while !has_whole_head(rest) {
+    while head_end(rest.view_of()) is .None {
         if rest.len() > MAX_HEAD || !wait_readable(fd, ms_left(deadline)) { return .None }
         if (std.sys.Net.recv_upto(fd, mut rest, 16384) ?? 0) == 0 { return .None }
     }
     split_head(mut rest)
 }
 
-/// Sends everything, even if the other side is slow. Returns false if it left.
-fn send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send(fd, bytes)).is_ok() }
+/// A connection that takes nothing for this long is given up.
+const SEND_MS: u64 = 60_000
+/// The same for a program that got a request and says nothing.
+const ANSWER_MS: u64 = 120_000
+
+/// Sends everything, even if the other side is slow. Returns false if it left or stopped reading.
+fn send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => return false }
+    defer std.sys.Net.set_nonblocking(fd, false) catch { _ => {} }
+    let at: u64 = 0
+    while at < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, at) {
+            .Ok(count) => at += count,
+            .Err(e) => if !(e.kind is .WouldBlock) || !wait_for(fd.borrow().raw_fd(), std.os.POLLOUT, SEND_MS.to_i32()) { return false },
+        }
+    }
+    true
+}
+
+fn wait_for(fd: i32, events: i16, wait_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+    batch.items[0] = std.os.PollFd { fd, events, revents: 0 }
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), wait_ms) ?? 0) > 0
+}
+
+/// One side of a connection. A socket is read and written at the same place, and a program has two pipes.
+@derive(Copy)
+struct Ends { input: i32, output: i32, is_socket: bool }
+
+fn socket_ends(fd: std.os.Fd) -> Ends { Ends { input: fd.borrow().raw_fd(), output: fd.borrow().raw_fd(), is_socket: true } }
+
+fn set_waiting(ends: Ends, waits: bool) needs { std.sys.Net } {
+    for raw in [ends.input, ends.output] {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.set_nonblocking(fd, !waits) catch { _ => {} }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// Bytes on their way in one direction. It reads more only after the last ones are gone, so a side that stops
+/// reading can't fill the memory, and never keeps the other direction from moving.
+struct Flow { is_open: bool = true, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0 }
+
+/// Text and bytes that still have to be sent, before anything new is read.
+fn flow_of(head: str, rest: [u8]) -> Flow {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(head)
+    bytes.push_bytes(rest)
+    Flow { bytes }
+}
+
+fn Flow.is_empty(f: Flow) -> bool { f.sent >= f.bytes.len() }
+
+/// Moves what can be moved without waiting. Returns how many bytes were read, or -1 if a side broke.
+fn Flow.step(mut f: Flow, from: Ends, to: Ends) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let count: i64 = 0
+    if f.is_empty() {
+        if !f.is_open { return 0 }
+        let room: Vec<u8> = Vec.filled(65536, 0u8)
+        count = std.os.Libc.read(from.input, mut room.slice_mut(0, 65536)) catch {
+            std.os.Errno { code } => return if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { -1 },
+        }
+        if count <= 0 {
+            // The other direction may still have something to say.
+            f.is_open = false
+            if to.is_socket {
+                let fd = std.os.from_raw(to.output)
+                let closed = (try std.sys.Net.shutdown_write(fd)).is_ok()
+                let _ = std.os.into_raw(move fd)
+                if !closed { return -1 }
+            }
+            return 0
+        }
+        f.bytes = std.bytes.Bytes.new()
+        f.bytes.push_bytes(room.view_of()[..count.to_u64()])
+        f.sent = 0
+    }
+    if to.is_socket {
+        let fd = std.os.from_raw(to.output)
+        let sent = try std.sys.Net.send_from(fd, f.bytes, f.sent)
+        let _ = std.os.into_raw(move fd)
+        match sent { .Ok(n) => f.sent += n, .Err(e) => if !(e.kind is .WouldBlock) { return -1 } }
+    } else {
+        let written = std.os.Libc.write(to.output, f.bytes.view_of()[f.sent..]) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { return -1 },
+        }
+        f.sent += written.to_u64()
+    }
+    count
+}
+
+enum Answer { Whole(Head), Broken, Silent }
+
+/// Sends a request, which is in `request` as far as it has arrived, and waits for the head of the answer. What
+/// comes after the head stays in `after`. A client that only stopped sending still
+/// gets its answer.
+fn wait_for_answer(client: std.os.Fd, program: Ends, mut request: Flow, mut after: std.bytes.Bytes, stop: () -> bool, slow_down: u64 -> ()) -> Answer
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc }
+{
+    let from = socket_ends(client)
+    set_waiting(from, false)
+    set_waiting(program, false)
+    // Real uploads can take long, so only silence counts.
+    let last = std.sys.Clock.now()
+    loop {
+        while head_end(after.view_of()) is .Some(end) {
+            let before = std.bytes.Bytes.new()
+            before.push_bytes(after.view_of()[..end])
+            let .Some(head) = split_head(mut after) else { return .Broken }
+            // An early hint, and not the answer yet.
+            let is_early = head.word(1).starts_with("1") && head.word(1) != "101"
+            if !is_early { return .Whole(head) }
+            if !send_all(client, before) { return .Broken }
+            set_waiting(from, false)
+        }
+        if after.len() > MAX_HEAD { return .Broken }
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        batch.items[0] = std.os.PollFd { fd: program.input, events: std.os.POLLIN, revents: 0 }
+        if !request.is_empty() { batch.items[1] = std.os.PollFd { fd: program.output, events: std.os.POLLOUT, revents: 0 } }
+        else if request.is_open { batch.items[1] = std.os.PollFd { fd: from.input, events: std.os.POLLIN, revents: 0 } }
+        // Without events, this only tells whether the connection broke.
+        batch.items[2] = std.os.PollFd { fd: from.input, events: 0, revents: 0 }
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), 5000) ?? 0
+        if stop() || (batch.items[2].revents & (std.os.POLLERR | std.os.POLLHUP)) != 0 { return .Broken }
+        if ready <= 0 {
+            if (std.sys.Clock.now() - last) / 1_000_000 > ANSWER_MS { return .Silent }
+            continue
+        }
+        last = std.sys.Clock.now()
+        // The answer first: a program can refuse an upload before all of it has arrived.
+        if batch.items[0].revents != 0 {
+            let room: Vec<u8> = Vec.filled(16384, 0u8)
+            let count = std.os.Libc.read(program.input, mut room.slice_mut(0, 16384)) catch {
+                std.os.Errno { code } => { if code == std.os.EAGAIN || code == std.os.EINTR { continue }; return .Broken },
+            }
+            if count <= 0 { return .Broken }
+            after.push_bytes(room.view_of()[..count.to_u64()])
+            slow_down(count.to_u64())
+            continue
+        }
+        if batch.items[1].revents != 0 {
+            let count = request.step(from, program)
+            // It doesn't take the rest. It may still say why.
+            if count < 0 { request = Flow { is_open: false } }
+            else { slow_down(count.to_u64()) }
+        }
+    }
+}
 
 /// Passes on bytes in both directions until both sides are done, one breaks, or `stop` says so. It asks
-/// `stop` every few seconds. `slow_down` gets the number of bytes and can wait.
-fn relay(a: std.os.Fd, b: std.os.Fd, stop: () -> bool, slow_down: u64 -> ()) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let (a_open, b_open) = (true, true)
+/// `stop` every few seconds. `slow_down` gets the number of bytes and can wait. `to_b` is what a request still
+/// had on its way.
+fn relay(a: Ends, b: Ends, move to_b: Flow, stop: () -> bool, slow_down: u64 -> ()) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    set_waiting(a, false)
+    set_waiting(b, false)
+    let to_a = Flow {}
     let last = std.sys.Clock.now()
     let checked = last
-    while a_open || b_open {
+    while to_b.is_open || to_a.is_open || !to_b.is_empty() || !to_a.is_empty() {
         let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
-        if a_open { batch.items[0] = std.os.PollFd.new(a.borrow(), std.os.POLLIN) }
-        if b_open { batch.items[1] = std.os.PollFd.new(b.borrow(), std.os.POLLIN) }
+        // Only what can happen next. A closed side would otherwise wake this up again and again.
+        if to_b.is_empty() { if to_b.is_open { batch.items[0] = std.os.PollFd { fd: a.input, events: std.os.POLLIN, revents: 0 } } }
+        else { batch.items[0] = std.os.PollFd { fd: b.output, events: std.os.POLLOUT, revents: 0 } }
+        if to_a.is_empty() { if to_a.is_open { batch.items[1] = std.os.PollFd { fd: b.input, events: std.os.POLLIN, revents: 0 } } }
+        else { batch.items[1] = std.os.PollFd { fd: a.output, events: std.os.POLLOUT, revents: 0 } }
         let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 5000) ?? 0
         let now = std.sys.Clock.now()
         // Busy connections have to notice it too.
@@ -130,29 +298,16 @@ fn relay(a: std.os.Fd, b: std.os.Fd, stop: () -> bool, slow_down: u64 -> ()) nee
         }
         last = now
         if batch.items[0].revents != 0 {
-            let count = pass_on(a, b, mut a_open)
+            let count = to_b.step(a, b)
             if count < 0 { return }
             slow_down(count.to_u64())
         }
         if batch.items[1].revents != 0 {
-            let count = pass_on(b, a, mut b_open)
+            let count = to_a.step(b, a)
             if count < 0 { return }
             slow_down(count.to_u64())
         }
     }
-}
-
-/// Returns the number of bytes, or -1 if one side broke.
-fn pass_on(from: std.os.Fd, to: std.os.Fd, mut open: bool) -> i64 needs { std.sys.Net } {
-    let bytes = std.bytes.Bytes.new()
-    let count = std.sys.Net.recv_upto(from, mut bytes, 65536) catch { _ => return -1 }
-    if count == 0 {
-        open = false
-        // The other direction may still have something to say.
-        std.sys.Net.shutdown_write(to) catch { _ => return -1 }
-        return 0
-    }
-    if send_all(to, bytes) { count.to_i64() } else { -1 }
 }
 
 fn plain_answer(status: str, message: str) -> str {

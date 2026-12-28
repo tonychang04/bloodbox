@@ -13,8 +13,10 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bloodbox_agent::protocol::{
@@ -24,9 +26,10 @@ use bloodbox_agent::protocol::{
 use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -40,6 +43,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Saving writes all of the sandbox's memory to the disk.
 const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a frozen VM gets to go on before it's ended.
+const UNFREEZE_TIMEOUT: Duration = Duration::from_mins(5);
+/// The same if Firecracker answers, but always refuses.
+const MAX_REFUSED: u32 = 50;
 /// Saving is refused if less than this would be left for running sandboxes.
 const KEEP_FREE_DISK_MB: u64 = 1024;
 const DISK: &str = "disk.ext4";
@@ -63,8 +70,22 @@ pub struct Firecracker {
     saved: PathBuf,
     slots: u32,
     running: Mutex<HashMap<String, Vm>>,
-    /// Held while saving, so two saves can't both count on the same free disk space.
+    /// Held while saving, because each save keeps the disk busy.
     saving: tokio::sync::Mutex<()>,
+    /// How many MB the copies and saves that are running now may still write.
+    reserved: Mutex<u64>,
+}
+
+/// Disk space for one copy or save, until it's dropped.
+struct Reserved<'a> {
+    all: &'a Mutex<u64>,
+    mb: u64,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        *self.all.lock().unwrap_or_else(PoisonError::into_inner) -= self.mb;
+    }
 }
 
 struct Vm {
@@ -74,6 +95,70 @@ struct Vm {
     process: Option<Child>,
     /// The proxy that lets a limited sandbox out.
     proxy: Option<AbortOnDropHandle<()>>,
+    /// It's being saved, so it can't answer.
+    is_frozen: bool,
+    /// Its connections are gone once it goes on.
+    will_be_cut: bool,
+    /// Changes each time the VM's connections were cut.
+    cuts: watch::Sender<u64>,
+}
+
+/// A connection to the agent. Saving makes the VM drop all its connections, but nobody closes them on this
+/// side, so this ends them. What arrived before that is still read.
+struct Connection {
+    inner: UnixStream,
+    /// `None` once it was cut.
+    cut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Connection {
+    fn new(inner: UnixStream, mut cuts: watch::Receiver<u64>) -> Self {
+        let cut = async move {
+            let _ = cuts.changed().await;
+        };
+        Self {
+            inner,
+            cut: Some(Box::pin(cut)),
+        }
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let read = Pin::new(&mut self.inner).poll_read(context, into);
+        if read.is_ready() {
+            return read;
+        }
+        if let Some(cut) = &mut self.cut {
+            if cut.as_mut().poll(context).is_pending() {
+                return Poll::Pending;
+            }
+            self.cut = None;
+        }
+        Poll::Ready(Err(io::Error::other("a save cut the connection")))
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
 }
 
 impl Firecracker {
@@ -98,6 +183,7 @@ impl Firecracker {
             slots,
             running: Mutex::default(),
             saving: tokio::sync::Mutex::default(),
+            reserved: Mutex::default(),
         };
         fs::metadata(&found.kernel).map_err(|error| failed("kernel", &error))?;
         for folder in [&found.vms, &found.saved] {
@@ -151,6 +237,9 @@ impl Firecracker {
                 memory_mb: spec.memory_mb,
                 process: None,
                 proxy: None,
+                is_frozen: false,
+                will_be_cut: false,
+                cuts: watch::Sender::new(0),
             },
         );
         Ok(slot)
@@ -163,20 +252,22 @@ impl Firecracker {
             .map_err(|error| failed("VM folder", &error))?;
         if let Some(snapshot) = &spec.snapshot {
             let saved = self.saved.join(snapshot);
+            // This is quick and comes first, so the memory can't be deleted while the disk is copied.
+            link_memory(&saved, &folder)?;
             if spec.last_use {
                 fs::rename(saved.join(DISK), folder.join(DISK))
                     .map_err(|error| failed("disk", &error))?;
             } else {
-                self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
+                let _space = self.reserve_space(disk_mb(&saved.join(DISK))?)?;
                 copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
             }
-            link_memory(&saved, &folder)?;
             self.restore(spec, slot).await?;
             return self.run_restored(spec, slot).await;
         }
         let image = self.images.join(format!("{}.ext4", spec.image));
-        self.check_disk_space(disk_mb(&image)?)?;
+        let space = self.reserve_space(disk_mb(&image)?)?;
         copy_disk(&image, &folder.join(DISK)).await?;
+        drop(space);
         let config = vm_config(&self.kernel, spec, slot).to_string();
         tokio::fs::write(folder.join("config.json"), config)
             .await
@@ -349,21 +440,59 @@ impl Firecracker {
             .await
     }
 
-    /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
-    async fn unfreeze(&self, id: &str) -> Result<(), VmError> {
-        let mut result = Ok(());
-        for _ in 0..3 {
-            result = self.set_running(id, true).await;
-            if result.is_ok() {
-                return result;
+    fn set_frozen(&self, id: &str, is_frozen: bool) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.is_frozen = is_frozen;
+        }
+    }
+
+    fn will_be_cut(&self, id: &str) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.will_be_cut = true;
+        }
+    }
+
+    fn thaw(&self, id: &str) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.is_frozen = false;
+            if std::mem::take(&mut vm.will_be_cut) {
+                vm.cuts.send_modify(|cuts| *cuts += 1);
             }
         }
-        self.end_process(id).await?;
-        result
+    }
+
+    /// Not if the VM has ended, because nothing may wait for it then.
+    fn is_frozen(&self, id: &str) -> bool {
+        let is_marked = self.running().get(id).is_some_and(|vm| vm.is_frozen);
+        is_marked && self.is_alive(id)
+    }
+
+    /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
+    async fn unfreeze(&self, id: &str) -> Result<(), VmError> {
+        // Firecracker does one thing after another, so it only answers once a slow save is done.
+        let deadline = Instant::now() + UNFREEZE_TIMEOUT;
+        let mut refused = 0;
+        loop {
+            let asked = Instant::now();
+            let result = self.set_running(id, true).await;
+            if result.is_ok() {
+                self.thaw(id);
+                return result;
+            }
+            if asked.elapsed() < Duration::from_secs(1) {
+                refused += 1;
+            }
+            if refused >= MAX_REFUSED || Instant::now() > deadline || !self.is_alive(id) {
+                self.end_process(id).await?;
+                return result;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Writes the memory and state of a VM whose CPUs are paused.
     async fn write_memory(&self, id: &str, into: &Path) -> Result<(), VmError> {
+        self.will_be_cut(id);
         let paths = json!({
             "snapshot_type": "Full",
             "snapshot_path": into.join(STATE),
@@ -407,16 +536,22 @@ impl Firecracker {
         self.running().get(id).map_or(0, |vm| vm.memory_mb.into())
     }
 
-    /// Refuses if the disk could fill up, because running sandboxes write to it too.
-    fn check_disk_space(&self, needed_mb: u64) -> Result<(), VmError> {
+    /// Refuses if the disk could fill up, because running sandboxes write to it too. What a running copy has
+    /// already written counts twice, so this can only refuse too early.
+    fn reserve_space(&self, needed_mb: u64) -> Result<Reserved<'_>, VmError> {
+        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         let space = statvfs(&self.saved).map_err(|error| failed("free space", &error.into()))?;
         let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
-        if free_mb < needed_mb + KEEP_FREE_DISK_MB {
+        if free_mb < *reserved + needed_mb + KEEP_FREE_DISK_MB {
             return Err(VmError(format!(
                 "not enough free disk space: this needs {needed_mb} MB"
             )));
         }
-        Ok(())
+        *reserved += needed_mb;
+        Ok(Reserved {
+            all: &self.reserved,
+            mb: needed_mb,
+        })
     }
 
     /// Makes the folder that a save is written to. [`Self::finish_save`] gives it its real name.
@@ -461,7 +596,7 @@ impl Firecracker {
 
     async fn save_and_end(&self, id: &str) -> Result<(), VmError> {
         let _saving = self.saving.lock().await;
-        self.check_disk_space(self.memory_mb(id))?;
+        let _space = self.reserve_space(self.memory_mb(id))?;
         let part = self.begin_save(id)?;
         let paused = self.pause_into(id, &part).await;
         if paused.is_err() {
@@ -478,9 +613,15 @@ impl Firecracker {
     }
 
     async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
-        self.set_running(id, false).await?;
-        // The VM is only frozen, so if anything here fails, it goes on and nothing is lost.
-        if let Err(error) = self.move_into(id, part).await {
+        self.set_frozen(id, true);
+        let moved = async {
+            self.set_running(id, false).await?;
+            self.move_into(id, part).await
+        }
+        .await;
+        // The VM is only frozen, so if anything here fails, it goes on and nothing is lost. A request to freeze
+        // it that wasn't answered in time may still have worked.
+        if let Err(error) = moved {
             self.unfreeze(id).await?;
             return Err(error);
         }
@@ -499,8 +640,9 @@ impl Firecracker {
     }
 
     async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
-        self.set_running(id, false).await?;
+        self.set_frozen(id, true);
         let saved = async {
+            self.set_running(id, false).await?;
             self.write_memory(id, part).await?;
             copy_disk(&self.vms.join(id).join(DISK), &part.join(COPY)).await
         }
@@ -621,14 +763,19 @@ impl Orchestrator for Firecracker {
             }
             return Err(error);
         }
-        self.delete_saved(&spec.id).await
+        // The sandbox runs, so this is no reason to give it up. Without its disk, the rest can't be used by
+        // mistake, and it's removed at the next pause or when the sandbox is deleted.
+        if let Err(error) = self.delete_saved(&spec.id).await {
+            eprintln!("bloodbox: could not delete what was saved: {error}");
+        }
+        Ok(())
     }
 
     async fn snapshot(&self, id: &str, snapshot: &str) -> Result<(), VmError> {
         let _saving = self.saving.lock().await;
         self.check_setup(id).await?;
         let disk = disk_mb(&self.vms.join(id).join(DISK))?;
-        self.check_disk_space(self.memory_mb(id) + disk)?;
+        let _space = self.reserve_space(self.memory_mb(id) + disk)?;
         let part = self.begin_save(snapshot)?;
         let saved = match self.snapshot_into(id, &part).await {
             Ok(()) => self.finish_save(&part, snapshot),
@@ -681,7 +828,19 @@ impl Orchestrator for Firecracker {
     }
 
     async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, VmError> {
-        Ok(Box::new(self.connect_to(id, VSOCK_PORT).await?))
+        loop {
+            while self.is_frozen(id) {
+                sleep(Duration::from_millis(50)).await;
+            }
+            let cuts = self.running().get(id).map(|vm| vm.cuts.subscribe());
+            let cuts = cuts.ok_or_else(|| VmError("agent: the VM is gone".into()))?;
+            let connected = self.connect_to(id, VSOCK_PORT).await;
+            // If it was saved in between, this connection may be dead. Nothing was sent yet, so it can be
+            // tried again once the VM goes on.
+            if !self.is_frozen(id) && matches!(cuts.has_changed(), Ok(false) | Err(_)) {
+                return Ok(Box::new(Connection::new(connected?, cuts)));
+            }
+        }
     }
 }
 
@@ -954,6 +1113,155 @@ mod tests {
         }
     }
 
+    fn firecracker(data: &Path) -> Firecracker {
+        Firecracker {
+            kernel: PathBuf::new(),
+            images: PathBuf::new(),
+            vms: data.join("vms"),
+            saved: data.join("saved"),
+            slots: 1,
+            running: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
+            reserved: Mutex::default(),
+        }
+    }
+
+    /// Answers like Firecracker, but takes too long for the first requests, although it does what they ask.
+    /// The result tells whether the VM is frozen.
+    fn slow_api(vm: &Path, mut slow: u32) -> io::Result<Arc<Mutex<bool>>> {
+        let listener = UnixListener::bind(vm.join("api.sock"))?;
+        let frozen = Arc::new(Mutex::new(false));
+        let now = Arc::clone(&frozen);
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 1024];
+                let count = stream.read(&mut request).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&request[..count]).into_owned();
+                if request.contains("/vm ") {
+                    *now.lock().unwrap_or_else(PoisonError::into_inner) =
+                        request.contains("Paused");
+                }
+                if slow > 0 {
+                    slow -= 1;
+                    unanswered.push(stream);
+                    continue;
+                }
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            }
+        });
+        Ok(frozen)
+    }
+
+    /// Time that only passes while waiting is skipped.
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_goes_on_if_freezing_it_takes_too_long() -> io::Result<()> {
+        // More than three requests in a row can take too long.
+        for (slow, pause) in [(1, true), (1, false), (8, true), (8, false)] {
+            let data = tempfile::tempdir()?;
+            let firecracker = firecracker(data.path());
+            let vm = firecracker.vms.join("abc");
+            save(&vm, &[DISK])?;
+            fs::create_dir_all(&firecracker.saved)?;
+            let frozen = slow_api(&vm, slow)?;
+            assert!(firecracker.take_slot(&spec(false)).is_ok());
+            let process = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+            if let Some(vm) = firecracker.running().get_mut("abc") {
+                vm.process = Some(process);
+            }
+            let result = if pause {
+                firecracker.save_and_end("abc").await
+            } else {
+                let part = firecracker.saved.join("copy.part");
+                fs::create_dir(&part)?;
+                firecracker.snapshot_into("abc", &part).await
+            };
+            assert!(result.is_err_and(|error| error.0.contains("took too long")));
+            assert!(firecracker.is_alive("abc"), "slow {slow}, pause {pause}");
+            assert!(frozen.lock().is_ok_and(|frozen| !*frozen));
+            assert!(!firecracker.is_frozen("abc"));
+            // Without a freeze that worked, nothing was saved.
+            let cuts = firecracker.running().get("abc").map(|vm| *vm.cuts.borrow());
+            assert_eq!(cuts, Some(0));
+            assert!(vm.join(DISK).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_until_a_frozen_vm_goes_on() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        let vm = firecracker.vms.join("abc");
+        fs::create_dir_all(&vm)?;
+        assert!(firecracker.take_slot(&spec(false)).is_ok());
+        let process = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+        if let Some(vm) = firecracker.running().get_mut("abc") {
+            vm.process = Some(process);
+        }
+        let agent = UnixListener::bind(vm.join("agent.sock"))?;
+        firecracker.set_frozen("abc", true);
+        let goes_on = async {
+            sleep(Duration::from_secs(20)).await;
+            firecracker.set_frozen("abc", false);
+            let (mut stream, _) = agent.accept().await?;
+            stream.write_all(b"OK 1\nhi").await?;
+            io::Result::Ok(stream)
+        };
+        let (connected, agent_side) = tokio::join!(firecracker.connect("abc"), goes_on);
+        let (Ok(mut connected), Ok(_agent_side)) = (connected, agent_side) else {
+            panic!("no connection");
+        };
+        // The next save cuts it, although the other side stays open.
+        firecracker.set_frozen("abc", true);
+        firecracker.will_be_cut("abc");
+        firecracker.thaw("abc");
+        let mut received = Vec::new();
+        let ended = timeout(Duration::from_mins(1), connected.read_to_end(&mut received)).await;
+        assert!(ended.is_ok_and(|result| result.is_err()));
+        assert_eq!(received, b"hi");
+        // It could not go on, so it was ended.
+        firecracker.set_frozen("abc", true);
+        drop(agent);
+        assert!(firecracker.end_process("abc").await.is_ok());
+        let refused = timeout(Duration::from_mins(1), firecracker.connect("abc")).await;
+        assert!(refused.is_ok_and(|result| result.is_err()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_memory_of_a_snapshot_is_kept_before_its_disk_is_copied() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        fs::create_dir(&firecracker.vms)?;
+        // The snapshot is being deleted, and its disk is already gone.
+        save(&firecracker.saved.join("snapshot"), &[MEMORY, STATE])?;
+        let spec = VmSpec {
+            snapshot: Some("snapshot".into()),
+            ..spec(false)
+        };
+        assert!(firecracker.boot(&spec, 0).await.is_err());
+        assert!(firecracker.vms.join("abc").join(MEMORY).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn two_copies_never_count_on_the_same_space() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        fs::create_dir(&firecracker.saved)?;
+        let space = statvfs(&firecracker.saved)?;
+        let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
+        // One fits, but two don't.
+        let most = free_mb.saturating_sub(KEEP_FREE_DISK_MB) * 2 / 3;
+        let first = firecracker.reserve_space(most);
+        assert!(first.is_ok());
+        assert!(firecracker.reserve_space(most).is_err());
+        drop(first);
+        assert!(firecracker.reserve_space(most).is_ok());
+        Ok(())
+    }
+
     fn save(folder: &Path, files: &[&str]) -> io::Result<()> {
         fs::create_dir_all(folder)?;
         files
@@ -965,15 +1273,7 @@ mod tests {
     fn a_crash_never_loses_a_complete_save() -> io::Result<()> {
         let data = tempfile::tempdir()?;
         let (vms, saved) = (data.path().join("vms"), data.path().join("saved"));
-        let firecracker = Firecracker {
-            kernel: PathBuf::new(),
-            images: PathBuf::new(),
-            vms: vms.clone(),
-            saved: saved.clone(),
-            slots: 1,
-            running: Mutex::default(),
-            saving: tokio::sync::Mutex::default(),
-        };
+        let firecracker = firecracker(data.path());
         let all = [MEMORY, STATE, DISK];
         save(&saved.join("paused"), &all)?;
         // Only the last step was missing.

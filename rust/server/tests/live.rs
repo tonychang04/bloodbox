@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bloodbox::api::{ApiKey, router};
-use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::fake::FakeOrchestrator;
+use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::public_url::PublicUrl;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Sandbox, State, Store};
 use bloodbox::{preview, web};
@@ -86,7 +88,7 @@ impl Server {
         let store = Store::in_memory().unwrap();
         let sandboxes = Sandboxes::new(store.clone(), backend, LIMITS);
         let key = ApiKey::new(KEY).unwrap();
-        let previews: web::PublicUrl = "http://preview.test".parse().unwrap();
+        let previews: PublicUrl = "http://preview.test".parse().unwrap();
         let site = web::router(sandboxes.clone(), key.clone(), None, previews.clone());
         let app = router(sandboxes.clone(), key, previews.clone()).merge(site);
         let app = preview::attach(app, sandboxes, previews);
@@ -215,6 +217,52 @@ async fn background_programs_work_over_the_api() {
     }
 }
 
+#[tokio::test]
+async fn output_is_never_cut_inside_a_character() {
+    let server = Server::start(RealAgent::default()).await;
+    let id = server.create().await;
+    let all = format!("/sandboxes/{id}/processes");
+    let start = async |command: &str| {
+        let started = server
+            .api("POST", &all, &json!({ "command": command }))
+            .await;
+        format!("{all}/{}", started.json()["id"])
+    };
+
+    // The second half of the character comes later, so the answer waits for it.
+    let slow = start(r"printf '\303'; sleep 0.5; printf '\251'; sleep 30").await;
+    let path = format!("{slow}?wait_seconds=10");
+    let read = server.api("GET", &path, &Value::Null).await.json();
+    assert_eq!(
+        (&read["output"], &read["offset"], &read["next_offset"]),
+        (&json!("é"), &json!(0), &json!(2))
+    );
+
+    // If it never comes, the whole wait passes.
+    let half = start(r"printf '\303'; sleep 30").await;
+    let asked = Instant::now();
+    let path = format!("{half}?wait_seconds=1");
+    let read = server.api("GET", &path, &Value::Null).await.json();
+    assert_eq!(
+        (&read["output"], &read["next_offset"]),
+        (&json!(""), &json!(0))
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(1));
+
+    // One answer has at most 256 KB, and this character is on the edge.
+    let edge = 256 * 1024 - 1;
+    let long = start(&format!("head -c {edge} /dev/zero | tr '\\0' a; printf é")).await;
+    let path = format!("{long}?offset={}&wait_seconds=10", edge + 2);
+    let ended = server.api("GET", &path, &Value::Null).await.json();
+    assert_eq!(ended["running"], false);
+    let first = server.api("GET", &long, &Value::Null).await.json();
+    assert_eq!(first["next_offset"], edge);
+    assert!(!first["output"].as_str().unwrap().contains('\u{fffd}'));
+    let path = format!("{long}?offset={edge}");
+    let rest = server.api("GET", &path, &Value::Null).await.json();
+    assert_eq!(rest["output"], "é");
+}
+
 /// A web server that shows what it was asked, and repeats what it gets after an upgrade.
 async fn program() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,6 +282,12 @@ async fn program() -> u16 {
                     let (mut from, mut to) = stream.split();
                     let _ = tokio::io::copy(&mut from, &mut to).await;
                     return;
+                }
+                if request.starts_with("GET /endless ") {
+                    let start =
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nstart\r\n";
+                    stream.write_all(start.as_bytes()).await.unwrap();
+                    std::future::pending::<()>().await;
                 }
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nKeep-Alive: 5\r\nSet-Cookie: a=b\r\n\r\n{request}",
@@ -361,6 +415,31 @@ async fn upgraded_connections_go_both_ways() {
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(echoed, text.as_bytes());
     }
+}
+
+#[tokio::test]
+async fn removing_a_link_ends_an_answer_that_is_still_going_on() {
+    let server = Server::start(RealAgent::default()).await;
+    let id = server.create().await;
+    let port = program().await;
+    let ports = format!("/sandboxes/{id}/ports");
+    let shared = server.api("POST", &ports, &json!({ "port": port })).await;
+    let host = host_of(&shared.json());
+    let mut stream = TcpStream::connect(server.address).await.unwrap();
+    let request = format!("GET /endless HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"start\r\n") {
+        answer.push(stream.read_u8().await.unwrap());
+    }
+    let path = format!("{ports}/{port}");
+    assert_eq!(server.api("DELETE", &path, &Value::Null).await.status, 204);
+    // The link is only checked every few seconds, so skip the waiting.
+    tokio::time::pause();
+    let ending = stream.read_to_end(&mut answer);
+    let ended = tokio::time::timeout(Duration::from_mins(1), ending).await;
+    assert!(ended.is_ok(), "the answer went on");
+    assert!(!answer.ends_with(b"0\r\n\r\n"), "it looks complete");
 }
 
 /// A fake terminal repeats what is typed.

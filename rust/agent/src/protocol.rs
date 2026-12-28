@@ -20,6 +20,8 @@ pub const PROXY_VSOCK_PORT: u32 = 1080;
 pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 /// How much of stdout and of stderr is kept.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// The most output of a background program in one answer.
+pub const MAX_READ_BYTES: usize = 256 * 1024;
 
 /// Enough for 1000 of the longest file names, fully escaped.
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;

@@ -7,7 +7,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use bloodbox::api::{ApiKey, router};
-use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::fake::FakeOrchestrator;
+use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use bloodbox::outbound::Rules;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{BeginStop, Insert, Sandbox, State, Store};
@@ -907,6 +908,7 @@ async fn insert_expiring(store: &Store, id: &str, expires_at: &str) {
         internet: true,
         allow_hosts: Vec::new(),
         secrets: Vec::new(),
+        pause_on_timeout: false,
     };
     assert_eq!(
         store.insert(vec![sandbox], LIMITS).await.unwrap(),

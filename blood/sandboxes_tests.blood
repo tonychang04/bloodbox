@@ -10,6 +10,7 @@ layer Vm.Down: Vm {
     fn images() -> Vec<str> { ["default"] }
     fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } { let _ = id; let _ = request; let _ = body; let _ = wait_ms; fail VmError { reason: "unreachable" } }
     fn connect(id: str) -> std.os.Fd fails { VmError } { let _ = id; fail VmError { reason: "unreachable" } }
+    fn cuts(id: str) -> u64 { let _ = id; 0 }
     fn can_filter() -> bool { false }
     fn can_save() -> bool { false }
     fn pause(id: str) fails { VmError } { let _ = id; fail cannot_save() }
@@ -139,4 +140,41 @@ test "only known addresses are accepted" {
     assert !is_same_site("https://evil.test", "box.test")
     assert !is_same_site("", "")
     assert session_tokens("a=b; bloodbox_session=x; bloodbox_session=y") == ["x", "y"]
+}
+
+test "a sandbox can be paused instead of deleted when its time is up" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let made = create_sandbox(NewSandbox { pause_on_timeout: true })?
+        assert made.pause_on_timeout
+        // Created sandboxes can't be over already, so this makes the record directly.
+        let over = Sandbox { id: "over", expires_at: "2026-01-01T00:00:00Z", ..made.clone() }
+        over.state = "running"
+        let _ = Records.insert([over], [], SMALL)?
+        Vm.start(VmSpec { id: "over" })?
+        clean_up()?
+        assert state_of("over")? == "running"
+        pause_expired()?
+        assert state_of("over")? == "paused"
+        assert state_of(made.id)? == "running"
+    }
+}
+
+test "a lost answer is explained" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let id = made()?
+        let saves = Records.saves(id)
+        assert why_lost(id, saves, "the connection was closed")?.code == "backend_failed"
+        save_copy(id, "copy")?
+        assert why_lost(id, saves, "the connection was closed")?.code == "interrupted"
+        // One that is still going on also explains it, but not one from before the request.
+        assert why_lost(id, Records.saves(id), "the connection was closed")?.code == "backend_failed"
+        Records.begin_save(id)
+        assert why_lost(id, Records.saves(id), "the connection was closed")?.code == "interrupted"
+        Records.end_save(id)
+        let _ = pause_sandbox(id)?
+        assert why_lost(id, saves, "the connection was closed")?.code == "paused"
+        delete_sandbox(id)?
+        assert why_lost(id, saves, "the connection was closed")?.code == "not_found"
+        assert Records.saves(id) == 0
+    }
 }

@@ -20,11 +20,11 @@ use subtle::ConstantTimeEq;
 use crate::live::{NewProcess, Output};
 use crate::orchestrator::Orchestrator;
 use crate::preview;
+use crate::public_url::PublicUrl;
 use crate::sandboxes::{
     CommandResult, Error, Fork, NewCommand, NewSandbox, NewSnapshot, Sandboxes, ServerInfo,
 };
 use crate::store::{Port, Sandbox, Snapshot};
-use crate::web::PublicUrl;
 
 const MIN_KEY_LEN: usize = 32;
 const MAX_JSON_BYTES: usize = 256 * 1024;

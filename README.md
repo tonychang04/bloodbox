@@ -144,6 +144,7 @@ For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) 
 | Blood | `cd blood && blood pkg fetch && blood test` |
 | Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
 | Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
+| Many clients, broken connections and crashes | `scripts/stress.py path/to/bloodbox` |
 | Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
 | These guides | `scripts/test-docs.sh rust` or `scripts/test-docs.sh blood`, on a clean Ubuntu machine that you can throw away |
 | Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |

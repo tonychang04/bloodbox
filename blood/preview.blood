@@ -58,24 +58,30 @@ pub fn correct_location(location: str, port: u16, link: str) -> str {
 }
 
 /// Opens the connection to a program in the sandbox.
-fn connect_port(id: str, port: u16) -> std.os.Fd
+fn connect_port(id: str, port: u16, mut cuts: u64) -> std.os.Fd
     needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError }
 {
     let _ = running_sandbox(id)?
-    open_stream(id, AgentRequest { kind: "connect", port })?
+    open_stream(id, AgentRequest { kind: "connect", port }, mut cuts)?
 }
 
-/// Sends a request after which the connection carries something else.
-fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, VmError } {
+/// Sends a request after which the connection carries something else. It's dead once `Vm.cuts` isn't `cuts` anymore.
+fn open_stream(id: str, request: AgentRequest, mut cuts: u64) -> std.os.Fd needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError } {
+    let saves = Records.saves(id)
     let fd = Vm.connect(id)?
+    cuts = Vm.cuts(id)
     errdefer std.sys.Net.close_quiet(move fd)
     let tx = std.bytes.Bytes.new()
     put_frame(mut tx, std.bytes.of_str(std.json.encode(request)))
     put_frame(mut tx, [])
     if !send_all(fd, tx) { fail backend("the sandbox stopped listening") }
     let deadline = std.sys.Clock.now() + CONNECT_MS * NS_PER_MS
-    let json = raw_exact_or_fail(fd, MAX_REPLY_JSON, deadline)?
-    let _ = raw_exact_or_fail(fd, MAX_REPLY_JSON, deadline)?
+    let answered: Result<Vec<u8>, Problem> = try {
+        let json = read_frame(fd, MAX_REPLY_JSON, deadline)?
+        let _ = read_frame(fd, MAX_REPLY_JSON, deadline)?
+        json
+    }
+    let json = match move answered { .Ok(json) => json, .Err(Problem { message, .. }) => fail why_lost(id, saves, message)? }
     let reply = std.json.decode<AgentReply>(std.text.from_utf8_lossy(json)) catch { _ => fail backend("the sandbox sent an unexpected answer") }
     if reply.kind == "error" {
         if reply.error_kind == "invalid" { fail invalid("invalid_request", reply.message) }
@@ -85,9 +91,9 @@ fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.
 }
 
 /// Reads exactly one frame of at most `most` bytes, because what follows belongs to someone else.
-fn raw_exact_or_fail(fd: std.os.Fd, most: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem } {
+fn read_frame(fd: std.os.Fd, most: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem } {
     let head = raw_exact(fd, 4, deadline)?
-    let length = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
+    let length = u32_be(head, 0)
     if length > most { fail invalid("invalid_request", "message is too large") }
     raw_exact(fd, length, deadline)?
 }
@@ -113,14 +119,15 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
     defer LinkUse.leave(token)
     let refused = try {
         let .Some(shared) = Records.find_port(token)? else { fail missing("this link doesn't exist or was removed") }
-        let program = connect_port(shared.sandbox_id, shared.port) catch {
+        let cuts: u64 = 0
+        let program = connect_port(shared.sandbox_id, shared.port, mut cuts) catch {
             Problem { status: 400, .. } => fail backend("Nothing is listening on port ${shared.port} in this sandbox yet."),
             Problem { status, code, message } => fail Problem { status, code, message },
             RecordError { cause } => fail RecordError { cause },
             VmError { reason } => fail VmError { reason },
         }
         defer std.sys.Net.close_quiet(move program)
-        show_program(client, program, head.clone(), rest, shared)?
+        show_program(client, program, head.clone(), rest, shared, cuts)?
         Problem { status: 200, code: "", message: "" }
     } catch {
         Problem { status, code, message } => Problem { status, code, message },
@@ -133,6 +140,7 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
         404 => "404 Not Found",
         409 => "503 Service Unavailable",
         500 => "500 Internal Server Error",
+        504 => "504 Gateway Timeout",
         _ => "502 Bad Gateway",
     }
     let _ = send_all(client, std.bytes.of_str(plain_answer(status, if refused.code == "internal" { "something went wrong" } else { refused.message })))
@@ -140,8 +148,8 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
 
 /// Makes the request look like it comes from inside the sandbox. Many development servers refuse other host
 /// names.
-fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort)
-    needs { Records, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
+fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort, cuts: u64)
+    needs { Records, Vm, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
 {
     let host = request.get("host") ?? ""
     let upgrade = request.get("upgrade")
@@ -156,11 +164,13 @@ fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest:
         request.set("Upgrade", kind)
     } else { request.set("Connection", "close") }
     let unreachable = backend("The program on port ${shared.port} didn't answer correctly.")
-    if !send_all(program, std.bytes.of_str(request.to_text())) || !send_all(program, rest) { fail unreachable }
-
-    let after = std.bytes.Bytes.new()
-    let .Some(answer) = read_answer_head(client, program, mut after) else { fail unreachable }
-    if (answer.first.split(" ").get_cloned(1) ?? "") != "101" {
+    let (sent, after) = (flow_of(request.to_text(), rest), std.bytes.Bytes.new())
+    let answer = match move wait_for_answer(client, socket_ends(program), mut sent, mut after, { => !link_exists(shared.token) || Vm.cuts(shared.sandbox_id) != cuts }, { _ => {} }) {
+        .Whole(head) => head,
+        .Broken => fail unreachable,
+        .Silent => fail Problem { status: 504, code: "backend_failed", message: "The program on port ${shared.port} didn't answer in time." },
+    }
+    if answer.word(1) != "101" {
         answer.remove_hop_by_hop()
         answer.set("Connection", "close")
         if answer.get("location") is .Some(location) { answer.set("Location", correct_location(location, shared.port, link)) }
@@ -168,25 +178,5 @@ fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest:
     // The address is a secret, so it shouldn't reach the websites that this page links to.
     if answer.get("referrer-policy").is_none() { answer.set("Referrer-Policy", "same-origin") }
     if !send_all(client, std.bytes.of_str(answer.to_text())) || !send_all(client, after) { return }
-    relay(client, program, { => !link_exists(shared.token) }, { _ => {} })
-}
-
-/// Passes on the request's body until the program starts to answer.
-fn read_answer_head(client: std.os.Fd, program: std.os.Fd, mut after: std.bytes.Bytes) -> Option<Head> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let client_open = true
-    let last = std.sys.Clock.now()
-    loop {
-        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
-        batch.items[0] = std.os.PollFd.new(program.borrow(), std.os.POLLIN)
-        if client_open { batch.items[1] = std.os.PollFd.new(client.borrow(), std.os.POLLIN) }
-        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 5000) ?? 0
-        if batch.items[0].revents != 0 && ready > 0 { return read_head(program, mut after, 30_000) }
-        if ready > 0 {
-            last = std.sys.Clock.now()
-            let bytes = std.bytes.Bytes.new()
-            let count = std.sys.Net.recv_upto(client, mut bytes, 65536) ?? 0
-            // Some clients close their side once they've sent everything.
-            if count == 0 { client_open = false } else if !send_all(program, bytes) { return .None }
-        } else if (std.sys.Clock.now() - last) / 1_000_000 > 120_000 { return .None }
-    }
+    relay(socket_ends(client), socket_ends(program), move sent, { => !link_exists(shared.token) || Vm.cuts(shared.sandbox_id) != cuts }, { _ => {} })
 }
