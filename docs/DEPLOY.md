@@ -61,18 +61,20 @@ With the usual ext4, copying a sandbox really copies its disk. XFS can share the
 took a quarter less time.
 
 If your server doesn't use XFS, give bloodbox a disk of its own in a file. Do this **before the first install**, with
-as many GB as you can spare:
+as many GB as you want to give it:
 
 ```sh
 sudo apt install -y xfsprogs
-sudo truncate -s 40G /var/lib/bloodbox.xfs
-sudo mkfs.xfs -m reflink=1 /var/lib/bloodbox.xfs
+sudo install -m 600 /dev/null /var/lib/bloodbox.xfs
+sudo fallocate -l 40G /var/lib/bloodbox.xfs
+sudo mkfs.xfs -K -m reflink=1 /var/lib/bloodbox.xfs
 sudo mkdir /var/lib/bloodbox
 echo '/var/lib/bloodbox.xfs /var/lib/bloodbox xfs loop,nofail 0 0' | sudo tee -a /etc/fstab
 sudo mount /var/lib/bloodbox
 ```
 
-The file only takes the space that is used, so keep an eye on the free space of the real disk too.
+The file takes all of its space right away, so the real disk can't run out later. Only root can read it, because it has
+the data and secrets of all sandboxes.
 
 ### Install the Blood version
 

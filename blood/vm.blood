@@ -204,6 +204,8 @@ pub layer Vm.Fake: Vm {
                 }
             }
         })
+        // Like a real backend, so that starting too much from it is noticed.
+        if spec.last_use { std.sync.Shared.with_mutex(state, { mut s => let _ = s.saved.remove(spec.snapshot) }) }
         if !started { fail VmError { reason: "no such snapshot" } }
     }
 

@@ -248,6 +248,10 @@ impl Orchestrator for FakeOrchestrator {
             Some(snapshot) => self.saves().get(snapshot).cloned().ok_or_else(missing)?,
             None => BTreeMap::new(),
         };
+        // Like a real backend, so that starting too much from it is noticed.
+        if let Some(snapshot) = spec.snapshot.as_ref().filter(|_| spec.last_use) {
+            self.saves().remove(snapshot);
+        }
         self.sandboxes().insert(spec.id.clone(), files);
         Ok(())
     }
