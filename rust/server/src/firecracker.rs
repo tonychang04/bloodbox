@@ -632,7 +632,12 @@ impl Orchestrator for Firecracker {
             }
             return Err(error);
         }
-        self.delete_saved(&spec.id).await
+        // The sandbox runs, so this is no reason to give it up. Without its disk, the rest can't be used by
+        // mistake, and it's removed at the next pause or when the sandbox is deleted.
+        if let Err(error) = self.delete_saved(&spec.id).await {
+            eprintln!("bloodbox: could not delete what was saved: {error}");
+        }
+        Ok(())
     }
 
     async fn snapshot(&self, id: &str, snapshot: &str) -> Result<(), VmError> {
