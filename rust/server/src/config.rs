@@ -9,8 +9,8 @@ use std::str::FromStr;
 use std::thread::available_parallelism;
 
 use crate::api::ApiKey;
+use crate::public_url::PublicUrl;
 use crate::sandboxes::Limits;
-use crate::web::PublicUrl;
 
 pub struct Config {
     pub key: ApiKey,
