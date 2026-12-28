@@ -41,6 +41,9 @@ test "top shows the sandboxes and does what the keys say" {
         s.title = "serve (running)"
         let _ = update_top(mut s, two_sandboxes(), work)
         assert s.title == ""
+        // Not even if it was still on its way.
+        let _ = update_top(mut s, .Output { id: s.selected_id(), title: "serve (running)", text: "late" }, work)
+        assert s.title == ""
 
         // Deleting needs a second step.
         let _ = press_top(mut s, key('d'), work)

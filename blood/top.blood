@@ -3,6 +3,7 @@
 /// The screen only ever shows a `TopState`. Everything slow happens in two tasks, which send it messages.
 namespace bloodbox
 
+const QUIT_SECONDS: u64 = 15
 const TOP_REFRESH_MS: u64 = 1000
 /// How much of a program's newest output is kept for the screen.
 const TOP_OUTPUT: u64 = 8192
@@ -150,18 +151,29 @@ fn draw_top(mut s: TopState, mut v: tui.View<TopMsg>) {
     }
 }
 
-/// The sandbox whose output is wanted. Only the newest wish counts, so none can get lost behind older ones.
+/// What the tasks of the dashboard share.
 shareable service Watching {
+    /// The sandbox whose output is wanted. Only the newest wish counts, so none can get lost behind older ones.
     fn watch(id: str)
     fn watched() -> str
+    /// Counts the requests that change something, until they are answered.
+    fn begin()
+    fn finish()
+    fn unfinished() -> u64
 }
+
+fn nothing_unfinished() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0) }
 
 fn nothing_watched() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex<str>("") }
 
 layer Watching.Memory: Watching {
     let wanted: std.sync.Shared<std.sync.Mutex<str>> = nothing_watched()
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = nothing_unfinished()
     fn watch(id: str) { std.sync.Shared.with_mutex(wanted, { mut w => w = id.clone() }) }
     fn watched() -> str { std.sync.Shared.with_mutex(wanted, { mut w => w.clone() }) }
+    fn begin() { std.sync.Shared.with_mutex(count, { mut n => n += 1 }) }
+    fn finish() { std.sync.Shared.with_mutex(count, { mut n => n -= 1 }) }
+    fn unfinished() -> u64 { std.sync.Shared.with_mutex(count, { mut n => n }) }
 }
 
 fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>) -> tui.Action needs { Watching } {
@@ -181,8 +193,9 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
             if s.selected_id() != before { s.title = ""; s.output = ""; Watching.watch(s.selected_id()) }
         },
         .Output { id, title, text } => {
-            // The selection may have changed since this was asked for.
-            if s.selected_id() == id { s.title = title; s.output = text }
+            // It may have been paused, or another one selected, since this was asked for.
+            let is_running = match s.selected() { .Some(found) => found.state == "running", .None => false }
+            if is_running && s.selected_id() == id { s.title = title; s.output = text }
         },
         .Notice { text, bad } => { s.notice = text; s.is_bad = bad },
         .Confirmed => {
@@ -195,8 +208,10 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
 }
 
 /// Returns false if too much is waiting already.
-fn ask_for(mut s: TopState, move wanted: TopWork, notice: str, work: std.sync.Channel<TopWork>) -> bool {
+fn ask_for(mut s: TopState, move wanted: TopWork, notice: str, work: std.sync.Channel<TopWork>) -> bool needs { Watching } {
+    Watching.begin()
     let is_accepted = work.try_send(move wanted).is_ok()
+    if !is_accepted { Watching.finish() }
     s.notice = if is_accepted { notice.clone() } else { "Still busy with the last request" }
     s.is_bad = !is_accepted
     is_accepted
@@ -285,13 +300,14 @@ fn keep_loading(c: Client, inbox: std.sync.Channel<TopMsg>, waker: terminal.Wake
 }
 
 fn keep_working(c: Client, work: std.sync.Channel<TopWork>, inbox: std.sync.Channel<TopMsg>, waker: terminal.Waker)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
+    needs { Watching, std.sys.Process, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
 {
     while (try work.recv()).ok() is .Some(wanted) {
         let done: TopMsg = match move (try do_work(c, wanted)) {
             .Ok(text) => .Notice { text, bad: false },
             .Err(CliError { message, .. }) => .Notice { text: message, bad: true },
         }
+        Watching.finish()
         if inbox.send(done).is_err() { return }
         // Show the result now, not in a second.
         if (try load(c)).ok() is .Some(loaded) { if inbox.send(loaded).is_err() { return } }
@@ -328,7 +344,13 @@ fn run_top(c: Client) -> u8
             { mut s, move msg => update_top(mut s, msg, work) },
             { mut s, ev, _ => press_top(mut s, ev, work) },
         )
-        // Don't wait for requests. The server finishes what it was asked to do, even if nobody waits for it.
+        // What was asked for still happens, but a server that doesn't answer can't keep this open. Once it has a
+        // request, it finishes it even if nobody waits.
+        if Watching.unfinished() > 0 { std.sys.Stdio.eprintln("bloodbox: finishing what you asked for...") }
+        for _ in 0..QUIT_SECONDS * 20 {
+            if Watching.unfinished() == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
         std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         std.tasks.Task.join_ok(move loading)
         std.tasks.Task.join_ok(move working)
