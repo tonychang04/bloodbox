@@ -36,6 +36,8 @@ struct Backend {
     no_slot: Arc<AtomicBool>,
     /// The VM dies while it's being paused.
     dies: Arc<AtomicBool>,
+    /// Pauses this sandbox right after the VMs were listed, like a client at a bad moment.
+    pause_after_list: Arc<Mutex<Option<(Store, String)>>>,
     /// How many more sandboxes can start.
     starts_left: Arc<Mutex<Option<u32>>>,
 }
@@ -59,7 +61,15 @@ impl Orchestrator for Backend {
         self.fake.stop(id).await
     }
     async fn list(&self) -> Result<Vec<String>, VmError> {
-        self.fake.list().await
+        let alive = self.fake.list().await?;
+        let pausing = self.pause_after_list.lock().unwrap().take();
+        if let Some((store, id)) = pausing {
+            store.begin_pause(id.clone(), 9).await.unwrap();
+            self.fake.pause(&id).await?;
+            let paused = store.finish_pause(id, State::Pausing, String::new());
+            assert!(paused.await.unwrap().is_some());
+        }
+        Ok(alive)
     }
     async fn images(&self) -> Result<Vec<String>, VmError> {
         self.fake.images().await
@@ -374,6 +384,18 @@ async fn a_crash_while_saving_is_cleaned_up() {
         .call("DELETE", &format!("/sandboxes/{saved}"), "")
         .await;
     assert!(server.backend.saved().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sandbox_that_is_paused_during_clean_up_is_kept() {
+    let server = Server::new();
+    let id = server.create().await;
+    *server.backend.pause_after_list.lock().unwrap() = Some((server.store.clone(), id.clone()));
+    server.sandboxes.clean_up().await.unwrap();
+    assert_eq!(server.state(&id).await, State::Paused);
+    let resume = format!("/sandboxes/{id}/resume");
+    let _: Sandbox = server.ok("POST", &resume, "").await;
+    assert_eq!(server.mark(&id).await, id);
 }
 
 #[tokio::test]

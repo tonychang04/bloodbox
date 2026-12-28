@@ -283,6 +283,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             internet: new.internet.unwrap_or(true),
         };
         if let Some(snapshot) = &new.snapshot {
+            self.need_saving("start from snapshots")?;
             if new.image.is_some()
                 || new.cpus.is_some()
                 || new.memory_mb.is_some()
@@ -625,10 +626,21 @@ impl<O: Orchestrator> Sandboxes<O> {
         made
     }
 
+    /// Nobody can use a copy before all of them run, so nothing is lost if they have to be removed again.
     async fn start_copies(&self, copies: &[Sandbox], saved: &str) -> Result<Vec<Sandbox>, Error> {
-        let mut made = Vec::new();
         for copy in copies {
-            made.push(self.start(copy, Some(saved.to_owned())).await?);
+            let spec = vm_spec(copy, Some(saved.to_owned()));
+            let started = self.0.orchestrator.start(&spec).await;
+            started.map_err(|VmError(reason)| Error::StartFailed {
+                id: copy.id.clone(),
+                reason,
+            })?;
+        }
+        let mut made = Vec::new();
+        for Sandbox { id, .. } in copies {
+            let started = self.0.store.finish_start(id.clone(), Ok(())).await?;
+            let changed = || Error::Internal(format!("sandbox {id} changed while starting"));
+            made.push(started.ok_or_else(changed)?);
         }
         Ok(made)
     }
@@ -870,10 +882,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             // Read it now that nothing else can start or stop it. An older answer could be from before
             // the sandbox finished starting.
             let state = store.get(id.clone()).await?.map(|found| found.state);
-            if matches!(
-                state,
-                None | Some(State::Starting | State::Failed | State::Paused)
-            ) {
+            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
+            // delete what was saved.
+            if matches!(state, None | Some(State::Starting | State::Failed)) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
@@ -913,16 +924,19 @@ impl<O: Orchestrator> Sandboxes<O> {
         };
         let fits = match state {
             State::Running => alive.contains(&id) || orchestrator.list().await?.contains(&id),
+            // Another backend may have saved it.
+            State::Paused if !self.can_save() => true,
             State::Paused => saved.contains(&id) || orchestrator.saved().await?.contains(&id),
             State::Starting | State::Pausing => false,
-            State::Stopping | State::Failed => true,
+            State::Failed => !saved.contains(&id),
+            State::Stopping => true,
         };
         if fits {
             return Ok(());
         }
         let reason = match state {
             // Only a crash leaves these behind. If everything was saved, nothing is lost.
-            State::Starting | State::Pausing if saved.contains(&id) => {
+            State::Starting | State::Pausing | State::Failed if saved.contains(&id) => {
                 store.finish_pause(id, state, String::new()).await?;
                 return Ok(());
             }

@@ -13,12 +13,13 @@ ln -sf /proc/self/fd /dev/fd
 hostname sandbox
 ip link set lo up 2>/dev/null
 export HOME=/home/sandbox USER=sandbox
+# Lets the server correct the clock and the address after a pause. Only root can do that, so this starts
+# before the image's settings could choose what it runs.
+bloodbox-agent --setup &
 # The ENV of the Dockerfile.
 . /etc/bloodbox-env
 # The image's own PATH may not have the tools below.
 PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 . /etc/bloodbox-workdir
-# Lets the server correct the clock and the address after a pause. Only root can do that.
-bloodbox-agent --setup &
 exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
   /usr/local/bin/bloodbox-agent --vsock

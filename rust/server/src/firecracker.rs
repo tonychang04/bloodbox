@@ -39,10 +39,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Saving is refused if less than this would be left for running sandboxes.
 const KEEP_FREE_DISK_MB: u64 = 1024;
 const DISK: &str = "disk.ext4";
+/// A disk that is still being copied.
+const COPY: &str = "copy.ext4";
 const MEMORY: &str = "memory";
 const STATE: &str = "state";
 /// The end of the name of a save that isn't complete.
 const PART: &str = ".part";
+/// In the folder of a restored VM that hasn't run yet. Its disk still fits what was saved.
+const UNTOUCHED: &str = "untouched";
 /// If the server runs out of memory, Linux should stop a sandbox and not the server.
 const OOM_SCORE: &str = "500";
 /// 50 MB/s each way, with a short burst.
@@ -106,14 +110,23 @@ impl Firecracker {
 
     fn remove_leftovers(&self) -> io::Result<()> {
         for entry in fs::read_dir(&self.vms)? {
-            let folder = entry?.path();
+            let entry = entry?;
+            let folder = entry.path();
             kill_leftover(&folder);
+            // The server stopped in the middle of a resume.
+            let saved = self.saved.join(entry.file_name());
+            if folder.join(UNTOUCHED).exists() && folder.join(DISK).exists() && saved.exists() {
+                fs::rename(folder.join(DISK), saved.join(DISK))?;
+            }
             fs::remove_dir_all(&folder)?;
         }
         for entry in fs::read_dir(&self.saved)? {
             let folder = entry?.path();
             if !is_complete(&folder) {
                 fs::remove_dir_all(&folder)?;
+            } else if folder.extension().is_some() {
+                // The server stopped just before giving this its real name.
+                fs::rename(&folder, folder.with_extension(""))?;
             }
         }
         Ok(())
@@ -143,16 +156,15 @@ impl Firecracker {
             .map_err(|error| failed("VM folder", &error))?;
         if let Some(snapshot) = &spec.snapshot {
             let saved = self.saved.join(snapshot);
+            self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
             copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
             link_memory(&saved, &folder)?;
             self.restore(spec, slot).await?;
             return self.run_restored(spec, slot).await;
         }
-        copy_disk(
-            &self.images.join(format!("{}.ext4", spec.image)),
-            &folder.join(DISK),
-        )
-        .await?;
+        let image = self.images.join(format!("{}.ext4", spec.image));
+        self.check_disk_space(disk_mb(&image)?)?;
+        copy_disk(&image, &folder.join(DISK)).await?;
         let config = vm_config(&self.kernel, spec, slot).to_string();
         tokio::fs::write(folder.join("config.json"), config)
             .await
@@ -225,6 +237,7 @@ impl Firecracker {
 
     /// Lets a restored VM run, then corrects its clock and its address.
     async fn run_restored(&self, spec: &VmSpec, slot: u32) -> Result<(), VmError> {
+        remove_file(&self.vms.join(&spec.id).join(UNTOUCHED))?;
         self.set_running(&spec.id, true).await?;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -263,6 +276,19 @@ impl Firecracker {
         let state = json!({ "state": if running { "Resumed" } else { "Paused" } });
         self.request(id, "PATCH", "/vm", &state, REQUEST_TIMEOUT)
             .await
+    }
+
+    /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
+    async fn unfreeze(&self, id: &str) -> Result<(), VmError> {
+        let mut result = Ok(());
+        for _ in 0..3 {
+            result = self.set_running(id, true).await;
+            if result.is_ok() {
+                return result;
+            }
+        }
+        self.end_process(id).await?;
+        result
     }
 
     /// Writes the memory and state of a VM whose CPUs are paused.
@@ -305,14 +331,15 @@ impl Firecracker {
         }
     }
 
-    /// Refuses to save if the disk could fill up, because running sandboxes write to it too.
-    fn check_disk_space(&self, id: &str) -> Result<(), VmError> {
-        let memory_mb = self.running().get(id).map_or(0, |vm| vm.memory_mb);
-        let disk =
-            fs::metadata(self.vms.join(id).join(DISK)).map_err(|error| failed("disk", &error))?;
+    /// How much disk space the memory of a running sandbox needs.
+    fn memory_mb(&self, id: &str) -> u64 {
+        self.running().get(id).map_or(0, |vm| vm.memory_mb.into())
+    }
+
+    /// Refuses if the disk could fill up, because running sandboxes write to it too.
+    fn check_disk_space(&self, needed_mb: u64) -> Result<(), VmError> {
         let space = statvfs(&self.saved).map_err(|error| failed("free space", &error.into()))?;
         let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
-        let needed_mb = u64::from(memory_mb) + disk.blocks() * 512 / (1024 * 1024);
         if free_mb < needed_mb + KEEP_FREE_DISK_MB {
             return Err(VmError(format!(
                 "not enough free disk space: this needs {needed_mb} MB"
@@ -328,7 +355,23 @@ impl Firecracker {
         Ok(part)
     }
 
-    async fn finish_save(&self, part: &Path, saved: &str) -> Result<(), VmError> {
+    /// Without the helper in the VM, a save could never be used. Images from an older version of
+    /// bloodbox don't have it.
+    async fn check_setup(&self, id: &str) -> Result<(), VmError> {
+        self.connect_to(id, SETUP_PORT)
+            .await
+            .map(drop)
+            .map_err(|_| {
+                VmError("this sandbox's image is too old for this. Build the image again.".into())
+            })
+    }
+
+    /// Gives a complete save its real name.
+    fn finish_save(&self, part: &Path, saved: &str) -> Result<(), VmError> {
+        fs::rename(part, self.saved.join(saved)).map_err(|error| failed("saved folder", &error))
+    }
+
+    async fn dig_holes(&self, part: &Path) {
         // Unused memory is all zeros. Without this, it would take real disk space.
         let digging = Command::new("fallocate")
             .args(["--dig-holes", MEMORY])
@@ -338,32 +381,59 @@ impl Firecracker {
             .output();
         if !matches!(timeout(SAVE_TIMEOUT, digging).await, Ok(Ok(output)) if output.status.success())
         {
-            eprintln!("bloodbox: the memory of {saved} takes more disk space than it needs");
+            eprintln!(
+                "bloodbox: {} takes more disk space than it needs",
+                part.display()
+            );
         }
-        fs::rename(part, self.saved.join(saved)).map_err(|error| failed("saved folder", &error))
+    }
+
+    async fn save_and_end(&self, id: &str) -> Result<(), VmError> {
+        let _saving = self.saving.lock().await;
+        self.check_disk_space(self.memory_mb(id))?;
+        let part = self.begin_save(id)?;
+        let paused = self.pause_into(id, &part).await;
+        if paused.is_err() {
+            // A complete save gets its name when the server starts again.
+            if !is_complete(&part) {
+                remove_folder(&part).await?;
+            }
+            if self.is_alive(id) {
+                return paused;
+            }
+        }
+        self.forget(id).await?;
+        paused
     }
 
     async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
         self.set_running(id, false).await?;
         if let Err(error) = self.write_memory(id, part).await {
-            self.set_running(id, true).await?;
+            self.unfreeze(id).await?;
             return Err(error);
         }
+        // Everything slow comes before the VM ends. The disk goes last, because it makes the save complete.
+        self.dig_holes(part).await;
         self.end_process(id).await?;
+        // What an earlier resume left. It has no disk, so it can't be used anymore.
+        self.delete_saved(id).await?;
         fs::rename(self.vms.join(id).join(DISK), part.join(DISK))
-            .map_err(|error| failed("disk", &error))
+            .map_err(|error| failed("disk", &error))?;
+        self.finish_save(part, id)
     }
 
     async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
         self.set_running(id, false).await?;
         let saved = async {
             self.write_memory(id, part).await?;
-            copy_disk(&self.vms.join(id).join(DISK), &part.join(DISK)).await
+            copy_disk(&self.vms.join(id).join(DISK), &part.join(COPY)).await
         }
         .await;
         // Whatever happened, the sandbox has to go on.
-        self.set_running(id, true).await?;
-        saved
+        self.unfreeze(id).await?;
+        saved?;
+        self.dig_holes(part).await;
+        fs::rename(part.join(COPY), part.join(DISK)).map_err(|error| failed("disk", &error))
     }
 
     async fn end_process(&self, id: &str) -> Result<(), VmError> {
@@ -431,18 +501,8 @@ impl Orchestrator for Firecracker {
     }
 
     async fn pause(&self, id: &str) -> Result<(), VmError> {
-        let _saving = self.saving.lock().await;
-        self.check_disk_space(id)?;
-        let part = self.begin_save(id)?;
-        let paused = match self.pause_into(id, &part).await {
-            Ok(()) => self.finish_save(&part, id).await,
-            Err(error) => Err(error),
-        };
-        if paused.is_err() {
-            remove_folder(&part).await?;
-            return paused;
-        }
-        self.forget(id).await
+        self.check_setup(id).await?;
+        self.save_and_end(id).await
     }
 
     async fn resume(&self, spec: &VmSpec) -> Result<(), VmError> {
@@ -451,6 +511,7 @@ impl Orchestrator for Firecracker {
         let saved = self.saved.join(&spec.id);
         let loading = async {
             fs::create_dir(&folder).map_err(|error| failed("VM folder", &error))?;
+            fs::write(folder.join(UNTOUCHED), "").map_err(|error| failed("VM folder", &error))?;
             link_memory(&saved, &folder)?;
             fs::rename(saved.join(DISK), folder.join(DISK))
                 .map_err(|error| failed("disk", &error))?;
@@ -467,7 +528,13 @@ impl Orchestrator for Firecracker {
             return Err(error);
         }
         if let Err(error) = self.run_restored(spec, slot).await {
-            self.stop(&spec.id).await?;
+            // It ran, so its disk may have changed. Save it again as it is now.
+            if let Err(VmError(reason)) = self.save_and_end(&spec.id).await {
+                self.stop(&spec.id).await?;
+                return Err(VmError(format!(
+                    "{error}. It could not be saved again: {reason}"
+                )));
+            }
             return Err(error);
         }
         self.delete_saved(&spec.id).await
@@ -475,10 +542,12 @@ impl Orchestrator for Firecracker {
 
     async fn snapshot(&self, id: &str, snapshot: &str) -> Result<(), VmError> {
         let _saving = self.saving.lock().await;
-        self.check_disk_space(id)?;
+        self.check_setup(id).await?;
+        let disk = disk_mb(&self.vms.join(id).join(DISK))?;
+        self.check_disk_space(self.memory_mb(id) + disk)?;
         let part = self.begin_save(snapshot)?;
         let saved = match self.snapshot_into(id, &part).await {
-            Ok(()) => self.finish_save(&part, snapshot).await,
+            Ok(()) => self.finish_save(&part, snapshot),
             Err(error) => Err(error),
         };
         if saved.is_err() {
@@ -492,7 +561,9 @@ impl Orchestrator for Firecracker {
         Ok(folders
             .filter_map(|entry| {
                 let entry = entry.ok()?;
-                is_complete(&entry.path()).then(|| entry.file_name().into_string().ok())?
+                let named = entry.path().extension().is_none();
+                (named && is_complete(&entry.path()))
+                    .then(|| entry.file_name().into_string().ok())?
             })
             .collect())
     }
@@ -619,12 +690,11 @@ impl SlotNetwork {
     }
 }
 
+/// Whether a save has everything. The disk is always added last.
 fn is_complete(saved: &Path) -> bool {
-    let is_part = saved.extension().is_some_and(|end| end == &PART[1..]);
-    !is_part
-        && [DISK, MEMORY, STATE]
-            .iter()
-            .all(|file| saved.join(file).exists())
+    [DISK, MEMORY, STATE]
+        .iter()
+        .all(|file| saved.join(file).exists())
 }
 
 /// Shares the saved memory with a new VM. The VM never changes these files, and they stay until nobody
@@ -635,6 +705,21 @@ fn link_memory(saved: &Path, folder: &Path) -> Result<(), VmError> {
             .map_err(|error| failed("saved memory", &error))?;
     }
     Ok(())
+}
+
+fn remove_file(path: &Path) -> Result<(), VmError> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(failed(&path.display().to_string(), &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// How much space a disk really takes. Its unused parts take none.
+fn disk_mb(disk: &Path) -> Result<u64, VmError> {
+    let found = fs::metadata(disk).map_err(|error| failed("disk", &error))?;
+    Ok(found.blocks() * 512 / (1024 * 1024))
 }
 
 async fn remove_folder(folder: &Path) -> Result<(), VmError> {
@@ -772,19 +857,45 @@ mod tests {
         }
     }
 
+    fn save(folder: &Path, files: &[&str]) -> io::Result<()> {
+        fs::create_dir_all(folder)?;
+        files
+            .iter()
+            .try_for_each(|file| fs::write(folder.join(file), file))
+    }
+
     #[test]
-    fn half_a_save_is_not_complete() -> io::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let saved = folder.path().join("abc");
-        fs::create_dir(&saved)?;
-        fs::write(saved.join(DISK), "")?;
-        fs::write(saved.join(MEMORY), "")?;
-        assert!(!is_complete(&saved));
-        fs::write(saved.join(STATE), "")?;
-        assert!(is_complete(&saved));
-        let part = folder.path().join("abc.part");
-        fs::rename(&saved, &part)?;
-        assert!(!is_complete(&part));
+    fn a_crash_never_loses_a_complete_save() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (vms, saved) = (data.path().join("vms"), data.path().join("saved"));
+        let firecracker = Firecracker {
+            kernel: PathBuf::new(),
+            images: PathBuf::new(),
+            vms: vms.clone(),
+            saved: saved.clone(),
+            slots: 1,
+            running: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
+        };
+        let all = [MEMORY, STATE, DISK];
+        save(&saved.join("paused"), &all)?;
+        // Only the last step was missing.
+        save(&saved.join("almost.part"), &all)?;
+        save(&saved.join("half.part"), &[MEMORY, STATE, COPY])?;
+        // Resumes that were interrupted before and after the VM ran.
+        save(&saved.join("resuming"), &[MEMORY, STATE])?;
+        save(&vms.join("resuming"), &[MEMORY, STATE, DISK, UNTOUCHED])?;
+        save(&saved.join("ran"), &[MEMORY, STATE])?;
+        save(&vms.join("ran"), &all)?;
+
+        firecracker.remove_leftovers()?;
+        let mut left: Vec<_> = fs::read_dir(&saved)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["almost", "paused", "resuming"]);
+        assert!(left.iter().all(|name| is_complete(&saved.join(name))));
+        assert_eq!(fs::read_dir(&vms)?.count(), 0);
         Ok(())
     }
 

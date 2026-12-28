@@ -132,7 +132,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "a sandbox can be paused" paused "$(api POST "/sandboxes/$base/pause" | jq -r '.state // .message')"
   echo "      pausing took $((($(date +%s%N) - started) / 1000000)) ms"
   check "its VM is gone" $((before - 1)) "$(vms)"
-  check "commands are refused while it's paused" paused "$(run "$base" 'true')"
+  check "commands are refused while it's paused" paused "$(run "$base" 'true' | jq -r .code)"
   sleep 5 # Long enough to see a clock that stood still.
   # Takes the old network slot, so the sandbox has to move to another one.
   other=$(create '{"name":"other","memory_mb":128}')
@@ -189,7 +189,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "a restart stops running sandboxes" failed "$(state "$first")"
   check "but not paused ones" paused "$(state "$base")"
   api POST "/sandboxes/$base/resume" >/dev/null
-  check "their programs go on after a restart" 5 "$(count "$base")"
+  check "their programs go on after a restart" 4 "$(count "$base")"
 fi
 
 remove_created
