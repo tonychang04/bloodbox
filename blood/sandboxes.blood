@@ -398,7 +398,7 @@ pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } f
     no_room(room, Settings.limits())?
     Records.begin_save(id)
     let paused = try Vm.pause(id)
-    Records.end_save(id, paused.is_ok())
+    Records.end_save(id)
     try { paused? } catch {
         VmError { reason } => {
             // It may still be running, for example because the disk is full.
@@ -448,7 +448,7 @@ pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
 fn save_copy(id: str, saved_as: str) needs { Records, Vm } fails { Problem } {
     Records.begin_save(id)
     let saved = try Vm.snapshot(id, saved_as)
-    Records.end_save(id, saved.is_ok())
+    Records.end_save(id)
     if move saved is .Err(VmError { reason }) { fail backend("could not save: $reason") }
 }
 
@@ -685,7 +685,7 @@ fn why_lost(id: str, saves: u64, reason: str) -> Problem needs { Records } fails
     if found.state != "running" { return state_problem(found) }
     let now = Records.saves(id)
     if now == saves && now % 2 == 0 { return backend(reason) }
-    conflict("interrupted", "sandbox $id was saved just now, so the answer was lost. What you asked for may still have happened")
+    conflict("interrupted", "sandbox $id was being saved, so the answer was lost. What you asked for may still have happened")
 }
 
 fn ask(id: str, request: AgentRequest, body: [u8], extra_ms: u64) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {

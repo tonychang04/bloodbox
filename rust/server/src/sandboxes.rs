@@ -634,10 +634,9 @@ impl<O: Orchestrator> Sandboxes<O> {
         *self.saves().entry(id.to_owned()).or_default() += 1;
     }
 
-    pub(crate) fn end_save(&self, id: &str, is_saved: bool) {
-        if let Some(count) = self.saves().get_mut(id) {
-            *count = if is_saved { *count + 1 } else { *count - 1 };
-        }
+    /// A save that failed can have cut the connections too.
+    pub(crate) fn end_save(&self, id: &str) {
+        self.begin_save(id);
     }
 
     /// Why a request got no answer. `saves` is from before it was sent.
@@ -652,7 +651,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         Error::Conflict {
             code: "interrupted",
             message: format!(
-                "sandbox {id} was saved just now, so the answer was lost. What you asked for may still have happened"
+                "sandbox {id} was being saved, so the answer was lost. What you asked for may still have happened"
             ),
         }
     }
