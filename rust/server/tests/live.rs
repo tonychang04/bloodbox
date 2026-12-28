@@ -439,6 +439,7 @@ async fn removing_a_link_ends_an_answer_that_is_still_going_on() {
     let ending = stream.read_to_end(&mut answer);
     let ended = tokio::time::timeout(Duration::from_mins(1), ending).await;
     assert!(ended.is_ok(), "the answer went on");
+    assert!(!answer.ends_with(b"0\r\n\r\n"), "it looks complete");
 }
 
 /// A fake terminal repeats what is typed.

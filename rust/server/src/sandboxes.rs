@@ -1,10 +1,10 @@
 //! What can be done with sandboxes. The API and the website both use this.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bloodbox_agent::protocol::{
@@ -194,6 +194,8 @@ pub(crate) struct Inner<O> {
     work: TaskTracker,
     /// Sandboxes that are being started or stopped right now.
     busy: Mutex<HashSet<String>>,
+    /// How often each sandbox was paused or copied. Each time cuts its connections.
+    saves: Mutex<HashMap<String, u64>>,
 }
 
 impl<O> Clone for Sandboxes<O> {
@@ -215,7 +217,7 @@ impl<O> Drop for Busy<O> {
 }
 
 impl<O> Sandboxes<O> {
-    fn busy(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn busy(&self) -> MutexGuard<'_, HashSet<String>> {
         self.0.busy.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -237,6 +239,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             limits,
             work: TaskTracker::new(),
             busy: Mutex::default(),
+            saves: Mutex::default(),
         }))
     }
 
@@ -414,6 +417,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                 .await?;
             return Err(Error::StopFailed { id, reason });
         }
+        self.saves().remove(&id);
         store.remove(id).await?;
         Ok(())
     }
@@ -594,12 +598,43 @@ impl<O: Orchestrator> Sandboxes<O> {
         body: &[u8],
         limit: Duration,
     ) -> Result<(Response, Vec<u8>), Error> {
-        let mut stream = self.connect(id).await?;
+        let saves = self.saves().get(id).copied();
         let asking = async {
-            write_message(&mut stream, &request, body).await?;
-            read_message(&mut stream).await
+            let mut stream = self.connect(id).await?;
+            let asking = async {
+                write_message(&mut stream, &request, body).await?;
+                read_message(&mut stream).await
+            };
+            answer(timeout(limit + AGENT_GRACE, asking).await)
         };
-        answer(timeout(limit + AGENT_GRACE, asking).await)
+        match asking.await {
+            Err(Error::Backend(reason)) => Err(self.why_lost(id, saves, reason).await),
+            other => other,
+        }
+    }
+
+    fn saves(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.0.saves.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn note_save(&self, id: &str) {
+        *self.saves().entry(id.to_owned()).or_default() += 1;
+    }
+
+    /// Why a request got no answer. `saves` is from before it was sent.
+    async fn why_lost(&self, id: &str, saves: Option<u64>, reason: String) -> Error {
+        if let Err(error) = self.running(id).await {
+            return error;
+        }
+        if self.saves().get(id).copied() == saves {
+            return Error::Backend(reason);
+        }
+        Error::Conflict {
+            code: "interrupted",
+            message: format!(
+                "sandbox {id} was saved just now, so the answer was lost. What you asked for may still have happened"
+            ),
+        }
     }
 
     /// Why something couldn't be done with this sandbox just now.

@@ -16,6 +16,7 @@ use bloodbox::store::{Move, Sandbox, Snapshot, State, Store};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 const KEY: &str = "test-key-0123456789-0123456789-abc";
@@ -41,6 +42,8 @@ struct Backend {
     pause_after_list: Arc<Mutex<Option<(Store, String)>>>,
     /// How many more sandboxes can start.
     starts_left: Arc<Mutex<Option<u32>>>,
+    /// Never answers, and ends the connection once it's told to.
+    cut: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 fn on(switch: &AtomicBool, message: &str) -> Result<(), VmError> {
@@ -76,6 +79,15 @@ impl Orchestrator for Backend {
         self.fake.images().await
     }
     async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, VmError> {
+        let cut = self.cut.lock().unwrap().take();
+        if let Some(cut) = cut {
+            let (here, there) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                let _ = cut.await;
+                drop(there);
+            });
+            return Ok(Box::new(here));
+        }
         self.fake.connect(id).await
     }
     fn can_save(&self) -> bool {
@@ -419,4 +431,33 @@ async fn records_of_lost_files_are_corrected() {
     server.sandboxes.clean_up().await.unwrap();
     assert_eq!(server.state(&id).await, State::Failed);
     assert!(server.store.snapshots().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_explained() {
+    let server = Server::new();
+    let id = server.create().await;
+    let exec = format!("/sandboxes/{id}/exec");
+    for (action, code) in [
+        ("", "backend_failed"),
+        ("snapshot", "interrupted"),
+        ("pause", "paused"),
+    ] {
+        let (cut, receiver) = oneshot::channel();
+        *server.backend.cut.lock().unwrap() = Some(receiver);
+        let command = server.refused("POST", &exec, r#"{"command":"sleep 9"}"#);
+        let other = async {
+            // Until the command is on its way.
+            while server.backend.cut.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+            if !action.is_empty() {
+                let path = format!("/sandboxes/{id}/{action}");
+                let (status, _) = server.call("POST", &path, "").await;
+                assert!(status.is_success());
+            }
+            cut.send(()).unwrap();
+        };
+        assert_eq!(tokio::join!(command, other).0, code);
+    }
 }
