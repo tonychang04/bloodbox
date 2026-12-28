@@ -31,6 +31,20 @@ sudo ../deploy/install.sh
 Docker is only used to build sandbox images. The installer checks the checksums of everything it
 downloads, creates a `bloodbox` user, and starts two services: `bloodbox-network` and `bloodbox`.
 
+### Install a download instead
+
+If there's a [release](https://github.com/tonychang04/bloodbox/releases), you don't need Rust. Take the file for
+your processor (`uname -m` shows which) and its `.sha256` file, and then:
+
+```sh
+sudo apt install -y curl docker.io e2fsprogs iptables nftables openssl util-linux
+sha256sum -c "bloodbox-linux-$(uname -m).tar.gz.sha256"
+tar xzf "bloodbox-linux-$(uname -m).tar.gz" && cd "bloodbox-linux-$(uname -m)"
+sudo ./deploy/install.sh
+```
+
+The arm64 download is built automatically, but hasn't been tested on a real arm64 server yet.
+
 ### Try it
 
 ```sh

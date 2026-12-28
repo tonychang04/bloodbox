@@ -22,9 +22,16 @@ case $arch in
 esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Set BLOODBOX_SERVER and BLOODBOX_AGENT_BINARY to install the Blood version instead.
-server=${BLOODBOX_SERVER:-$root/rust/target/release/bloodbox}
-agent=${BLOODBOX_AGENT_BINARY:-$root/rust/target/$arch-unknown-linux-musl/release/bloodbox-agent}
+if [ -x "$root/bin/bloodbox" ]; then
+  # A download with ready-made programs.
+  server=$root/bin/bloodbox agent=$root/bin/bloodbox-agent
+else
+  server=$root/rust/target/release/bloodbox
+  agent=$root/rust/target/$arch-unknown-linux-musl/release/bloodbox-agent
+fi
+# Set these to install the Blood version instead.
+server=${BLOODBOX_SERVER:-$server}
+agent=${BLOODBOX_AGENT_BINARY:-$agent}
 data=/var/lib/bloodbox
 
 fail() { echo "install: $*" >&2; exit 1; }
@@ -33,6 +40,8 @@ fail() { echo "install: $*" >&2; exit 1; }
 for binary in "$server" "$agent"; do
   [ -x "$binary" ] || fail "$binary is missing. Build bloodbox first (see the top of this file)."
 done
+# Before anything is replaced: a download for another kind of processor doesn't start here.
+"$server" help >/dev/null 2>&1 || fail "$server doesn't run on this machine ($arch)"
 for tool in curl docker nft mkfs.ext4 openssl setpriv; do
   command -v "$tool" >/dev/null || fail "$tool is missing. Try: apt install curl docker.io e2fsprogs nftables openssl util-linux"
 done
