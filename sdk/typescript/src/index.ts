@@ -36,7 +36,7 @@ export interface SandboxData {
   /** Why it failed. */
   reason: string;
   created_at: string;
-  /** When it's deleted. Empty means never. */
+  /** When its time is up. Empty means never. */
   expires_at: string;
   image: string;
   cpus: number;
@@ -44,6 +44,8 @@ export interface SandboxData {
   internet: boolean;
   allow_hosts: string[];
   secrets: { host: string; header: string }[];
+  /** Whether it's paused instead of deleted when its time is up. */
+  pause_on_timeout: boolean;
 }
 
 /** Everything that is left out gets the server's default. A snapshot decides the image, size and internet access. */
@@ -53,6 +55,8 @@ export interface CreateOptions {
   cpus?: number;
   memory_mb?: number;
   timeout_minutes?: number;
+  /** Pauses it instead of deleting it when its time is up. */
+  pause_on_timeout?: boolean;
   internet?: boolean;
   snapshot?: string;
   /** Turns internet access off, except for these hosts. */

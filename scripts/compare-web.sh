@@ -54,6 +54,7 @@ use() { # server, port, output
   visit "no sandboxes" /app
   local new="image=default&cpus=2&memory_mb=256&timeout_minutes=5"
   form "create" /app -d "name=demo&$new&internet=on&allow_hosts="
+  form "create one that is paused later" /app -d "name=later&$new&internet=on&when_over=pause"
   form "create with a bad name" /app -d "name=Bad+Name&$new&internet=on&allow_hosts="
   form "create with a bad host" /app -d "name=&$new&internet=some&allow_hosts=%3Cb%3E"
   form "create limited" /app -d "name=&$new&internet=some&allow_hosts=*.a.com%0D%0Ab.com"

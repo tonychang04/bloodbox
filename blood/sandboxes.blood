@@ -18,6 +18,9 @@ const AGENT_GRACE_MS: u64 = 10_000
 @derive(Eq, Show)
 pub struct Problem { pub status: u16, pub code: str, pub message: str }
 
+/// How long a sandbox goes on if it could not be paused when its time was up.
+const PAUSE_AGAIN_MINUTES: u32 = 5
+
 /// Everything is optional. A snapshot already decides the image, size and internet access.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -33,6 +36,8 @@ pub struct NewSandbox {
     pub allow_hosts: Option<Vec<str>> = .None,
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret> = [],
+    /// Pauses the sandbox instead of deleting it when its time is up.
+    pub pause_on_timeout: bool = false,
 }
 
 @derive(std.Json)
@@ -294,7 +299,9 @@ pub fn create_sandbox(new: NewSandbox) -> Sandbox
         internet: new.internet ?? new.allow_hosts.is_none(),
         allow_hosts: new.allow_hosts.clone() ?? [],
         secrets: [SecretName { host: s.host.clone(), header: s.header.clone() } for s in new.secrets],
+        pause_on_timeout: new.pause_on_timeout,
     }
+    if new.pause_on_timeout && !Vm.can_save() { fail not_supported("pause sandboxes") }
     let snapshot = new.snapshot.clone() ?? ""
     if new.snapshot.is_some() {
         if !Vm.can_save() { fail not_supported("start from snapshots") }
@@ -608,6 +615,28 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
                 Problem { status, message, .. } => if status != 409 { std.sys.Stdio.eprintln("bloodbox: $message") },
                 RecordError { cause } => fail RecordError { cause },
             }
+        }
+    }
+}
+
+/// Pauses the sandboxes whose time is up and that should be kept. Saving takes a while, so this isn't part of
+/// the clean-up that has to end before the server starts.
+pub fn pause_expired() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } fails { RecordError, VmError } {
+    for listed in Records.list()? {
+        // Read it again, because its time may have been extended while others were saved.
+        let .Some(found) = Records.find(listed.id)? else { continue }
+        let is_over = !found.expires_at.is_empty() && found.expires_at <= now()
+        if found.state != "running" || !found.pause_on_timeout || !is_over { continue }
+        let problem = try { let _ = pause_sandbox(found.id)?; "" } catch {
+            // Something else is using it. The next run tries it again.
+            Problem { status, message, .. } => if status == 409 { "" } else { message },
+            VmError { reason } => reason,
+            RecordError { cause } => fail RecordError { cause },
+        }
+        if !problem.is_empty() {
+            std.sys.Stdio.eprintln("bloodbox: could not pause sandbox ${found.id} when its time was up: $problem")
+            // It keeps running, because deleting it would lose what's inside.
+            let _ = Records.extend(found.id, in_minutes(PAUSE_AGAIN_MINUTES))?
         }
     }
 }

@@ -21,7 +21,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
 )";
 
 /// Each step runs once. `user_version` counts the steps a database already has.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "
     ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
     ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default';
@@ -52,6 +52,9 @@ const MIGRATIONS: [&str; 4] = [
     ALTER TABLE sandboxes ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE sandboxes ADD COLUMN secrets TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE snapshots ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]';
+    ",
+    "
+    ALTER TABLE sandboxes ADD COLUMN pause_on_timeout INTEGER NOT NULL DEFAULT 0;
     ",
 ];
 
@@ -109,7 +112,7 @@ pub struct Sandbox {
     pub state: State,
     pub reason: String,
     pub created_at: String,
-    /// When the sandbox is deleted. Empty means never.
+    /// When its time is up. Empty means never.
     pub expires_at: String,
     pub image: String,
     pub cpus: u32,
@@ -122,6 +125,9 @@ pub struct Sandbox {
     /// The values are never sent to clients.
     #[serde(default)]
     pub secrets: Vec<Secret>,
+    /// Whether it's paused instead of deleted when its time is up.
+    #[serde(default)]
+    pub pause_on_timeout: bool,
 }
 
 /// Lists are stored as JSON.
@@ -168,6 +174,7 @@ impl Sandbox {
             internet: row.get("internet")?,
             allow_hosts: from_json(row, "allow_hosts")?,
             secrets: from_json(row, "secrets")?,
+            pause_on_timeout: row.get("pause_on_timeout")?,
         })
     }
 }
@@ -379,7 +386,8 @@ impl Store {
                 }
                 transaction.execute(
                 "INSERT INTO sandboxes(id, name, state, reason, created_at, expires_at, image, cpus,
-                 memory_mb, internet, allow_hosts, secrets) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 memory_mb, internet, allow_hosts, secrets, pause_on_timeout)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     new.id,
                     new.name,
@@ -392,7 +400,8 @@ impl Store {
                     new.memory_mb,
                     new.internet,
                         to_json(&new.allow_hosts)?,
-                        secrets_to_json(&new.secrets)?
+                        secrets_to_json(&new.secrets)?,
+                    new.pause_on_timeout
                 ],
             )?;
             }
@@ -672,7 +681,8 @@ impl Store {
         self.run(move |db| {
             db.execute(
                 "UPDATE sandboxes SET state = ?2, reason = ''
-                 WHERE state IN (?3, ?4) AND expires_at <> '' AND expires_at <= ?1",
+                 WHERE (state = ?4 OR state = ?3 AND NOT pause_on_timeout)
+                 AND expires_at <> '' AND expires_at <= ?1",
                 params![now, State::Stopping, State::Running, State::Failed],
             )?;
             Ok(())

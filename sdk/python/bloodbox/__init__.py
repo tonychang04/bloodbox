@@ -165,8 +165,12 @@ class Bloodbox:
         snapshot: Snapshot | str | None = None,
         allow_hosts: Sequence[str] | None = None,
         secrets: Sequence[Secret] = (),
+        pause_on_timeout: bool | None = None,
     ) -> Sandbox:
-        """Starts a sandbox. Everything that is left out gets the server's default."""
+        """Starts a sandbox. Everything that is left out gets the server's default.
+
+        With `pause_on_timeout`, it's paused instead of deleted when its time is up.
+        """
         made = self._json("POST", "/sandboxes", {
             "name": name,
             "image": image,
@@ -177,6 +181,7 @@ class Bloodbox:
             "snapshot": snapshot.id if isinstance(snapshot, Snapshot) else snapshot,
             "allow_hosts": None if allow_hosts is None else list(allow_hosts),
             "secrets": [{"host": s.host, "header": s.header, "value": s.value} for s in secrets] or None,
+            "pause_on_timeout": pause_on_timeout,
         })
         return Sandbox(self, made)
 

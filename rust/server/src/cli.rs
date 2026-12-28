@@ -128,6 +128,9 @@ pub struct Create {
     /// Minutes until the sandbox is deleted
     #[arg(long, default_value_t = 30)]
     minutes: u32,
+    /// Pause the sandbox instead of deleting it when its time is up
+    #[arg(long)]
+    pause_on_timeout: bool,
     /// Start without internet access
     #[arg(long)]
     no_internet: bool,
@@ -304,6 +307,9 @@ fn try_run(command: Command) -> Result<ExitCode> {
                 "timeout_minutes": new.minutes,
                 "snapshot": new.snapshot,
             });
+            if new.pause_on_timeout {
+                body["pause_on_timeout"] = true.into();
+            }
             if new.no_internet {
                 body["internet"] = false.into();
             }

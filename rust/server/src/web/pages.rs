@@ -154,9 +154,17 @@ pub(super) fn overview(info: &ServerInfo, all: &[Sandbox], snapshots: &[Snapshot
                 label { "Memory in MB"
                     input type="number" name="memory_mb" value="512" min="128" max="16384" required;
                 }
-                label { "Minutes until it's deleted"
+                label { "Minutes it can run"
                     input type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
                         min="1" max=(MAX_TIMEOUT_MINUTES) required;
+                }
+                @if info.can_save {
+                    label { "When its time is up"
+                        select name="when_over" {
+                            option value="delete" { "Delete it" }
+                            option value="pause" { "Pause it" }
+                        }
+                    }
                 }
                 label { "Internet access"
                     select name="internet" {
@@ -262,7 +270,10 @@ pub(super) fn sandbox(
                 dd { @for secret in &found.secrets { (secret.host) " (" (secret.header) ") " } }
             }
             dt { "Created" } dd { (time(&found.created_at)) }
-            dt { "Expires" } dd { (time(&found.expires_at)) }
+            dt { "Expires" } dd {
+                (time(&found.expires_at))
+                @if found.pause_on_timeout && !found.expires_at.is_empty() { ", then it's paused" }
+            }
         }
         // Shown even if the sandbox expired while the command finished.
         @if let Some(result) = result {

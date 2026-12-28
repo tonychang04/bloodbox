@@ -140,3 +140,20 @@ test "only known addresses are accepted" {
     assert !is_same_site("", "")
     assert session_tokens("a=b; bloodbox_session=x; bloodbox_session=y") == ["x", "y"]
 }
+
+test "a sandbox can be paused instead of deleted when its time is up" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let made = create_sandbox(NewSandbox { pause_on_timeout: true })?
+        assert made.pause_on_timeout
+        // Created sandboxes can't be over already, so this makes the record directly.
+        let over = Sandbox { id: "over", expires_at: "2026-01-01T00:00:00Z", ..made.clone() }
+        over.state = "running"
+        let _ = Records.insert([over], [], SMALL)?
+        Vm.start(VmSpec { id: "over" })?
+        clean_up()?
+        assert state_of("over")? == "running"
+        pause_expired()?
+        assert state_of("over")? == "paused"
+        assert state_of(made.id)? == "running"
+    }
+}

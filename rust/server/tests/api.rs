@@ -908,6 +908,7 @@ async fn insert_expiring(store: &Store, id: &str, expires_at: &str) {
         internet: true,
         allow_hosts: Vec::new(),
         secrets: Vec::new(),
+        pause_on_timeout: false,
     };
     assert_eq!(
         store.insert(vec![sandbox], LIMITS).await.unwrap(),

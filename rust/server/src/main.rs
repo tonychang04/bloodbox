@@ -144,6 +144,9 @@ async fn serve(
                 if let Err(error) = sandboxes.clean_up().await {
                     eprintln!("bloodbox: clean-up: {error}");
                 }
+                if let Err(error) = sandboxes.pause_expired().await {
+                    eprintln!("bloodbox: clean-up: {error}");
+                }
             }
         }
     });

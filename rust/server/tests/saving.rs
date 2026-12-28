@@ -11,6 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use bloodbox::api::{ApiKey, router};
 use bloodbox::fake::FakeOrchestrator;
 use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::outbound::Rules;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Move, Sandbox, Snapshot, State, Store};
 use http_body_util::BodyExt;
@@ -419,4 +420,48 @@ async fn records_of_lost_files_are_corrected() {
     server.sandboxes.clean_up().await.unwrap();
     assert_eq!(server.state(&id).await, State::Failed);
     assert!(server.store.snapshots().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sandbox_can_be_paused_instead_of_deleted_when_its_time_is_up() {
+    let server = Server::new();
+    let made: Sandbox = server
+        .ok("POST", "/sandboxes", r#"{"pause_on_timeout":true}"#)
+        .await;
+    assert!(made.pause_on_timeout);
+    // Created sandboxes can't be over already, so this makes the records directly.
+    for id in ["paused", "kept"] {
+        let over = Sandbox {
+            id: id.into(),
+            state: State::Starting,
+            expires_at: "2026-01-01T00:00:00Z".into(),
+            ..made.clone()
+        };
+        server.store.insert(vec![over], LIMITS).await.unwrap();
+        server.store.finish_start(id.into(), Ok(())).await.unwrap();
+        let spec = VmSpec {
+            id: id.into(),
+            image: "default".into(),
+            cpus: 1,
+            memory_mb: 512,
+            internet: true,
+            snapshot: None,
+            last_use: false,
+            rules: Rules::default(),
+        };
+        server.backend.fake.start(&spec).await.unwrap();
+        // Clean-up must leave it alone.
+        server.sandboxes.clean_up().await.unwrap();
+        assert_eq!(server.state(id).await, State::Running);
+
+        let disk_full = id == "kept";
+        server.backend.disk_full.store(disk_full, Ordering::Relaxed);
+        server.sandboxes.pause_expired().await.unwrap();
+    }
+    assert_eq!(server.state("paused").await, State::Paused);
+    // It could not be saved, so it goes on for a while instead of being lost.
+    let kept = server.store.get("kept".into()).await.unwrap().unwrap();
+    assert_eq!(kept.state, State::Running);
+    assert!(kept.expires_at.as_str() > "2026-12-01");
+    assert_eq!(server.state(&made.id).await, State::Running);
 }

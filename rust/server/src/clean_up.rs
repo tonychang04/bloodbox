@@ -6,6 +6,9 @@ use crate::orchestrator::{Orchestrator, VmError};
 use crate::sandboxes::{Error, Inner, Sandboxes, timestamp};
 use crate::store::{Sandbox, State};
 
+/// How long a sandbox goes on if it could not be paused when its time was up.
+const PAUSE_AGAIN_MINUTES: u32 = 5;
+
 impl<O: Orchestrator> Sandboxes<O> {
     /// Makes the records and the real VMs agree again, and deletes expired sandboxes. Runs when the
     /// server starts and then regularly.
@@ -50,6 +53,41 @@ impl<O: Orchestrator> Sandboxes<O> {
                 match self.delete(&sandbox.id).await {
                     Ok(()) | Err(Error::Conflict { .. }) => {}
                     Err(error) => eprintln!("bloodbox: {error}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pauses the sandboxes whose time is up and that should be kept. Saving takes a while, so this isn't part
+    /// of the clean-up that has to end before the server starts.
+    ///
+    /// # Errors
+    /// Fails if the database can't be used.
+    pub async fn pause_expired(&self) -> Result<(), Error> {
+        let store = &self.0.store;
+        for Sandbox { id, .. } in store.list().await? {
+            // Read it again, because its time may have been extended while others were saved.
+            let Some(found) = store.get(id.clone()).await? else {
+                continue;
+            };
+            let now = timestamp(OffsetDateTime::now_utc())?;
+            let is_over = !found.expires_at.is_empty() && found.expires_at <= now;
+            if found.state != State::Running || !found.pause_on_timeout || !is_over {
+                continue;
+            }
+            match self.pause(&id).await {
+                // Something else is using it. The next run tries it again.
+                Ok(_) | Err(Error::Conflict { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "bloodbox: could not pause sandbox {id} when its time was up: {error}"
+                    );
+                    // It keeps running, because deleting it would lose what's inside.
+                    match self.extend(&id, PAUSE_AGAIN_MINUTES).await {
+                        Ok(_) | Err(Error::Conflict { .. } | Error::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }

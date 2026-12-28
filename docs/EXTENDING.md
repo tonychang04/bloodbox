@@ -87,7 +87,7 @@ server is up, works without it.
 
 | Action | Route | Body |
 |---|---|---|
-| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. Both can have [`allow_hosts` and `secrets`](#limit-internet-access). |
+| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. Both can have `pause_on_timeout`, which pauses it instead of deleting it when its time is up, and [`allow_hosts` and `secrets`](#limit-internet-access). |
 | List, get, delete | `GET /v1/sandboxes`, `GET` or `DELETE /v1/sandboxes/{id}` | |
 | Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
 | Start a background program | `POST /v1/sandboxes/{id}/processes` | `command`, and optionally `env`, `cwd` |

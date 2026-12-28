@@ -12,6 +12,7 @@ const HELP: str = """
       serve                                     Run the server (this is the default)
       create [OPTIONS]                          Create a sandbox and print its ID
           --name NAME --image IMAGE --cpus N --memory MB --minutes N --snapshot ID --no-internet
+          --pause-on-timeout                    Pause it instead of deleting it when its time is up
           --allow-host HOST                     Only allow this host. Can be repeated
           --secret HOST:HEADER=NAME             Add the environment variable NAME as a header. Can be repeated
       ls                                        List sandboxes
@@ -236,7 +237,7 @@ fn run_client(args: Vec<str>) -> u8
     let c = client()?
     match name {
         "create" => {
-            let w = read_words(rest, ["--name", "--image", "--cpus", "--memory", "--minutes", "--snapshot", "--allow-host", "--secret"], ["--no-internet"], 99)?
+            let w = read_words(rest, ["--name", "--image", "--cpus", "--memory", "--minutes", "--snapshot", "--allow-host", "--secret"], ["--no-internet", "--pause-on-timeout"], 99)?
             w.need(0)?
             let hosts = [value.clone() for (key, value) in w.options if key == "--allow-host"]
             let new = NewSandbox {
@@ -249,6 +250,7 @@ fn run_client(args: Vec<str>) -> u8
                 snapshot: w.get("--snapshot"),
                 allow_hosts: if hosts.is_empty() { .None } else { .Some(hosts) },
                 secrets: secrets_from(w)?,
+                pause_on_timeout: w.get("--pause-on-timeout").is_some(),
             }
             print(call_json<Sandbox>(c, "POST", "/sandboxes", std.json.encode(new))?.id)?
         },

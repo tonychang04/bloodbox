@@ -93,7 +93,7 @@ same() { # name, wanted, got. Exactly the same JSON.
 box() { json POST /v1/sandboxes "${1:-}" | jq -r '.id // .code'; }
 
 id=$(box '{"name":"demo","cpus":2,"memory_mb":256,"timeout_minutes":5}')
-filter='del(.id, .created_at, .expires_at)' same "a sandbox has these fields" '{"name":"demo","state":"running","reason":"","image":"default","cpus":2,"memory_mb":256,"internet":true,"allow_hosts":[],"secrets":[]}' \
+filter='del(.id, .created_at, .expires_at)' same "a sandbox has these fields" '{"name":"demo","state":"running","reason":"","image":"default","cpus":2,"memory_mb":256,"internet":true,"allow_hosts":[],"secrets":[],"pause_on_timeout":false}' \
   "$(filter='del(.id, .created_at, .expires_at)' json GET "/v1/sandboxes/$id")"
 check "times are whole seconds in UTC" true "$(filter='[.created_at, .expires_at] | map(test("^[0-9-]{10}T[0-9:]{8}Z$")) | all' json GET "/v1/sandboxes/$id")"
 same "the server describes itself" '{"images":["default"],"can_save":true,"can_filter":true,"limits":{"max_sandboxes":5,"cpus":16,"memory_mb":6144,"min_free_memory_mb":0,"max_saved":2},"used":{"sandboxes":2,"cpus":2,"memory_mb":256,"saved":0}}' \

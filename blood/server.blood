@@ -287,10 +287,10 @@ fn accept_proxies(queue: std.sync.Channel<Job>) needs { Proxies, std.sys.Net, st
     }
 }
 
-fn clean_up_forever() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } {
+fn clean_up_forever() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } {
     loop {
         std.sys.Clock.sleep(std.time.seconds(CLEAN_UP_SECONDS))
-        try { clean_up()? } catch {
+        try { clean_up()?; pause_expired()? } catch {
             RecordError { cause } => std.sys.Stdio.eprintln("bloodbox: clean-up: $cause"),
             VmError { reason } => std.sys.Stdio.eprintln("bloodbox: clean-up: $reason"),
         }

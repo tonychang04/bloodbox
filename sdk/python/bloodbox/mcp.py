@@ -25,7 +25,7 @@ PATH = {"path": {"type": "string", "description": "An absolute path, such as /wo
 
 
 def _describe(sandbox: Sandbox) -> dict[str, Any]:
-    keep = ("id", "name", "state", "reason", "image", "cpus", "memory_mb", "internet", "allow_hosts", "expires_at")
+    keep = ("id", "name", "state", "reason", "image", "cpus", "memory_mb", "internet", "allow_hosts", "expires_at", "pause_on_timeout")
     return {key: sandbox.data[key] for key in keep if key in sandbox.data}
 
 
@@ -66,6 +66,7 @@ TOOLS: dict[str, Tool] = {
         "cpus": {"type": "integer"},
         "memory_mb": {"type": "integer"},
         "timeout_minutes": {"type": "integer", "description": "Minutes until it's deleted. 30 by default"},
+        "pause_on_timeout": {"type": "boolean", "description": "Pause it instead of deleting it when its time is up"},
         "internet": {"type": "boolean"},
         "allow_hosts": {"type": "array", "items": {"type": "string"}, "description": "Only allow these hosts, such as *.pypi.org"},
         "snapshot": {"type": "string", "description": "Start from this snapshot's ID"},

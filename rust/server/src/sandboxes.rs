@@ -63,6 +63,8 @@ pub struct NewSandbox {
     pub allow_hosts: Option<Vec<String>>,
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret>,
+    /// Pauses the sandbox instead of deleting it when its time is up.
+    pub pause_on_timeout: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -294,7 +296,11 @@ impl<O: Orchestrator> Sandboxes<O> {
             internet: new.internet.unwrap_or(new.allow_hosts.is_none()),
             allow_hosts: new.allow_hosts.clone().unwrap_or_default(),
             secrets: new.secrets,
+            pause_on_timeout: new.pause_on_timeout,
         };
+        if sandbox.pause_on_timeout {
+            self.need_saving("pause sandboxes")?;
+        }
         if let Some(snapshot) = &new.snapshot {
             self.need_saving("start from snapshots")?;
             if new.image.is_some()
@@ -840,6 +846,7 @@ mod tests {
                 internet: true,
                 allow_hosts: Vec::new(),
                 secrets: Vec::new(),
+                pause_on_timeout: false,
             };
             let error = wrong_state(&found);
             assert_eq!(error.to_string(), format!("sandbox abc {text}"));
