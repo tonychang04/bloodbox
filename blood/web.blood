@@ -284,7 +284,7 @@ fn create_from(form: Form) -> str
         timeout_minutes: .Some(form.number("timeout_minutes")?),
         internet: .Some(internet == "on"),
         allow_hosts: if internet == "some" { .Some(hosts) } else { .None },
-        pause_on_timeout: (form.text("when_over") ?? "") == "pause",
+        pause_on_timeout: .Some((form.text("when_over") ?? "") == "pause"),
     })?
     "/app/sandboxes/${made.id}"
 }

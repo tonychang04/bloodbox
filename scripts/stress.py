@@ -153,7 +153,8 @@ def random_client(number, until):
                 check_limits()
             else:
                 ask("pause", "POST", f"{here}/pause")
-        except OSError as error:
+        # Also an answer that makes no sense.
+        except Exception as error:  # noqa: BLE001
             problems.append(f"no answer: {type(error).__name__} {error}")
 
 
@@ -240,7 +241,7 @@ def copy_while_used():
         while copying.is_set():
             try:
                 answer = ask("exec while copied", "POST", f"{here}/exec", {"command": "echo fine"})
-            except OSError as error:
+            except Exception as error:  # noqa: BLE001
                 problems.append(f"no answer: {type(error).__name__} {error}")
                 return
             if answer and "fine" not in answer["stdout"]:

@@ -37,7 +37,9 @@ pub struct NewSandbox {
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret> = [],
     /// Pauses the sandbox instead of deleting it when its time is up.
-    pub pause_on_timeout: bool = false,
+    /// Older servers don't know this field and refuse it, so it's only sent if it's used.
+    @std.Json(omit_empty)
+    pub pause_on_timeout: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -299,9 +301,9 @@ pub fn create_sandbox(new: NewSandbox) -> Sandbox
         internet: new.internet ?? new.allow_hosts.is_none(),
         allow_hosts: new.allow_hosts.clone() ?? [],
         secrets: [SecretName { host: s.host.clone(), header: s.header.clone() } for s in new.secrets],
-        pause_on_timeout: new.pause_on_timeout,
+        pause_on_timeout: new.pause_on_timeout ?? false,
     }
-    if new.pause_on_timeout && !Vm.can_save() { fail not_supported("pause sandboxes") }
+    if sandbox.pause_on_timeout && !Vm.can_save() { fail not_supported("pause sandboxes") }
     let snapshot = new.snapshot.clone() ?? ""
     if new.snapshot.is_some() {
         if !Vm.can_save() { fail not_supported("start from snapshots") }
@@ -389,11 +391,14 @@ pub fn extend_sandbox(id: str, minutes: u32) -> Sandbox needs { Records, std.sys
 }
 
 /// Saves a running sandbox with its memory and frees its CPUs and memory.
-pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } {
+pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } { pause_if_over(id, "")? }
+
+/// With `over_at`, only if its time was up then.
+fn pause_if_over(id: str, over_at: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } {
     if !Vm.can_save() { fail not_supported("pause sandboxes") }
     take(id)?
     defer Busy.release(id)
-    let room = Records.begin_pause(id, Settings.limits())?
+    let room = Records.begin_pause(id, Settings.limits(), over_at)?
     if room is .WrongState { fail state_problem(get_sandbox(id)?) }
     no_room(room, Settings.limits())?
     Records.begin_save(id)
@@ -636,11 +641,12 @@ pub fn pause_expired() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.s
     for listed in Records.list()? {
         // Read it again, because its time may have been extended while others were saved.
         let .Some(found) = Records.find(listed.id)? else { continue }
-        let is_over = !found.expires_at.is_empty() && found.expires_at <= now()
+        let checked_at = now()
+        let is_over = !found.expires_at.is_empty() && found.expires_at <= checked_at
         if found.state != "running" || !found.pause_on_timeout || !is_over { continue }
-        let problem = try { let _ = pause_sandbox(found.id)?; "" } catch {
-            // Something else is using it. The next run tries it again.
-            Problem { status, message, .. } => if status == 409 { "" } else { message },
+        let problem = try { let _ = pause_if_over(found.id, checked_at)?; "" } catch {
+            // Something else is using it, or its time was just extended. The next run looks again.
+            Problem { status, code, message } => if status == 409 && code != "save_limit_reached" { "" } else { message },
             VmError { reason } => reason,
             RecordError { cause } => fail RecordError { cause },
         }
