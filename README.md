@@ -19,20 +19,20 @@ $ bloodbox rm "$id"
 
 | | Rust version | Blood version |
 |---|---|---|
-| **Run a command** in a running sandbox | **3 ms** | **2 ms** |
-| **Resume** a paused sandbox, with its memory and programs | **77 to 91 ms** | **78 to 96 ms** |
-| Create a sandbox | 1.0 s | 1.0 s |
-| Run a small Python script | 30 to 38 ms | 32 to 37 ms |
-| Write a 1 MB file | 6 to 7 ms | 6 to 7 ms |
-| Pause, with 512 MB of memory | 2.5 to 2.7 s | 2.5 to 2.7 s |
-| Copy a running sandbox | 5.9 to 7.7 s | 6.5 to 8.2 s |
-| API requests per second | 3700 to 4200 | 3900 to 4400 |
-| **Memory of an idle sandbox** that was promised 512 MB | **62 MB** | **68 MB** |
-| Memory of the server itself | 16 to 21 MB | 66 to 101 MB |
+| **Run a command** in a running sandbox | **2 to 3 ms** | **2 ms** |
+| **Resume** a paused sandbox, with its memory and programs | **0.08 to 0.18 s** | **0.08 to 0.19 s** |
+| Create a sandbox | 1.0 to 1.1 s | 1.0 to 1.2 s |
+| Run a small Python script | 31 to 41 ms | 32 to 43 ms |
+| Write a 1 MB file | 6 to 8 ms | 6 to 8 ms |
+| Pause, with 512 MB of memory | 1.4 to 2.7 s | 1.4 to 2.9 s |
+| Copy a running sandbox | 4.9 to 8.3 s | 4.9 to 9.2 s |
+| API requests per second | 2400 to 4100 | 2600 to 4400 |
+| **Memory of an idle sandbox** that was promised 512 MB | **61 to 63 MB** | **68 to 69 MB** |
+| Memory of the server itself | 15 to 20 MB | 85 to 100 MB |
 
-These are medians of 30 rounds with real microVMs, on three cloud machines with 4 CPUs and 16 GB. The range shows the
-fastest and the slowest machine. The time is what a client on the same server waits, so add your network. Copying is
-slow because it copies the whole disk.
+Each number is the median of 30 rounds with real microVMs, and the range goes from the fastest to the slowest of seven
+cloud machines with 4 CPUs and 16 GB. The time is what a client on the same server waits, so add your network. Copying
+is slow because it copies the whole disk.
 
 Measure your own server with [`scripts/bench.py`](scripts/bench.py).
 

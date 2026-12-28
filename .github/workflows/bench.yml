@@ -2,8 +2,6 @@ name: Benchmark
 # Both versions on the same machine, one after the other. Start it by hand.
 on:
   workflow_dispatch:
-  push:
-    branches: [readme-numbers]
 permissions:
   contents: read
 jobs:
@@ -15,6 +13,9 @@ jobs:
       matrix:
         first: [rust, blood]
         run: [1, 2]
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -28,9 +29,13 @@ jobs:
           mkdir ../out
           cp target/release/bloodbox ../out/rust
           cp target/x86_64-unknown-linux-musl/release/bloodbox-agent ../out/rust-agent
-          curl -fsSL --retry 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          file="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
           cd ../blood
-          export PATH="$HOME/.blood/bin:$PATH"
+          PATH="$(dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)"):$PATH"
           blood pkg fetch
           blood build bloodbox.main -o ../out/blood
           blood build agent.main -o ../out/blood-agent
