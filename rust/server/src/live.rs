@@ -6,17 +6,16 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use bloodbox_agent::protocol::{
-    Command, MAX_READ_BYTES, PROXY_PORT, Process, Request, Response, Size, read_message,
-    write_message,
+    Command, MAX_READ_BYTES, PROXY_PORT, Process, Request, Response, Size,
 };
 use futures_util::stream::{once, unfold};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 use crate::orchestrator::{self, Orchestrator};
 use crate::sandboxes::{
-    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy, wrong_state,
+    Error, Sandboxes, invalid, random_hex, unexpected, with_proxy, wrong_state,
 };
 use crate::store::{Port, State};
 
@@ -261,12 +260,8 @@ impl<O: Orchestrator> Sandboxes<O> {
         id: &str,
         request: &Request,
     ) -> Result<Box<dyn orchestrator::Stream>, Error> {
-        let mut stream = self.connect(id).await?;
-        let asking = async {
-            write_message(&mut stream, request, &[]).await?;
-            read_message(&mut stream).await
-        };
-        match crate::sandboxes::answer(timeout(AGENT_GRACE, asking).await)? {
+        let (answer, stream) = self.ask_over(id, request, &[], Duration::ZERO).await?;
+        match answer {
             (Response::Started, _) => Ok(stream),
             _ => Err(unexpected()),
         }
