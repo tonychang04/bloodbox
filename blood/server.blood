@@ -2,8 +2,9 @@
 /// command only keeps one of them busy.
 namespace bloodbox
 
-/// Terminals, long commands and preview pages each need a worker for as long as they last.
-const WORKERS: u64 = 200
+/// Terminals, long commands and preview pages each need a worker for as long as they last. `parallel_for` runs
+/// at most 64 at once, so there are several groups.
+const GROUP: u64 = 60
 const REQUEST_TIMEOUT_MS: u64 = 30_000
 const SEND_TIMEOUT_MS: u64 = 60_000
 const CLEAN_UP_SECONDS: i64 = 15
@@ -41,7 +42,7 @@ fn send(mut socket: http.Socket, move response: http.Response, with_body: bool) 
     socket.write_all(tx, deadline) catch { _ => {} }
 }
 
-/// A connection that waits for a worker. Without a proxy, it's for this server itself.
+/// A connection that waits for a worker. With a proxy, it's from a sandbox.
 struct Job { fd: i32, proxy: Option<Proxy> }
 
 /// Some requests turn into a stream of bytes. The rest are ordinary HTTP.
@@ -49,7 +50,7 @@ fn serve_connection(move fd: std.os.Fd)
     needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
 {
     let rest = std.bytes.Bytes.new()
-    let .Some(head) = read_head(fd, mut rest, REQUEST_TIMEOUT_MS.to_i32()) else { std.sys.Net.close_quiet(move fd); return }
+    let .Some(head) = read_head(fd, mut rest, REQUEST_TIMEOUT_MS) else { std.sys.Net.close_quiet(move fd); return }
     if preview_token(head.get("host") ?? "", Settings.preview_domain()) is .Some(token) {
         serve_preview(fd, head, rest, token)
         std.sys.Net.close_quiet(move fd)
@@ -148,6 +149,7 @@ fn work(queue: std.sync.Channel<Job>)
         if job.proxy is .Some(proxy) {
             serve_outbound(fd, proxy)
             std.sys.Net.close_quiet(move fd)
+            Proxies.leave(proxy.id)
         } else { serve_connection(move fd) }
     }
 }
@@ -183,7 +185,13 @@ fn accept_proxies(queue: std.sync.Channel<Job>) needs { Proxies, std.sys.Net, st
             for i in 0..count {
                 if batch.items[i].revents == 0 { continue }
                 let raw = Proxies.accept(all[start * 16 + i].id)
-                if raw >= 0 { hand_over(std.os.from_raw(raw), .Some(all[start * 16 + i].clone()), queue) }
+                if raw < 0 { continue }
+                let fd = std.os.from_raw(raw)
+                if Proxies.enter(all[start * 16 + i].id) { hand_over(move fd, .Some(all[start * 16 + i].clone()), queue) }
+                else {
+                    let _ = send_all(fd, std.bytes.of_str(plain_answer("503 Service Unavailable", "bloodbox: this sandbox has too many connections open")))
+                    std.sys.Net.close_quiet(move fd)
+                }
             }
         }
     }
@@ -208,12 +216,27 @@ pub fn serve(listener: std.os.Fd)
 {
     let queue: std.sync.Channel<Job> = std.sync.Channel.new(256)
     defer close_queue(move queue)
+    // Sandboxes have their own workers. Whatever they do, the API still answers.
+    let outbound: std.sync.Channel<Job> = std.sync.Channel.new(256)
+    defer close_queue(move outbound)
     // `parallel_for` can give one worker several numbers in a row, so these need tasks of their own.
     scope {
         let accepting = fork { accept_all(listener, queue) }
-        let proxying = fork { accept_proxies(queue) }
+        let proxying = fork { accept_proxies(outbound) }
         let cleaning = fork { clean_up_forever() }
-        std.tasks.parallel_for(WORKERS) { _ => work(queue) }
+        let first = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
+        let second = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
+        let third = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
+        let fourth = fork { std.tasks.parallel_for(GROUP) { _ => work(queue) } }
+        let fifth = fork { std.tasks.parallel_for(GROUP) { _ => work(outbound) } }
+        let sixth = fork { std.tasks.parallel_for(GROUP) { _ => work(outbound) } }
+        std.tasks.parallel_for(GROUP) { _ => work(outbound) }
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+        std.tasks.Task.join_ok(move fourth)
+        std.tasks.Task.join_ok(move fifth)
+        std.tasks.Task.join_ok(move sixth)
         std.tasks.Task.join_ok(move accepting)
         std.tasks.Task.join_ok(move proxying)
         std.tasks.Task.join_ok(move cleaning)

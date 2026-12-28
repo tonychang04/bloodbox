@@ -174,6 +174,7 @@ fn relay_encrypted(program: std.os.Fd, ip: std.sys.Ipv4Addr, host: str, request:
             let more = std.bytes.Bytes.new()
             if (std.sys.Net.recv_upto(program, mut more, 65536) ?? 0) == 0 { return }
             tunnel.write_all(more) catch { _ => return }
+            slow_down(id, more.len())
         }
         let shown = std.bytes.Bytes.new()
         match try tunnel.read_stdout_within(mut shown, 20_000_000) {

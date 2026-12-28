@@ -78,8 +78,10 @@ same agent tests, and the same tests with real microVMs.
 
 - Requests with secrets go through `openssl`, and the command line uses `curl`, because Blood's own TLS isn't
   audited yet. `bloodbox shell` only works over an SSH tunnel.
-- The Docker backend needs Docker on Linux itself, not Docker Desktop.
-- It answers up to 200 connections at once.
+- The Docker backend needs Docker on Linux itself, not Docker Desktop. Delete Docker sandboxes before you switch
+  versions, because each version only finds its own containers.
+- It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
+  internet access can have 32 connections open, and all of them together 180.
 
 To run it, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer, set
 `BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch && blood run`.

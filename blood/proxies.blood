@@ -6,8 +6,10 @@ namespace bloodbox
 const BYTES_PER_SECOND: u64 = 52_428_800
 /// Unused time adds up to one second, so short bursts are fast.
 const BURST_NS: u64 = 1_000_000_000
+/// Each one keeps a worker busy, and other sandboxes need some too.
+const MAX_PROXY_CONNECTIONS: u64 = 32
 
-pub struct Proxy { pub id: str, pub listener: i32, pub allow_hosts: Vec<str>, pub secrets: Vec<Secret>, priv paid_until: u64 = 0 }
+pub struct Proxy { pub id: str, pub listener: i32, pub allow_hosts: Vec<str>, pub secrets: Vec<Secret>, priv paid_until: u64 = 0, priv busy: u64 = 0 }
 
 pub shareable service Proxies {
     /// Does nothing if the sandbox has no rules.
@@ -15,6 +17,9 @@ pub shareable service Proxies {
     fn close(id: str)
     /// Takes one waiting connection. Returns -1 if there is none, or if the proxy was closed just now.
     fn accept(id: str) -> i32
+    /// Returns false if the sandbox already has too many connections.
+    fn enter(id: str) -> bool
+    fn leave(id: str)
     fn all() -> Vec<Proxy>
     fn is_open(id: str) -> bool
     /// Counts bytes that a sandbox moved, and returns how many nanoseconds to wait before the next ones.
@@ -53,6 +58,22 @@ pub layer Proxies.Live: Proxies needs { std.os.Libc, std.sys.Net, std.sys.Clock 
                 }
             }
             accepted
+        })
+    }
+
+    fn enter(id: str) -> bool {
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            let entered = false
+            for i in 0..all.len() {
+                if all[i].id == id && all[i].busy < MAX_PROXY_CONNECTIONS { all[i].busy = all[i].busy + 1; entered = true }
+            }
+            entered
+        })
+    }
+
+    fn leave(id: str) {
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            for i in 0..all.len() { if all[i].id == id && all[i].busy > 0 { all[i].busy = all[i].busy - 1 } }
         })
     }
 

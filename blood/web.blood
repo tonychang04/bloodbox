@@ -4,6 +4,7 @@
 /// JavaScript.
 namespace bloodbox
 
+const MAX_SHOWN: u64 = 262_144
 const COOKIE: str = "bloodbox_session"
 const SESSION_SECONDS: u64 = 43_200
 const MAX_SESSIONS: u64 = 100
@@ -223,6 +224,12 @@ fn terminal_page(found: Sandbox) -> str {
 
 /// The newest output matters most, so this reads on until there is no more. A program could print faster than
 /// this reads, so it stops at some point.
+/// The end of a long output matters most.
+fn newest(output: str) -> str {
+    if output.len() <= MAX_SHOWN { return output.clone() }
+    output[output.floor_char_boundary(output.len() - MAX_SHOWN)..].clone()
+}
+
 fn program_page(id: str, program: u32) -> str needs { Records, Vm } fails { Problem, RecordError, VmError } {
     let found = get_sandbox(id)?
     let shown = read_program(id, program, 0, 0)?
@@ -233,7 +240,9 @@ fn program_page(id: str, program: u32) -> str needs { Records, Vm } fails { Prob
         state = more.running
         code = more.exit_code
         if more.output.is_empty() { break }
+        let all = "${shown.output}${more.output}"
         shown = more
+        shown.output = newest(all)
     }
     let output = if shown.output.is_empty() { "<p class=\"small\">No output yet.</p>" } else { "<pre>${esc(shown.output)}</pre>" }
     let stop = if state { "<form method=\"post\" action=\"/app/sandboxes/$id/processes/$program/stop\"><button class=\"danger\">Stop</button></form>" } else { "" }

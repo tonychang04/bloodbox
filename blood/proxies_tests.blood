@@ -91,3 +91,20 @@ test "a head that programs could read differently is refused" {
     head.remove_hop_by_hop()
     assert head.to_text() == "GET / HTTP/1.1\r\nKeep: 2\r\n\r\n"
 }
+
+test "links leave workers for the API" {
+    provide { LinkUse.Memory } {
+        for _ in 0..64 { assert LinkUse.enter("a") }
+        assert !LinkUse.enter("a")
+        for _ in 0..56 { assert LinkUse.enter("b") }
+        assert !LinkUse.enter("c")
+        LinkUse.leave("a")
+        assert LinkUse.enter("c")
+    }
+}
+
+test "the end of a long output is shown" {
+    assert newest("short") == "short"
+    let long = "é".repeat(200_000)
+    assert newest(long).len() <= MAX_SHOWN + 1
+}

@@ -19,6 +19,10 @@ fn prepare_docker(agent_path: str, sockets: str) -> str needs { std.sys.Process,
     if known.is_err() {
         let _ = docker(["network", "create", "--opt", "com.docker.network.bridge.enable_icc=false", "bloodbox"])?
     }
+    // Linux allows 107 bytes for the path of a socket.
+    if sockets.len() + "/0123456789abcdef0123456789abcdef/agent.sock".len() > 107 {
+        fail VmError { reason: "$sockets is too long for sockets. Put the database in a folder with a shorter path" }
+    }
     let made = std.sys.Fs.exists(sockets) ?? false
     if !made { std.sys.Fs.create_dir_mode(sockets, 0o700) catch { e => fail io_failed("socket folder", e) } }
     agent

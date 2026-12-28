@@ -999,6 +999,9 @@ async fn start_process<O: Orchestrator>(
     Ok(Redirect::to(&path))
 }
 
+/// The end of a long output matters most.
+const MAX_SHOWN: usize = 262_144;
+
 type ProcessPath = Result<Path<(String, u32)>, PathRejection>;
 
 async fn process<O: Orchestrator>(
@@ -1017,7 +1020,10 @@ async fn process<O: Orchestrator>(
             shown.process = more.process;
             break;
         }
+        let output = shown.output + &more.output;
         shown = more;
+        let start = output.floor_char_boundary(output.len().saturating_sub(MAX_SHOWN));
+        output[start..].clone_into(&mut shown.output);
     }
     let body = html! {
         p { a href={ "/app/sandboxes/" (id) } { "← " (display_name(&found)) } }

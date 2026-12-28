@@ -1,7 +1,8 @@
 use std::error::Error;
-use std::fs::{File, TryLockError};
+use std::fs::{self, File, Permissions, TryLockError};
 use std::future::IntoFuture;
 use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -62,6 +63,9 @@ async fn start() -> Result<(), Box<dyn Error>> {
     // Another copy could use another port, so the database and the VMs need their own locks.
     // They use the real path, because a link could lead to the same database.
     config.db_path = real_path(&config.db_path)
+        .map_err(|error| format!("{}: {error}", config.db_path.display()))?;
+    // It has the secrets of sandboxes.
+    fs::set_permissions(&config.db_path, Permissions::from_mode(0o600))
         .map_err(|error| format!("{}: {error}", config.db_path.display()))?;
     let _database = lock(&with_suffix(&config.db_path, ".lock"))?;
     match config.backend.as_str() {

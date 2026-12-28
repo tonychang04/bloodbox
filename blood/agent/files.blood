@@ -36,6 +36,8 @@ fn write_file(path: str, body: [u8]) -> bloodbox.AgentAnswer needs { std.sys.Fs,
         let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, mode)?
         defer std.sys.Fs.close_quiet(move file)
         std.sys.Fs.write_all(file, body)?
+        // Creating it leaves out what the umask forbids.
+        if existing.is_some() { std.sys.set_file_mode(file, mode)? }
         std.sys.Fs.rename(temporary, real)?
     }
     if written is .Err(e) {

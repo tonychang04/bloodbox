@@ -85,7 +85,7 @@ fn serve(fd: std.os.Fd, runners: std.sync.Channel<NewProgram>)
 {
     let result = try {
         let request = read_request(fd)?
-        let body = bloodbox.raw_exact_or_fail(fd, MAX_FILE)?
+        let body = bloodbox.raw_exact_or_fail(fd, MAX_FILE, request_deadline())?
         match request.kind {
             "terminal" => { run_terminal(fd, request)?; return },
             "connect" => {
@@ -113,8 +113,10 @@ fn serve(fd: std.os.Fd, runners: std.sync.Channel<NewProgram>)
     send_answer(fd, result)
 }
 
-fn read_request(fd: std.os.Fd) -> bloodbox.AgentRequest needs { std.sys.Net, std.os.Libc } fails { Failure, bloodbox.Problem } {
-    let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST)?
+fn request_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 60_000 * NS_PER_MS }
+
+fn read_request(fd: std.os.Fd) -> bloodbox.AgentRequest needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Failure, bloodbox.Problem } {
+    let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, request_deadline())?
     std.json.decode<bloodbox.AgentRequest>(std.text.from_utf8_lossy(json)) catch { _ => fail invalid("the agent doesn't understand this request") }
 }
 
@@ -217,17 +219,28 @@ fn set_up(setup: Setup) needs { Vsock, std.sys.Process } fails { bloodbox.VmErro
 }
 
 /// Only the server may change the clock and the address, not programs in the sandbox.
-fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let listener = vsock_listen(SETUP_PORT) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
+    let failures: u64 = 0
     loop {
         let from = vsock_address(0, 0)
         let length = AddressLength { bytes: 16 }
-        let raw = Vsock.accept(listener, mut from, mut length) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
+        // Without this helper, the sandbox could never be restored again, so it goes on after a problem.
+        let raw = Vsock.accept(listener, mut from, mut length) catch {
+            std.os.Errno { code } => {
+                failures += 1
+                if failures > 600 { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 }
+                std.sys.Clock.sleep(std.time.millis(100))
+                continue
+            },
+        }
+        failures = 0
         let fd = std.os.from_raw(raw)
         if from.cid == HOST_CID {
             let reply = try {
-                let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST)?
-                let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE)?
+                let deadline = std.sys.Clock.now() + 10_000 * NS_PER_MS
+                let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, deadline)?
+                let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE, deadline)?
                 set_up(std.json.decode<Setup>(std.text.from_utf8_lossy(json))?)?
                 answer("written", [])
             } catch {
@@ -240,32 +253,54 @@ fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Process, std.sys
     }
 }
 
-/// A connection that waits for a worker. It's from the server, or from a program that uses the proxy.
-@derive(Copy)
-struct Job { fd: i32, to_proxy: bool }
-
-fn accept_all(listener: i32, to_proxy: bool, queue: std.sync.Channel<Job>) needs { Vsock, std.sys.Clock } {
+fn accept_all(listener: i32, queue: std.sync.Channel<i32>) needs { Vsock, std.sys.Clock, std.os.Libc } {
+    keep_from_programs(listener)
     loop {
         let from = vsock_address(0, 0)
         let length = AddressLength { bytes: 16 }
         match try Vsock.accept(listener, mut from, mut length) {
-            .Ok(fd) => if queue.send(Job { fd, to_proxy }).is_err() { return },
+            .Ok(fd) => { keep_from_programs(fd); if queue.send(fd).is_err() { return } },
             .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
         }
     }
 }
 
+/// Otherwise, a program that keeps running would keep every connection open that existed when it started.
+fn keep_from_programs(fd: i32) needs { std.os.Libc } { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0 }
+
 /// Connects a program to the server's proxy.
 fn bridge(program: std.os.Fd) needs { Vsock, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let raw = Vsock.socket(AF_VSOCK, 1, 0) catch { _ => return }
+    keep_from_programs(raw)
     let proxy = std.os.from_raw(raw)
     if (try Vsock.connect(raw, vsock_address(HOST_CID, bloodbox.PROXY_VSOCK_PORT), 16)).is_ok() { bloodbox.relay(program, proxy, { => false }, { _ => {} }) }
     std.sys.Net.close_quiet(move proxy)
 }
 
+fn answer_all(queue: std.sync.Channel<i32>, runners: std.sync.Channel<NewProgram>)
+    needs { Start, System, Programs, Bridge, pty.PtySys, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc }
+{
+    while (try queue.recv()).ok() is .Some(raw) {
+        let fd = std.os.from_raw(raw)
+        serve(fd, runners)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn bridge_all(queue: std.sync.Channel<i32>) needs { Vsock, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    while (try queue.recv()).ok() is .Some(raw) {
+        let fd = std.os.from_raw(raw)
+        bridge(fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
 fn serve_forever(listener: i32) needs { Start, System, Vsock, pty.PtySys, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let queue: std.sync.Channel<Job> = std.sync.Channel.new(256)
+    let queue: std.sync.Channel<i32> = std.sync.Channel.new(256)
     defer std.sync.Channel.release(move queue)
+    // Programs in the sandbox have their own workers, so they can't keep the server out.
+    let to_proxy: std.sync.Channel<i32> = std.sync.Channel.new(256)
+    defer std.sync.Channel.release(move to_proxy)
     let runners: std.sync.Channel<NewProgram> = std.sync.Channel.new(64)
     defer std.sync.Channel.release(move runners)
     let bridges: std.sync.Channel<i32> = std.sync.Channel.new(1)
@@ -274,16 +309,14 @@ fn serve_forever(listener: i32) needs { Start, System, Vsock, pty.PtySys, std.ta
     defer std.sync.Sink.release(move sink)
     provide { Programs.Live, Bridge.Live(sink) } {
         scope {
-            let accepting = fork { accept_all(listener, false, queue) }
-            let bridging = fork { if (try bridges.recv()).ok() is .Some(open) { accept_all(open, true, queue) } }
+            let accepting = fork { accept_all(listener, queue) }
+            let bridging = fork { if (try bridges.recv()).ok() is .Some(open) { accept_all(open, to_proxy) } }
             let running = fork { std.tasks.parallel_for(MAX_PROGRAMS) { _ => while (try runners.recv()).ok() is .Some(new) { run_program(new) } } }
-            std.tasks.parallel_for(WORKERS) { _ =>
-                while (try queue.recv()).ok() is .Some(job) {
-                    let fd = std.os.from_raw(job.fd)
-                    if job.to_proxy { bridge(fd) } else { serve(fd, runners) }
-                    std.sys.Net.close_quiet(move fd)
-                }
-            }
+            let bridges_open = fork { std.tasks.parallel_for(WORKERS) { _ => bridge_all(to_proxy) } }
+            let answering = fork { std.tasks.parallel_for(WORKERS) { _ => answer_all(queue, runners) } }
+            std.tasks.parallel_for(WORKERS) { _ => answer_all(queue, runners) }
+            std.tasks.Task.join_ok(move bridges_open)
+            std.tasks.Task.join_ok(move answering)
             std.tasks.Task.join_ok(move accepting)
             std.tasks.Task.join_ok(move bridging)
             std.tasks.Task.join_ok(move running)

@@ -6,7 +6,8 @@
 namespace agent
 
 /// Each connection keeps one worker until it ends.
-const WORKERS: u64 = 128
+/// `parallel_for` runs at most 64 at once.
+const WORKERS: u64 = 64
 /// How many background programs can run at once. As many finished ones are remembered.
 const MAX_PROGRAMS: u64 = 32
 /// How much of stdout and of stderr is kept.

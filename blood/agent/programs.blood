@@ -165,7 +165,8 @@ fn start_program(request: bloodbox.AgentRequest, runners: std.sync.Channel<NewPr
         if Programs.problem(id) is .Some(problem) { fail problem }
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    program_answer(Programs.find(id)?)
+    // A short program may have ended by now, but this answer is about its start.
+    program_answer(bloodbox.Program { running: true, exit_code: .None, ..Programs.find(id)? })
 }
 
 /// Reads output from `offset` on. If there is none yet, waits for it.

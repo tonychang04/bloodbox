@@ -3,7 +3,7 @@
 namespace bloodbox
 
 const MAX_HEAD: u64 = 32_768
-const CONNECT_MS: i32 = 10_000
+const CONNECT_MS: u64 = 10_000
 /// Without anything to read for this long, a connection is given up.
 const IDLE_MS: u64 = 1_800_000
 
@@ -88,10 +88,17 @@ fn has_whole_head(rx: std.bytes.Bytes) -> bool {
     false
 }
 
-/// Reads until the end of the head. What comes after it stays in `rest`.
-fn read_head(fd: std.os.Fd, mut rest: std.bytes.Bytes, wait_ms: i32) -> Option<Head> needs { std.sys.Net, std.os.Libc } {
+fn ms_left(deadline: u64) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { std.num.min((deadline - now) / 1_000_000 + 1, 2_000_000_000).to_i32() }
+}
+
+/// Reads until the end of the head. What comes after it stays in `rest`. The time is for the whole head, so
+/// sending it one byte at a time doesn't help.
+fn read_head(fd: std.os.Fd, mut rest: std.bytes.Bytes, wait_ms: u64) -> Option<Head> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
     while !has_whole_head(rest) {
-        if rest.len() > MAX_HEAD || !wait_readable(fd, wait_ms) { return .None }
+        if rest.len() > MAX_HEAD || !wait_readable(fd, ms_left(deadline)) { return .None }
         if (std.sys.Net.recv_upto(fd, mut rest, 16384) ?? 0) == 0 { return .None }
     }
     split_head(mut rest)

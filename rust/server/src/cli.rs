@@ -197,18 +197,27 @@ struct Client {
     key: String,
 }
 
+/// Looks at the whole host, because `http://localhost:80@example.com` leads to example.com.
+fn is_local(url: &str) -> bool {
+    let authority = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        let port = authority.strip_prefix(host);
+        port.is_some_and(|port| {
+            let digits = port.strip_prefix(':').unwrap_or_default();
+            port.is_empty() || digits.parse::<u16>().is_ok()
+        })
+    })
+}
+
 impl Client {
     fn from_env() -> Result<Self> {
         let url = env::var("BLOODBOX_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
         let key = env::var("BLOODBOX_API_KEY")
             .map_err(|_| "set BLOODBOX_API_KEY to your server's key")?;
-        let is_local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|local| {
-                let rest = url.strip_prefix(local);
-                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-            });
-        if !url.starts_with("https://") && !is_local {
+        if !url.starts_with("https://") && !is_local(&url) {
             return Err(
                 "BLOODBOX_URL must start with https://, or your key could be read on the way"
                     .into(),
@@ -575,6 +584,26 @@ fn quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_only_goes_to_this_machine_without_https() {
+        for url in [
+            "http://127.0.0.1",
+            "http://localhost:8080/",
+            "http://[::1]:8080",
+        ] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "http://localhost:8080@example.com",
+            "http://localhost:@example.com/",
+            "http://localhost.example.com",
+            "http://127.0.0.1?@example.com",
+            "http://example.com",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
 
     #[test]
     fn sandbox_paths_are_recognized_and_encoded() {

@@ -448,18 +448,23 @@ impl Firecracker {
 
     async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
         self.set_running(id, false).await?;
-        if let Err(error) = self.write_memory(id, part).await {
+        // The VM is only frozen, so if anything here fails, it goes on and nothing is lost.
+        if let Err(error) = self.move_into(id, part).await {
             self.unfreeze(id).await?;
             return Err(error);
         }
-        // Everything slow comes before the VM ends. The disk goes last, because it makes the save complete.
         self.dig_holes(part).await;
         self.end_process(id).await?;
+        self.finish_save(part, id)
+    }
+
+    /// The disk goes last, because it makes the save complete.
+    async fn move_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
+        self.write_memory(id, part).await?;
         // What an earlier resume left. It has no disk, so it can't be used anymore.
         self.delete_saved(id).await?;
         fs::rename(self.vms.join(id).join(DISK), part.join(DISK))
-            .map_err(|error| failed("disk", &error))?;
-        self.finish_save(part, id)
+            .map_err(|error| failed("disk", &error))
     }
 
     async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {

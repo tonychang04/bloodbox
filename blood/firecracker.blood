@@ -7,6 +7,7 @@
 /// the same as in the Rust version, so both can use the same data folder, one after the other.
 namespace bloodbox
 
+const MAX_CONSOLE: u64 = 1_048_576
 const DISK: str = "disk.ext4"
 /// A disk that is still being copied.
 const COPY: str = "copy.ext4"
@@ -267,6 +268,15 @@ fn end_process(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id
     forget_process(vms, id)
 }
 
+/// Something that became root in the VM could print until the server's disk is full. Firecracker always adds to
+/// the end, so it goes on in the empty file.
+fn limit_console(folder: str) needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat("$folder/console") catch { _ => return }
+    if found.len <= MAX_CONSOLE { return }
+    let file = std.sys.Fs.open("$folder/console", .Truncate) catch { _ => return }
+    std.sys.Fs.close_quiet(move file)
+}
+
 fn last_line(folder: str) -> str needs { std.sys.Fs } {
     let text = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/console") ?? [])
     let found = "no output"
@@ -282,13 +292,14 @@ fn wait_readable(fd: std.os.Fd, wait_ms: i32) -> bool needs { std.os.Libc } {
 
 /// Connects to a vsock port in the VM. Firecracker answers with "OK <port>" and a line break. This reads one
 /// byte at a time, because everything after the line belongs to the agent.
-fn connect_vm(folder: str, port: u32) -> std.os.Fd needs { std.os.Libc, std.sys.Net } fails { VmError } {
+fn connect_vm(folder: str, port: u32) -> std.os.Fd needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError } {
     let fd = connect_unix("$folder/agent.sock")?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, std.bytes.of_str("CONNECT $port\n")) catch { _ => fail VmError { reason: "agent: no connection" } }
     let line = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2000 * NS_PER_MS
     while line.len() < 32 {
-        if !wait_readable(fd, 2000) { fail VmError { reason: "agent: no answer" } }
+        if !wait_readable(fd, ms_left(deadline)) { fail VmError { reason: "agent: no answer" } }
         let count = std.sys.Net.recv_upto(fd, mut line, 1) catch { _ => fail VmError { reason: "agent: no connection" } }
         if count == 0 { fail VmError { reason: "agent: no connection" } }
         if line.view_of()[line.len() - 1] == '\n' { break }
@@ -297,7 +308,7 @@ fn connect_vm(folder: str, port: u32) -> std.os.Fd needs { std.os.Libc, std.sys.
     fd
 }
 
-fn can_connect(folder: str, port: u32) -> bool needs { std.os.Libc, std.sys.Net } {
+fn can_connect(folder: str, port: u32) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     match move (try connect_vm(folder, port)) {
         .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
         .Err(_) => false,
@@ -379,7 +390,7 @@ fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str
 }
 
 /// Without the helper in the VM, a save could never be used. Images from an older version don't have it.
-fn check_setup(folder: str) needs { std.os.Libc, std.sys.Net } fails { VmError } {
+fn check_setup(folder: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError } {
     if !can_connect(folder, SETUP_PORT) { fail VmError { reason: "this sandbox's image is too old for this. Build the image again." } }
 }
 
@@ -392,19 +403,22 @@ fn unfreeze(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folde
     fail VmError { reason: "the VM could not go on after saving" }
 }
 
-/// Everything slow comes before the VM ends. The disk goes last, because it makes the save complete.
+/// The disk moves while the VM is only frozen, so if anything fails, the VM goes on and nothing is lost. The
+/// disk goes last, because it makes the save complete.
 fn pause_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str, part: str)
     needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
 {
     let folder = "$data/vms/$id"
     set_running(folder, false)?
-    let written = try write_memory(folder, part)
+    let written: Result<(), VmError> = try {
+        write_memory(folder, part)?
+        // What an earlier resume left. It has no disk, so it can't be used anymore.
+        remove_folder("$data/saved/$id")?
+        rename("$folder/$DISK", "$part/$DISK")?
+    }
     if move written is .Err(e) { unfreeze(vms, folder, id)?; fail e }
     dig_holes(part)
     end_process(vms, id)
-    // What an earlier resume left. It has no disk, so it can't be used anymore.
-    remove_folder("$data/saved/$id")?
-    rename("$folder/$DISK", "$part/$DISK")?
     rename(part, "$data/saved/$id")?
 }
 
@@ -485,6 +499,8 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
 
     fn list() -> Vec<str> {
         let ids = std.sync.Shared.with_mutex(vms, { mut all => all.keys() })
+        // The clean-up asks for this list every few seconds.
+        for id in ids { limit_console("$data/vms/$id") }
         [id.clone() for id in ids if is_alive(vms, id)]
     }
 
@@ -520,7 +536,7 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
         let ran = try run_restored(running, spec, slot)
         if move ran is .Err(e) {
             // It ran, so its disk may have changed. Save it again as it is now.
-            let again = try save_and_end(vms, data, spec.id)
+            let again = std.sync.Shared.with_mutex(saving, { mut _held => try save_and_end(vms, data, spec.id) })
             if move again is .Err(problem) {
                 end_process(vms, spec.id)
                 remove_folder(saved)?

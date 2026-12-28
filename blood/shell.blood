@@ -17,9 +17,12 @@ fn run_shell(c: Client, id: str) -> u8
     }
     let address = c.url[7..].clone()
     let host = address.split("/").get_cloned(0) ?? ""
-    let pieces = host.split(":")
-    let port = if host.starts_with("[") || pieces.len() < 2 { 80u16 } else { parse_number(pieces[pieces.len() - 1])?.to_u16() }
-    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail stop_with("could not reach ${c.url}") }
+    let is_v6 = host.starts_with("[")
+    let after_name = if is_v6 { host.split("]").get_cloned(1) ?? "" } else { host.clone() }
+    let pieces = after_name.split(":")
+    let port = if pieces.len() < 2 { 80u16 } else { parse_number(pieces[1])?.to_u16() }
+    let target = if is_v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    let socket = std.sys.Net.connect(target, .None) catch { _ => fail stop_with("could not reach ${c.url}") }
     defer std.sys.Net.close_quiet(move socket)
     let (input, output) = (std.os.from_raw(0), std.os.from_raw(1))
     let reason = shell_session(c, id, host, socket, input, output)

@@ -45,13 +45,24 @@ fn client() -> Client needs { std.sys.Env } fails { CliError } {
     let url = std.sys.Env.var("BLOODBOX_URL") ?? "http://127.0.0.1:8080"
     let key = std.sys.Env.var("BLOODBOX_API_KEY") ?? fail stop_with("set BLOODBOX_API_KEY to your server's key")
     if !valid_api_key(key) || url.contains("\n") || url.contains("\"") { fail stop_with("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid") }
-    let local = false
-    for start in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
-        if url == start || url.starts_with("$start:") || url.starts_with("$start/") { local = true }
-    }
-    if !url.starts_with("https://") && !local { fail stop_with("BLOODBOX_URL must start with https://, or your key could be read on the way") }
+    if !url.starts_with("https://") && !is_local(url) { fail stop_with("BLOODBOX_URL must start with https://, or your key could be read on the way") }
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
     Client { url, key }
+}
+
+/// Looks at the whole host, because `http://localhost:80@example.com` leads to example.com.
+fn is_local(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let after = url[7..].clone()
+    let authority = after.split("/").get_cloned(0) ?? ""
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if authority == host { return true }
+        if authority.starts_with("$host:") {
+            let port: Option<u64> = try std.num.parse_u64(authority[host.len() + 1..])
+            return port.is_some()
+        }
+    }
+    false
 }
 
 /// Percent-encodes everything that isn't always safe in a URL.

@@ -7,6 +7,8 @@ namespace bloodbox
 
 /// Each link can be used by this many connections at once, so one visitor can't use up the server.
 const MAX_LINK_CONNECTIONS: u64 = 64
+/// All links together. The other half of the workers is always left for the API and the control panel.
+const MAX_PREVIEW_CONNECTIONS: u64 = 120
 
 /// Counts how many connections each link has.
 pub shareable service LinkUse {
@@ -21,7 +23,9 @@ pub layer LinkUse.Memory: LinkUse {
     fn enter(token: str) -> bool {
         std.sync.Shared.with_mutex(counts, { mut all =>
             let count = all.get_cloned(token) ?? 0
-            if count >= MAX_LINK_CONNECTIONS { false } else { all.insert(token.clone(), count + 1); true }
+            let total: u64 = 0
+            for (_, each) in all.entries() { total += each }
+            if count >= MAX_LINK_CONNECTIONS || total >= MAX_PREVIEW_CONNECTIONS { false } else { all.insert(token.clone(), count + 1); true }
         })
     }
     fn leave(token: str) {
@@ -62,15 +66,16 @@ fn connect_port(id: str, port: u16) -> std.os.Fd
 }
 
 /// Sends a request after which the connection carries something else.
-fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.Net, std.os.Libc } fails { Problem, VmError } {
+fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, VmError } {
     let fd = Vm.connect(id)?
     errdefer std.sys.Net.close_quiet(move fd)
     let tx = std.bytes.Bytes.new()
     put_frame(mut tx, std.bytes.of_str(std.json.encode(request)))
     put_frame(mut tx, [])
     if !send_all(fd, tx) { fail backend("the sandbox stopped listening") }
-    let json = raw_frame(fd)?
-    let _ = raw_frame(fd)?
+    let deadline = std.sys.Clock.now() + CONNECT_MS * NS_PER_MS
+    let json = raw_exact_or_fail(fd, MAX_REPLY_JSON, deadline)?
+    let _ = raw_exact_or_fail(fd, MAX_REPLY_JSON, deadline)?
     let reply = std.json.decode<AgentReply>(std.text.from_utf8_lossy(json)) catch { _ => fail backend("the sandbox sent an unexpected answer") }
     if reply.kind == "error" {
         if reply.error_kind == "invalid" { fail invalid("invalid_request", reply.message) }
@@ -79,26 +84,18 @@ fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.
     fd
 }
 
-/// Reads exactly one frame, because what follows belongs to someone else.
-fn raw_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
-    let head = raw_exact(fd, 4)?
-    let length = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
-    if length > MAX_REPLY_JSON { fail backend("the sandbox sent an unexpected answer") }
-    raw_exact(fd, length)?
-}
-
-/// Reads one frame of at most `most` bytes. Waits as long as it takes for it to start.
-fn raw_exact_or_fail(fd: std.os.Fd, most: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
-    let head = raw_exact(fd, 4)?
+/// Reads exactly one frame of at most `most` bytes, because what follows belongs to someone else.
+fn raw_exact_or_fail(fd: std.os.Fd, most: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let head = raw_exact(fd, 4, deadline)?
     let length = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
     if length > most { fail invalid("invalid_request", "message is too large") }
-    raw_exact(fd, length)?
+    raw_exact(fd, length, deadline)?
 }
 
-fn raw_exact(fd: std.os.Fd, size: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
+fn raw_exact(fd: std.os.Fd, size: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < size {
-        if !wait_readable(fd, CONNECT_MS) { fail backend("the sandbox did not answer in time") }
+        if !wait_readable(fd, ms_left(deadline)) { fail backend("the sandbox did not answer in time") }
         let count = std.sys.Net.recv_upto(fd, mut bytes, std.num.min(size - bytes.len(), 65536)) catch { _ => fail backend("the sandbox did not answer") }
         if count == 0 { fail backend("the sandbox did not answer") }
     }

@@ -136,7 +136,10 @@ pub fn main() -> u8 {
             // Another copy could use another port, so the database and the VMs need their own locks. They use the
             // real path, because a link could lead to the same database.
             let made = std.sys.Fs.open(config.db_path, .ReadWriteCreate)?
+            // It has the secrets of sandboxes.
+            let private = try std.sys.set_file_mode(made, 0o600)
             std.sys.Fs.close_quiet(move made)
+            private?
             let db_path = std.sys.Fs.resolve(config.db_path)?
             let database = lock_file("$db_path.lock")?
             defer std.sys.Fs.close_quiet(move database)
@@ -149,7 +152,7 @@ pub fn main() -> u8 {
                     },
                     "docker" => {
                         std.sys.Stdio.eprintln("bloodbox: Docker sandboxes can reach this machine's network, including cloud metadata. Don't run code you don't trust.")
-                        provide { Vm.Docker(config.agent_path, "$db_path.sockets", "bloodbox=$db_path") } { run(listener, config)? }
+                        provide { Vm.Docker(config.agent_path, "$db_path.sockets", "bloodbox-blood=$db_path") } { run(listener, config)? }
                     },
                     "fake" => provide { Vm.Fake } { run(listener, config)? },
                     other => return fatal("BLOODBOX_BACKEND: \"$other\" isn't firecracker, docker or fake"),
