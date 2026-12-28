@@ -140,3 +140,18 @@ test "only known addresses are accepted" {
     assert !is_same_site("", "")
     assert session_tokens("a=b; bloodbox_session=x; bloodbox_session=y") == ["x", "y"]
 }
+
+test "a lost answer is explained" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let id = made()?
+        let saves = Records.saves(id)
+        assert why_lost(id, saves, "the connection was closed")?.code == "backend_failed"
+        save_copy(id, "copy")?
+        assert why_lost(id, saves, "the connection was closed")?.code == "interrupted"
+        let _ = pause_sandbox(id)?
+        assert why_lost(id, saves, "the connection was closed")?.code == "paused"
+        delete_sandbox(id)?
+        assert why_lost(id, saves, "the connection was closed")?.code == "not_found"
+        assert Records.saves(id) == 0
+    }
+}

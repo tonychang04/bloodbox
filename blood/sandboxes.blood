@@ -384,6 +384,7 @@ pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } f
     let room = Records.begin_pause(id, Settings.limits())?
     if room is .WrongState { fail state_problem(get_sandbox(id)?) }
     no_room(room, Settings.limits())?
+    Records.note_save(id)
     try { Vm.pause(id)? } catch {
         VmError { reason } => {
             // It may still be running, for example because the disk is full.
@@ -430,7 +431,8 @@ pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
     get_sandbox(id)?
 }
 
-fn save_copy(id: str, saved_as: str) needs { Vm } fails { Problem } {
+fn save_copy(id: str, saved_as: str) needs { Records, Vm } fails { Problem } {
+    Records.note_save(id)
     Vm.snapshot(id, saved_as) catch { VmError { reason } => fail backend("could not save: $reason") }
 }
 
@@ -639,9 +641,18 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
     }
 }
 
+/// Why a request got no answer. `saves` is from before it was sent.
+fn why_lost(id: str, saves: u64, reason: str) -> Problem needs { Records } fails { RecordError } {
+    let .Some(found) = Records.find(id)? else { return missing("sandbox not found") }
+    if found.state != "running" { return state_problem(found) }
+    if Records.saves(id) == saves { return backend(reason) }
+    conflict("interrupted", "sandbox $id was saved just now, so the answer was lost. What you asked for may still have happened")
+}
+
 fn ask(id: str, request: AgentRequest, body: [u8], extra_ms: u64) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {
     let _ = running_sandbox(id)?
-    let answer = Vm.ask(id, request, body, extra_ms + AGENT_GRACE_MS)?
+    let saves = Records.saves(id)
+    let answer = Vm.ask(id, request, body, extra_ms + AGENT_GRACE_MS) catch { VmError { reason } => fail why_lost(id, saves, reason)? }
     if answer.reply.kind == "error" {
         match answer.reply.error_kind {
             "not_found" => fail missing(answer.reply.message),
