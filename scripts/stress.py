@@ -70,6 +70,10 @@ class Server:
         if INSTALLED:
             subprocess.run(["systemctl", "start", "bloodbox"], check=True)
         else:
+            # Another server here could have sandboxes that matter, and this deletes all.
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+                    sys.exit(f"port {PORT} is already in use")
             settings = {"BLOODBOX_API_KEY": KEY, "BLOODBOX_PORT": str(PORT), "BLOODBOX_DB": f"{self.folder}/test.db",
                         "BLOODBOX_BACKEND": "fake", "BLOODBOX_MIN_FREE_MEMORY_MB": "0"}
             self.process = subprocess.Popen([sys.argv[1]], env={**os.environ, **settings}, stderr=open(f"{self.folder}/log", "ab"))
@@ -88,7 +92,9 @@ class Server:
         return self.process.pid
 
     def crash(self):
-        os.kill(self.pid(), 9)
+        # systemd says 0 while there is no process, and a signal to 0 would go to this script.
+        if pid := self.pid():
+            os.kill(pid, 9)
         if self.process:
             self.process.wait()
 
