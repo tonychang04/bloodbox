@@ -5,16 +5,19 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use rustix::process::{Pid, test_kill_process_group};
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe::Receiver;
 use tokio::process::Child;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::exec::{OUTPUT_GRACE, kill_all, spawn};
+use crate::exec::{OUTPUT_GRACE, kill_all, shell};
 use crate::protocol::{Command, MAX_OUTPUT_BYTES, Process, Reply, Response};
 
 /// How many can run at once. As many finished ones are remembered.
 const MAX_PROCESSES: usize = 32;
+const CHECK_GROUP: Duration = Duration::from_millis(100);
 /// The most output in one answer.
 const MAX_READ_BYTES: usize = 256 * 1024;
 
@@ -95,34 +98,27 @@ impl Program {
         })
     }
 
-    async fn collect(self: Arc<Self>, mut pipe: impl AsyncRead + Unpin) {
+    async fn collect(self: Arc<Self>, mut pipe: Receiver) {
         let mut buffer = [0; 8192];
         while let Ok(count @ 1..) = pipe.read(&mut buffer).await {
             self.push(&buffer[..count]);
         }
     }
 
-    async fn watch(self: Arc<Self>, mut child: Child) {
-        let readers = [
-            child
-                .stdout
-                .take()
-                .map(|pipe| tokio::spawn(self.clone().collect(pipe))),
-            child
-                .stderr
-                .take()
-                .map(|pipe| tokio::spawn(self.clone().collect(pipe))),
-        ];
+    /// A program runs as long as anything in its process group does. Some only start a worker and exit.
+    async fn watch(self: Arc<Self>, mut child: Child, output: Receiver) {
+        let reader = tokio::spawn(self.clone().collect(output));
+        let group = child
+            .id()
+            .and_then(|id| Pid::from_raw(i32::try_from(id).ok()?));
         let code = child.wait().await.ok().and_then(|status| status.code());
-        // Something it started may hold the pipes open forever.
-        let grace = sleep(OUTPUT_GRACE);
-        tokio::pin!(grace);
-        for reader in readers.into_iter().flatten() {
-            let stop = reader.abort_handle();
-            tokio::select! {
-                _ = reader => {}
-                () = &mut grace => stop.abort(),
-            }
+        while group.is_some_and(|group| test_kill_process_group(group).is_ok()) {
+            sleep(CHECK_GROUP).await;
+        }
+        // Something that left the group may hold the pipe open forever.
+        let stop = reader.abort_handle();
+        if timeout(OUTPUT_GRACE, reader).await.is_err() {
+            stop.abort();
         }
         self.kept().ended = Some(Ended(code));
         self.changed.send_replace(());
@@ -156,14 +152,18 @@ impl Background {
             table.all.remove(id);
         }
 
-        let child = spawn(command)?;
+        // One pipe for both keeps the order in which they were written.
+        let (output, stdout) = io::pipe()?;
+        let stderr = stdout.try_clone()?;
+        let output = Receiver::from_owned_fd(output.into())?;
+        let child = shell(command).stdout(stdout).stderr(stderr).spawn()?;
         let program = Arc::new(Program {
             command: command.command.clone(),
             pid: child.id(),
             kept: Mutex::default(),
             changed: watch::Sender::new(()),
         });
-        tokio::spawn(program.clone().watch(child));
+        tokio::spawn(program.clone().watch(child, output));
         table.last_id += 1;
         let id = table.last_id;
         let process = program.describe(id);

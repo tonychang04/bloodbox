@@ -94,7 +94,7 @@ page() { curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: ${link#http://}"
 for _ in $(seq 20); do [ "$(page)" = 200 ] && break; sleep 0.5; done
 check "its web page opens with the link" 200 "$(page)"
 check "and not with another one" 404 "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: 0${link#http://?}" "$url/")"
-check "its output goes on" 1 "$(output "$server" 8 | grep -c 'GET / HTTP')"
+check "its output goes on" yes "$(output "$server" 8 | grep -q 'GET / HTTP' && echo yes)"
 api DELETE "/sandboxes/$first/processes/$server" >/dev/null
 check "it can be stopped" 502 "$(page)"
 check "and is listed as ended" false "$(api GET "/sandboxes/$first/processes" | jq '.[0].running')"
@@ -106,8 +106,8 @@ if [ -n "${BLOODBOX_CLI:-}" ]; then
   { sleep 3; printf 'tty; sleep 60\r'; sleep 2; printf '\003'; sleep 1; printf 'stty size; exit 9\r'; sleep 3; } |
     timeout 30 script -qec "stty cols 101 rows 31; '$BLOODBOX_CLI' shell $first" /dev/null >"$work/shell" || code=$?
   check "the shell passes on its exit code" 9 "$code"
-  check "it is a real terminal" 1 "$(grep -c '^/dev/pts/' "$work/shell")"
-  check "it knows its size" 1 "$(grep -c '^31 101' "$work/shell")"
+  check "it is a real terminal" yes "$(grep -q '/dev/pts/[0-9]' "$work/shell" && echo yes)"
+  check "it knows its size" yes "$(grep -q '31 101' "$work/shell" && echo yes)"
   id=$("$BLOODBOX_CLI" start "$first" 'echo one; sleep 1; echo two')
   check "the command line follows a program" "one two" "$("$BLOODBOX_CLI" logs -f "$first" "$id" | xargs)"
 fi

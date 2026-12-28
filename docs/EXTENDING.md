@@ -27,7 +27,7 @@ Then use it with `bloodbox create --image data`. No restart is needed. For bigge
 disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
 
 To start from another image, it needs `/bin/sh` and a user with ID 1000. Terminals need `setsid` from
-`util-linux`.
+`util-linux`. Its `ENTRYPOINT` and `CMD` are ignored, because the agent is the main program.
 Firecracker also needs `tini`, `iproute2`, `mount`, `util-linux`, `hostname` and the usual core tools,
 and its build tells you if one is missing.
 

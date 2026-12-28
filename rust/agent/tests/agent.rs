@@ -375,6 +375,30 @@ async fn stopping_a_background_program_ends_everything_it_started() {
 }
 
 #[tokio::test]
+async fn a_program_whose_launcher_exited_still_runs_and_can_be_stopped() {
+    let agent = Agent::default();
+    let id = agent.start("sleep 30 & echo up; exit 3").await;
+    assert_eq!(agent.read(id, 0, 5000).await.2, "up\n");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(agent.read(id, 0, 0).await.0.running);
+    let (response, _) = agent.ask(Request::StopProcess { id }).await;
+    let Response::Process(stopped) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!((stopped.running, stopped.exit_code), (false, Some(3)));
+}
+
+#[tokio::test]
+async fn both_outputs_stay_in_order() {
+    let agent = Agent::default();
+    let script = "for i in 1 2 3 4 5 6 7 8 9; do echo o$i; echo e$i >&2; done";
+    let id = agent.start(script).await;
+    while agent.read(id, u64::MAX / 2, 100).await.0.running {}
+    let wanted: Vec<_> = (1..10).map(|i| format!("o{i}\ne{i}\n")).collect();
+    assert_eq!(agent.read(id, 0, 0).await.2, wanted.concat());
+}
+
+#[tokio::test]
 async fn only_the_newest_output_is_kept() {
     let agent = Agent::default();
     let id = agent
@@ -505,7 +529,8 @@ async fn a_terminal_runs_a_shell() {
         }
         if !interrupted && shown.contains("/dev/pts/") {
             interrupted = true;
-            for input in [&b"\x03"[..], b"exit 5\n"] {
+            // The job in the background keeps the terminal open, but must not keep the shell's exit back.
+            for input in [&b"\x03"[..], b"sleep 30 & exit 5\n"] {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 TerminalFrame::Data(input.to_vec())
                     .write(&mut here)

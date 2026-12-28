@@ -45,6 +45,11 @@ impl Config {
             // Browsers send all names below `localhost` to this machine.
             None => format!("http://preview.localhost:{port}").parse()?,
         };
+        if !preview_url.is_private() {
+            return Err("BLOODBOX_PREVIEW_URL: must start with https://, or the secret links could be read \
+                        on the way"
+                .into());
+        }
         if public_url
             .as_ref()
             .is_some_and(|panel| panel.is_below(&preview_url))

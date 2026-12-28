@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
 use crate::protocol::{Command, MAX_OUTPUT_BYTES, Reply, Response};
@@ -17,7 +16,10 @@ use crate::protocol::{Command, MAX_OUTPUT_BYTES, Reply, Response};
 pub(crate) const OUTPUT_GRACE: Duration = Duration::from_millis(250);
 
 pub async fn run(command: Command) -> io::Result<Reply> {
-    let mut child = spawn(&command)?;
+    let mut child = shell(&command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let id = child.id();
     let stdout = Output::default();
     let stderr = Output::default();
@@ -68,21 +70,19 @@ pub async fn run(command: Command) -> io::Result<Reply> {
     })
 }
 
-/// Starts a command in its own process group.
-pub(crate) fn spawn(command: &Command) -> io::Result<Child> {
+/// A command in its own process group. Its output still has to go somewhere.
+pub(crate) fn shell(command: &Command) -> tokio::process::Command {
     let mut process = tokio::process::Command::new("/bin/sh");
     process
         .arg("-c")
         .arg(&command.command)
         .envs(&command.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .process_group(0);
     if let Some(cwd) = &command.cwd {
         process.current_dir(cwd);
     }
-    process.spawn()
+    process
 }
 
 /// Kills the command, its process group and everything it started. Some programs, like `timeout`,

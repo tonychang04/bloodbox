@@ -117,18 +117,20 @@ impl<O: Orchestrator> Sandboxes<O> {
     ) -> Result<impl Stream<Item = Result<Bytes, Error>> + Send + 'static, Error> {
         let first = self.read_process(id, process, 0, 0).await?;
         let (sandboxes, id) = (self.clone(), id.to_owned());
-        Ok(unfold(Some(first), move |last| {
+        let start = first.offset;
+        Ok(unfold(start, move |offset| {
             let (sandboxes, id) = (sandboxes.clone(), id.clone());
             async move {
-                let last = last?;
-                let text = Bytes::from(last.output.clone());
-                if !last.process.running && text.is_empty() {
-                    return None;
+                loop {
+                    let read = sandboxes.read_process(&id, process, offset, MAX_WAIT_SECONDS);
+                    let next = read.await.ok()?;
+                    if !next.output.is_empty() {
+                        return Some((Ok(Bytes::from(next.output)), next.next_offset));
+                    }
+                    if !next.process.running {
+                        return None;
+                    }
                 }
-                let next = sandboxes
-                    .read_process(&id, process, last.next_offset, MAX_WAIT_SECONDS)
-                    .await;
-                Some((Ok(text), next.ok()))
             }
         }))
     }

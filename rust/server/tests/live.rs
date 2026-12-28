@@ -426,6 +426,9 @@ async fn a_terminal_in_the_panel_refuses_other_websites() {
         tokio_tungstenite::connect_async(request)
     };
     assert!(connect(format!("http://{host}"), &cookie).await.is_ok());
+    // Another website on the same domain can add a cookie, but not lock the admin out.
+    let shadowed = format!("bloodbox_session=wrong; {cookie}");
+    assert!(connect(format!("http://{host}"), &shadowed).await.is_ok());
     for (origin, cookie, wanted) in [
         ("https://evil.test".to_owned(), cookie.as_str(), 403),
         // Without a session, the panel sends everyone to the login page.

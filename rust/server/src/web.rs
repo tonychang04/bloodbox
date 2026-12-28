@@ -58,6 +58,12 @@ pub struct PublicUrl {
 }
 
 impl PublicUrl {
+    /// Whether nobody on the way can read what's sent there.
+    pub(crate) fn is_private(&self) -> bool {
+        let name = self.host.split(':').next().unwrap_or_default();
+        self.https || name == "localhost" || name.ends_with(".localhost") || name == "127.0.0.1"
+    }
+
     /// Whether this is `other` or one of its subdomains.
     pub(crate) fn is_below(&self, other: &Self) -> bool {
         let name = |url: &Self| url.host.split(':').next().unwrap_or_default().to_owned();
@@ -145,23 +151,26 @@ impl Sessions {
     }
 
     fn contains(&self, headers: &HeaderMap) -> bool {
-        session_token(headers).is_some_and(|token| self.open().contains_key(token))
+        let open = self.open();
+        session_tokens(headers).any(|token| open.contains_key(token))
     }
 
     fn end(&self, headers: &HeaderMap) {
-        if let Some(token) = session_token(headers) {
-            self.open().remove(token);
+        let mut open = self.open();
+        for token in session_tokens(headers) {
+            open.remove(token);
         }
     }
 }
 
-fn session_token(headers: &HeaderMap) -> Option<&str> {
+/// There can be several, because other websites on the same domain can add their own.
+fn session_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|cookie| cookie.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .filter_map(|cookie| cookie.trim().strip_prefix(COOKIE)?.strip_prefix('='))
 }
 
 struct Web<O> {

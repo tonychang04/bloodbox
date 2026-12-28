@@ -244,6 +244,8 @@ impl Orchestrator for FakeOrchestrator {
     async fn stop(&self, id: &str) -> Result<(), VmError> {
         self.sandboxes().remove(id);
         self.saves().remove(id);
+        let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
+        programs.remove(id);
         Ok(())
     }
 

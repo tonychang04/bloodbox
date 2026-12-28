@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::pin::pin;
 use std::process::Stdio;
 
 use rustix::fs::{Mode, OFlags, open};
@@ -11,8 +12,9 @@ use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::time::timeout;
 
-use crate::exec::kill_all;
+use crate::exec::{OUTPUT_GRACE, kill_all};
 use crate::protocol::{Response, Size, TerminalFrame, write_message};
 
 /// Runs a shell until it ends or the other side leaves.
@@ -50,20 +52,30 @@ where
     let output = File::from_std(controller.try_clone()?.into());
     let input = File::from_std(controller.try_clone()?.into());
     let (from_client, mut to_client) = tokio::io::split(stream);
-    let ended = tokio::select! {
-        shown = show(output, &mut to_client) => {
-            shown?;
-            true
+    let code = {
+        let mut showing = pin!(show(output, &mut to_client));
+        tokio::select! {
+        // This fails if the client left. It ends if nothing uses the terminal anymore.
+        shown = &mut showing => match shown {
+            Ok(()) => Some(child.wait().await?.code()),
+            Err(_) => None,
+        },
+        status = child.wait() => {
+            // Background jobs can keep the terminal open. Only wait for the shell's last words.
+            let _ = timeout(OUTPUT_GRACE, &mut showing).await;
+            Some(status?.code())
         }
-        // Either the client left, or it sent something that makes no sense.
-        _ = follow(from_client, input, &controller) => false,
+        // The client left, or it sent something that makes no sense.
+        _ = follow(from_client, input, &controller) => None,
+        }
     };
-    if !ended && let Some(id) = id {
+    if let Some(id) = id {
         kill_all(id);
     }
-    let code = child.wait().await?.code();
-    if ended {
+    if let Some(code) = code {
         TerminalFrame::Exit(code).write(&mut to_client).await?;
+    } else {
+        child.wait().await?;
     }
     Ok(())
 }

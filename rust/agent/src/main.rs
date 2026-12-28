@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use bloodbox_agent::Background;
-use tokio::io::{copy_bidirectional, join, stdin, stdout};
+use tokio::io::{AsyncWriteExt, copy, stdin, stdout};
 use tokio::net::{UnixListener, UnixStream};
 
 /// Where the agent of a container listens. Any user of the container may use it, because they are all
@@ -53,9 +53,24 @@ async fn listen_unix() -> io::Result<()> {
 }
 
 async fn bridge() -> io::Result<()> {
-    let mut agent = UnixStream::connect(SOCKET).await?;
-    copy_bidirectional(&mut join(stdin(), stdout()), &mut agent).await?;
-    Ok(())
+    let (mut from_agent, mut to_agent) = UnixStream::connect(SOCKET).await?.into_split();
+    let sending = async {
+        copy(&mut stdin(), &mut to_agent).await?;
+        to_agent.shutdown().await?;
+        // The answer may still be on its way.
+        std::future::pending::<io::Result<()>>().await
+    };
+    let mut stdout = stdout();
+    tokio::select! {
+        result = sending => result?,
+        result = copy(&mut from_agent, &mut stdout) => {
+            result?;
+            stdout.flush().await?;
+        }
+    }
+    // Only this closes stdout, which tells the server that the answer is complete. Returning would wait for
+    // stdin first.
+    std::process::exit(0)
 }
 
 async fn check() -> io::Result<()> {
