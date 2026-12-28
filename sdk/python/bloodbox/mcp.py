@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from http.client import HTTPException
 from typing import Any, TextIO
+from urllib.parse import quote
 
 from . import Bloodbox, BloodboxError, Sandbox
 
@@ -51,7 +52,8 @@ def _output(server: Bloodbox, args: dict[str, Any]) -> Any:
 
 
 def _delete(server: Bloodbox, args: dict[str, Any]) -> Any:
-    server.get(args["sandbox_id"]).delete()
+    # Looking it up first would fail if an earlier try already deleted it.
+    server.request("DELETE", f"/sandboxes/{quote(args['sandbox_id'], safe='')}")
     return "deleted"
 
 

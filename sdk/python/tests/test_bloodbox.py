@@ -138,7 +138,9 @@ class Client(unittest.TestCase):
         agent.stdin.flush()
         batch = json.loads(agent.stdout.readline())
         self.assertEqual([one["id"] for one in batch], ["a", None])
-        self.assertEqual(use("delete_sandbox", sandbox_id=sandbox), ("deleted", False))
+        for _ in range(2):
+            self.assertEqual(use("delete_sandbox", sandbox_id=sandbox), ("deleted", False))
+        self.assertTrue(use("list_files", sandbox_id=sandbox, path="/work")[1])
         agent.stdin.close()
         self.assertEqual(agent.wait(10), 0)
         agent.stdout.close()
