@@ -53,7 +53,7 @@ where
     let input = File::from_std(controller.try_clone()?.into());
     let (from_client, mut to_client) = tokio::io::split(stream);
     let code = tokio::select! {
-        shown = show(output, &mut to_client, &mut child) => Some(shown?),
+        shown = show(output, &mut to_client, &mut child) => Some(shown),
         // The client left, or it sent something that makes no sense.
         _ = follow(from_client, input, &controller) => None,
     };
@@ -61,7 +61,7 @@ where
         kill_all(id);
     }
     if let Some(code) = code {
-        TerminalFrame::Exit(code).write(&mut to_client).await?;
+        TerminalFrame::Exit(code?).write(&mut to_client).await?;
     } else {
         child.wait().await?;
     }

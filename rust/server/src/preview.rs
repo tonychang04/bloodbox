@@ -42,6 +42,8 @@ const HOP_BY_HOP: [HeaderName; 7] = [
 const MAX_CONNECTIONS: usize = 64;
 /// How long a program may take to start answering.
 const ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
+/// The same, if the request has a body that has to arrive first.
+const UPLOAD_TIMEOUT: Duration = Duration::from_mins(30);
 /// How often an open WebSocket checks that its link still exists.
 const CHECK_LINK: Duration = Duration::from_secs(5);
 
@@ -188,11 +190,10 @@ async fn show<O: Orchestrator>(
 
     let client = upgrade::on(&mut request);
     prepare(&mut request, port, host, previews.url.https)?;
-    // Nobody knows how long an upload takes.
     let limit = if request.body().is_end_stream() {
         ANSWER_TIMEOUT
     } else {
-        Duration::MAX
+        UPLOAD_TIMEOUT
     };
     let mut response = timeout(limit, program.send_request(request))
         .await
