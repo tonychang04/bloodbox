@@ -18,17 +18,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bloodbox_agent::protocol::{
-    Address, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message, write_message,
+    Address, PROXY_VSOCK_PORT, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message, write_message,
 };
 use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use crate::outbound::{self, Rules};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const COPY_TIMEOUT: Duration = Duration::from_mins(1);
@@ -68,6 +70,8 @@ struct Vm {
     memory_mb: u32,
     /// `None` while the VM's disk is still being copied.
     process: Option<Child>,
+    /// The proxy that lets a limited sandbox out.
+    proxy: Option<AbortOnDropHandle<()>>,
 }
 
 impl Firecracker {
@@ -144,6 +148,7 @@ impl Firecracker {
                 slot,
                 memory_mb: spec.memory_mb,
                 process: None,
+                proxy: None,
             },
         );
         Ok(slot)
@@ -177,6 +182,10 @@ impl Firecracker {
     /// short and lets a snapshot be restored in another folder.
     fn launch(&self, spec: &VmSpec, args: &[&str]) -> Result<Console, VmError> {
         let folder = self.vms.join(&spec.id);
+        let proxy = start_proxy(&folder, &spec.rules)?;
+        if let Some(vm) = self.running().get_mut(&spec.id) {
+            vm.proxy = proxy;
+        }
         let mut process = Command::new("firecracker")
             .args(["--api-sock", "api.sock", "--id", &spec.id])
             .args(args)
@@ -502,6 +511,10 @@ impl Orchestrator for Firecracker {
         self.forget(id).await
     }
 
+    fn can_filter(&self) -> bool {
+        true
+    }
+
     fn can_save(&self) -> bool {
         true
     }
@@ -737,6 +750,17 @@ async fn remove_folder(folder: &Path) -> Result<(), VmError> {
     }
 }
 
+/// Firecracker connects a VM's vsock port N to the socket `agent.sock_N`.
+fn start_proxy(folder: &Path, rules: &Rules) -> Result<Option<AbortOnDropHandle<()>>, VmError> {
+    if *rules == Rules::default() {
+        return Ok(None);
+    }
+    let path = folder.join(format!("agent.sock_{PROXY_VSOCK_PORT}"));
+    let listener = UnixListener::bind(path).map_err(|error| failed("proxy", &error))?;
+    let proxy = tokio::spawn(outbound::serve(listener, rules.clone()));
+    Ok(Some(AbortOnDropHandle::new(proxy)))
+}
+
 /// Reads an HTTP answer. The inner error is what Firecracker says went wrong.
 async fn read_answer(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Result<(), String>> {
     const LONGEST: usize = 64 * 1024;
@@ -847,6 +871,7 @@ mod tests {
             memory_mb: 512,
             internet,
             snapshot: None,
+            rules: Rules::default(),
         }
     }
 

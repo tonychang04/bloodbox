@@ -14,6 +14,8 @@ use bloodbox_agent::protocol::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::outbound::Rules;
+
 /// Why a backend could not do something. API clients can see this text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmError(pub String);
@@ -34,6 +36,8 @@ pub struct VmSpec {
     pub internet: bool,
     /// Start from this snapshot instead of the image.
     pub snapshot: Option<String>,
+    /// What the proxy lets through. Only used by backends where `can_filter` is true.
+    pub rules: Rules,
 }
 
 /// A connection to the agent in a sandbox.
@@ -55,6 +59,11 @@ pub trait Orchestrator: Send + Sync + 'static {
     fn images(&self) -> impl Future<Output = Result<Vec<String>, VmError>> + Send;
 
     fn connect(&self, id: &str) -> impl Future<Output = Result<Box<dyn Stream>, VmError>> + Send;
+
+    /// Whether sandboxes can use the proxy in `outbound.rs`. The backend has to connect it to the agent.
+    fn can_filter(&self) -> bool {
+        false
+    }
 
     /// Whether the functions below work. A backend without them leaves them out.
     fn can_save(&self) -> bool {
@@ -183,7 +192,7 @@ impl FakeOrchestrator {
                 let entries = entries.into_values().collect();
                 (Response::Files { entries }, Vec::new())
             }
-            Request::Terminal(_) => (Response::Started, Vec::new()),
+            Request::Terminal { .. } => (Response::Started, Vec::new()),
             Request::Connect { port } => {
                 let message = format!("nothing listens on port {port} of a fake sandbox");
                 let kind = ErrorKind::Invalid;
@@ -249,6 +258,10 @@ impl Orchestrator for FakeOrchestrator {
         Ok(())
     }
 
+    fn can_filter(&self) -> bool {
+        true
+    }
+
     fn can_save(&self) -> bool {
         true
     }
@@ -294,7 +307,7 @@ impl Orchestrator for FakeOrchestrator {
         let id = id.to_owned();
         tokio::spawn(async move {
             let (request, body) = read_message(&mut there).await?;
-            let is_terminal = matches!(request, Request::Terminal(_));
+            let is_terminal = matches!(request, Request::Terminal { .. });
             let (response, body) = fake.answer(&id, request, body);
             write_message(&mut there, &response, &body).await?;
             // A fake terminal only repeats what is typed.

@@ -42,8 +42,8 @@ where
             wait_ms,
         } => background.read(id, offset, wait_ms).await,
         Request::StopProcess { id } => background.stop(id).await,
-        Request::Terminal(size) => {
-            return terminal::run(stream, size).await;
+        Request::Terminal { size, env } => {
+            return terminal::run(stream, size, &env).await;
         }
         Request::Connect { port } => match connect(port).await {
             Ok(mut program) => {

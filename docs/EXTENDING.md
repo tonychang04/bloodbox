@@ -44,7 +44,8 @@ A backend starts and stops sandboxes. Implement `Orchestrator` from
 | `images` | The images a sandbox can start from |
 | `connect` | Open a connection to the agent |
 
-Pausing, snapshots and forks are optional. To offer them, also implement `can_save`, `pause`, `resume`,
+To support `allow_hosts` and `secrets`, implement `can_filter` and run `outbound::serve`. Pausing,
+snapshots and forks are also optional. To offer them, also implement `can_save`, `pause`, `resume`,
 `snapshot`, `saved` and `delete_saved`. Without them, those requests are answered with
 `not_supported`.
 
@@ -82,7 +83,7 @@ server is up, works without it.
 
 | Action | Route | Body |
 |---|---|---|
-| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. |
+| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. Both can have [`allow_hosts` and `secrets`](#limit-internet-access). |
 | List, get, delete | `GET /v1/sandboxes`, `GET` or `DELETE /v1/sandboxes/{id}` | |
 | Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
 | Start a background program | `POST /v1/sandboxes/{id}/processes` | `command`, and optionally `env`, `cwd` |
@@ -105,6 +106,20 @@ server is up, works without it.
 
 Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can
 change.
+
+### Limit internet access
+
+This sandbox can only reach PyPI, and can use an API without seeing its key:
+
+```json
+{
+  "allow_hosts": ["pypi.org", "files.pythonhosted.org"],
+  "secrets": [{"host": "api.openai.com", "header": "Authorization", "value": "Bearer sk-..."}]
+}
+```
+
+In the sandbox, use `http://127.0.0.1:3128/api.openai.com/v1` as the address of that API. `*.example.com`
+allows everything below `example.com`, but not `example.com` itself. This needs the Firecracker backend.
 
 ### Terminals
 

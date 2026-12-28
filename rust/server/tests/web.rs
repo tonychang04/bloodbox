@@ -104,7 +104,7 @@ impl Browser {
     }
 
     async fn create(&self) -> String {
-        let form = "name=demo&image=default&cpus=1&memory_mb=512&timeout_minutes=30&internet=yes";
+        let form = "name=demo&image=default&cpus=1&memory_mb=512&timeout_minutes=30&internet=on";
         let page = self.post("/app", form).await;
         assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.text);
         page.location().into()
@@ -189,9 +189,30 @@ async fn a_sandbox_can_be_used_from_the_browser() {
 }
 
 #[tokio::test]
+async fn internet_access_can_be_limited_in_the_form() {
+    let browser = Browser::signed_in().await;
+    let form = |internet: &str, hosts: &str| {
+        format!(
+            "name=&image=default&cpus=1&memory_mb=512&timeout_minutes=30&internet={internet}&allow_hosts={hosts}"
+        )
+    };
+    // Browsers send line breaks as CR LF.
+    for (form, wanted) in [
+        (form("some", "a.com%0D%0A*.b.com"), "Only a.com, *.b.com"),
+        (form("on", "a.com"), "Everything"),
+        (form("off", ""), "None"),
+    ] {
+        let made = browser.post("/app", &form).await;
+        assert_eq!(made.status, StatusCode::SEE_OTHER);
+        let page = browser.get(made.location()).await;
+        assert!(page.text.contains(wanted), "{wanted}");
+    }
+}
+
+#[tokio::test]
 async fn mistakes_are_explained() {
     let browser = Browser::signed_in().await;
-    let form = "name=Bad+Name&image=default&cpus=1&memory_mb=512&timeout_minutes=30";
+    let form = "name=Bad+Name&image=default&cpus=1&memory_mb=512&timeout_minutes=30&internet=off";
     let page = browser.post("/app", form).await;
     assert_eq!(page.status, StatusCode::BAD_REQUEST);
     assert!(page.text.contains("lowercase letters"));

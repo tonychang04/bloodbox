@@ -432,7 +432,7 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
             }
             div {
                 h2 { "A closed network" }
-                p { "Sandboxes reach the internet, but not your server, each other or your private network." }
+                p { "Sandboxes never reach your server, each other or your private network. You can limit them to a few websites, too." }
             }
             div {
                 h2 { "See it running" }
@@ -601,7 +601,18 @@ async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError
                     input type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
                         min="1" max=(MAX_TIMEOUT_MINUTES) required;
                 }
-                label.check { input type="checkbox" name="internet" value="yes" checked; "Internet access" }
+                label { "Internet access"
+                    select name="internet" {
+                        option value="on" { "Everything" }
+                        @if info.can_filter { option value="some" { "Only the hosts below" } }
+                        option value="off" { "None" }
+                    }
+                }
+                @if info.can_filter {
+                    label { "Hosts, one per line"
+                        textarea name="allow_hosts" rows="2" placeholder="*.pypi.org" spellcheck="false" {}
+                    }
+                }
                 button { "Create sandbox" }
             }
         }
@@ -645,8 +656,9 @@ struct CreateForm {
     cpus: u32,
     memory_mb: u32,
     timeout_minutes: u32,
-    /// Browsers leave out a box that isn't checked.
-    internet: Option<String>,
+    internet: String,
+    #[serde(default)]
+    allow_hosts: String,
 }
 
 async fn create<O: Orchestrator>(
@@ -660,8 +672,15 @@ async fn create<O: Orchestrator>(
         cpus: Some(form.cpus),
         memory_mb: Some(form.memory_mb),
         timeout_minutes: Some(form.timeout_minutes),
-        internet: Some(form.internet.is_some()),
+        internet: Some(form.internet == "on"),
         snapshot: None,
+        allow_hosts: (form.internet == "some").then(|| {
+            form.allow_hosts
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        }),
+        secrets: Vec::new(),
     };
     let made = web.sandboxes.create(new).await?;
     Ok(Redirect::to(&format!("/app/sandboxes/{}", made.id)))
@@ -793,7 +812,15 @@ fn sandbox_page(
             dt { "ID" } dd { code { (found.id) } }
             dt { "Size" } dd { (found.cpus) " CPU, " (found.memory_mb) " MB" }
             dt { "Image" } dd { (found.image) }
-            dt { "Internet" } dd { @if found.internet { "On" } @else { "Off" } }
+            dt { "Internet" } dd {
+                @if found.internet { "Everything" }
+                @else if found.allow_hosts.is_empty() { "None" }
+                @else { "Only " (found.allow_hosts.join(", ")) }
+            }
+            @if !found.secrets.is_empty() {
+                dt { "Secrets for" }
+                dd { @for secret in &found.secrets { (secret.host) " (" (secret.header) ") " } }
+            }
             dt { "Created" } dd { (time(&found.created_at)) }
             dt { "Expires" } dd { (time(&found.expires_at)) }
         }

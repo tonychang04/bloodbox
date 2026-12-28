@@ -502,9 +502,16 @@ async fn a_terminal_runs_a_shell() {
     let agent =
         tokio::spawn(async move { bloodbox_agent::serve(there, &Background::default()).await });
     let size = Size { cols: 90, rows: 30 };
-    write_message(&mut here, &Request::Terminal(size), b"")
-        .await
-        .unwrap();
+    write_message(
+        &mut here,
+        &Request::Terminal {
+            size,
+            env: BTreeMap::new(),
+        },
+        b"",
+    )
+    .await
+    .unwrap();
     let (answer, _): (Response, _) = read_message(&mut here).await.unwrap();
     assert_eq!(answer, Response::Started);
     TerminalFrame::Resize(Size {

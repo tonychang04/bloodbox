@@ -12,6 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const VSOCK_PORT: u32 = 5000;
 /// The vsock port for [`Setup`]. Only root can listen on ports below 1024.
 pub const SETUP_PORT: u32 = 1000;
+/// Programs in a microVM find the proxy of `outbound.rs` here, on `127.0.0.1`.
+pub const PROXY_PORT: u16 = 3128;
+/// The vsock port of the same proxy on the server's side.
+pub const PROXY_VSOCK_PORT: u32 = 1080;
 /// The largest file that can be read or written.
 pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 /// How much of stdout and of stderr is kept.
@@ -47,7 +51,10 @@ pub enum Request {
         id: u32,
     },
     /// Opens a shell. After [`Response::Started`], both sides send [`TerminalFrame`]s.
-    Terminal(Size),
+    Terminal {
+        size: Size,
+        env: BTreeMap<String, String>,
+    },
     /// Connects to a program that listens in the sandbox. After [`Response::Started`], the connection
     /// carries that program's bytes.
     Connect {

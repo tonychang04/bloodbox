@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::orchestrator::{self, Orchestrator};
-use crate::sandboxes::{AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected};
+use crate::sandboxes::{
+    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy,
+};
 use crate::store::{Port, State};
 
 /// The longest wait for new output in one request.
@@ -48,7 +50,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     pub async fn start_process(&self, id: &str, new: NewProcess) -> Result<Process, Error> {
         let command = Command {
             command: new.command,
-            env: new.env,
+            env: with_proxy(&self.running(id).await?, new.env),
             cwd: new.cwd,
             timeout_seconds: 0,
         };
@@ -160,7 +162,8 @@ impl<O: Orchestrator> Sandboxes<O> {
         id: &str,
         size: Size,
     ) -> Result<Box<dyn orchestrator::Stream>, Error> {
-        self.open(id, &Request::Terminal(size)).await
+        let env = with_proxy(&self.running(id).await?, BTreeMap::new());
+        self.open(id, &Request::Terminal { size, env }).await
     }
 
     /// Connects to a program that listens on this port in the sandbox.

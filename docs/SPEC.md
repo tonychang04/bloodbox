@@ -109,6 +109,24 @@ Restarting the server stops all microVMs, but paused sandboxes and snapshots sta
 | Background programs per sandbox | 32 at once | Same |
 | File size | 5 MB | 5 MB |
 
+### Limited internet access
+
+A sandbox with `allow_hosts` has **no network device**. Its only way out is a proxy, which the agent offers
+on `127.0.0.1:3128` and connects to the server over vsock.
+
+- The proxy only connects to the listed hosts, and never to this server, private networks or mail ports.
+  It connects to the address that it checked, so a name can't change in between.
+- Programs find the proxy through the usual variables, such as `HTTPS_PROXY`. A program that ignores them
+  has no internet.
+- **Secrets** are added by the proxy, outside the sandbox. A program sends a request to
+  `http://127.0.0.1:3128/api.example.com/v1/x`, and the proxy sends it to `https://api.example.com/v1/x`
+  with the secret header.
+- For HTTPS to allowed hosts, the proxy sees the name but not the content. A big provider that hosts many
+  websites behind one name could still be used to reach others.
+- Code in the sandbox can use a secret as long as it runs, even though it can't read it. If the host repeats
+  headers in its answers, the sandbox can see the secret.
+- Values are stored in the database without encryption, and are never sent to clients.
+
 ### Overselling
 
 The server promises more CPU and memory than it has, because most sandboxes are idle most of the time.

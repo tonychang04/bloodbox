@@ -16,6 +16,7 @@ use ureq::http::{Request, Response};
 use ureq::{Agent, Body};
 
 use crate::live::Output;
+use crate::outbound::Secret;
 use crate::sandboxes::CommandResult;
 use crate::shell;
 use crate::store::{Sandbox, Snapshot};
@@ -130,6 +131,13 @@ pub struct Create {
     /// Start without internet access
     #[arg(long)]
     no_internet: bool,
+    /// Only allow this host, like example.com or *.example.com. Can be repeated
+    #[arg(long, conflicts_with = "no_internet")]
+    allow_host: Vec<String>,
+    /// Add a header to requests for a host, without showing it to the sandbox. `NAME` is an environment
+    /// variable of this command, so the value doesn't end up in your shell history. Can be repeated
+    #[arg(long, value_name = "HOST:HEADER=NAME", value_parser = parse_secret)]
+    secret: Vec<Secret>,
 }
 
 #[derive(Args)]
@@ -161,6 +169,19 @@ pub struct Start {
     /// The command. One argument is run as a shell script, and several are passed on unchanged
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
+}
+
+fn parse_secret(text: &str) -> Result<Secret, String> {
+    let parts = text
+        .split_once(':')
+        .and_then(|(host, rest)| Some((host, rest.split_once('=')?)));
+    let (host, (header, name)) = parts.ok_or("use HOST:HEADER=NAME")?;
+    let value = env::var(name).map_err(|_| format!("the environment variable {name} isn't set"))?;
+    Ok(Secret {
+        host: host.to_owned(),
+        header: header.to_owned(),
+        value,
+    })
 }
 
 fn parse_env(text: &str) -> Result<(String, String), String> {
@@ -276,6 +297,13 @@ fn try_run(command: Command) -> Result<ExitCode> {
             });
             if new.no_internet {
                 body["internet"] = false.into();
+            }
+            if !new.allow_host.is_empty() {
+                body["allow_hosts"] = json!(new.allow_host);
+            }
+            if !new.secret.is_empty() {
+                let with_values = |secret: &Secret| json!({ "host": secret.host, "header": secret.header, "value": secret.value });
+                body["secrets"] = new.secret.iter().map(with_values).collect();
             }
             let made: Sandbox = client.json("POST", "/sandboxes", &body)?;
             println!("{}", made.id);

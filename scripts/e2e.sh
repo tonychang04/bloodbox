@@ -202,6 +202,23 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   # Stays paused while the server restarts below.
   api POST "/sandboxes/$base/pause" >/dev/null
 
+  limited=$(create '{"memory_mb":256,"allow_hosts":["example.com","*.github.com"],"secrets":[{"host":"api.github.com","header":"Authorization","value":"Bearer e2e-secret"}]}')
+  check "a limited sandbox reaches an allowed host" reached "$(reach "$limited" https://example.com)"
+  check "but no other host" blocked "$(reach "$limited" "-f https://www.wikipedia.org")"
+  check "not even without the proxy" blocked "$(reach "$limited" "--noproxy '*' https://1.1.1.1")"
+  check "it has no network device" "exit 1" "$(run "$limited" 'test -e /sys/class/net/eth0')"
+  ask() { run "$limited" "curl -s -m 20 -o /dev/null -w '%{http_code}' $1; echo" | head -1; }
+  # GitHub answers 200 without a key, and 401 for a wrong one. So 401 means that the secret was added.
+  check "without a secret, GitHub answers" 200 "$(ask https://api.github.com/zen)"
+  check "the proxy adds the secret" 401 "$(ask http://127.0.0.1:3128/api.github.com/zen)"
+  check "the sandbox can't find it" "exit 1" "$(run "$limited" "env | grep e2e-secret")"
+  check "the API doesn't show it" 0 "$(api GET "/sandboxes/$limited" | grep -c e2e-secret || true)"
+  api POST "/sandboxes/$limited/pause" >/dev/null
+  api POST "/sandboxes/$limited/resume" >/dev/null
+  check "the limits stay after a pause" "reached blocked" "$(reach "$limited" https://example.com) $(reach "$limited" "-f https://www.wikipedia.org")"
+  check "and so does the secret" 401 "$(ask http://127.0.0.1:3128/api.github.com/zen)"
+  status DELETE "/sandboxes/$limited" >/dev/null
+
   limits=$(api GET /server)
   real=$(sed -n 's/^BLOODBOX_MEMORY_MB=//p' /etc/bloodbox/bloodbox.env)
   if [ -n "$real" ]; then

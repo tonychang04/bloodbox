@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bloodbox_agent::protocol::{
-    Command, ErrorKind, FileEntry, Request, Response, read_message, write_message,
+    Command, ErrorKind, FileEntry, PROXY_PORT, Request, Response, read_message, write_message,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -19,6 +19,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::memory_mb;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use crate::outbound::{Rules, Secret};
 use crate::store::{BeginStop, Insert, Move, Sandbox, Snapshot, State, Store, StoreError, Usage};
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30;
@@ -58,6 +59,10 @@ pub struct NewSandbox {
     pub timeout_minutes: Option<u32>,
     pub internet: Option<bool>,
     pub snapshot: Option<String>,
+    /// Turns internet access off, except for these hosts.
+    pub allow_hosts: Option<Vec<String>>,
+    /// Added to requests, so programs can use an API without seeing its key.
+    pub secrets: Vec<Secret>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -105,6 +110,8 @@ pub struct ServerInfo {
     pub used: Usage,
     /// Whether sandboxes can be paused, saved and forked.
     pub can_save: bool,
+    /// Whether `allow_hosts` and `secrets` work.
+    pub can_filter: bool,
 }
 
 #[derive(Debug)]
@@ -247,6 +254,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             limits: self.0.limits,
             used: self.0.store.usage().await?,
             can_save: self.can_save(),
+            can_filter: self.0.orchestrator.can_filter(),
         })
     }
 
@@ -282,7 +290,10 @@ impl<O: Orchestrator> Sandboxes<O> {
             image: new.image.clone().unwrap_or_else(|| DEFAULT_IMAGE.into()),
             cpus: new.cpus.unwrap_or(DEFAULT_CPUS),
             memory_mb: new.memory_mb.unwrap_or(DEFAULT_MEMORY_MB),
-            internet: new.internet.unwrap_or(true),
+            // Limited access never goes through a network device.
+            internet: new.internet.unwrap_or(new.allow_hosts.is_none()),
+            allow_hosts: new.allow_hosts.clone().unwrap_or_default(),
+            secrets: new.secrets,
         };
         if let Some(snapshot) = &new.snapshot {
             self.need_saving("start from snapshots")?;
@@ -299,12 +310,24 @@ impl<O: Orchestrator> Sandboxes<O> {
             sandbox.cpus = found.cpus;
             sandbox.memory_mb = found.memory_mb;
             sandbox.internet = found.internet;
+            if new.allow_hosts.is_none() {
+                sandbox.allow_hosts = found.allow_hosts;
+            }
         } else {
             validate_size(&sandbox)?;
             if !self.0.orchestrator.images().await?.contains(&sandbox.image) {
                 let message = format!("there is no image called {:?}", sandbox.image);
                 return Err(invalid("invalid_image", message));
             }
+        }
+        let rules = rules(&sandbox);
+        rules.validate()?;
+        if rules != Rules::default() && !self.0.orchestrator.can_filter() {
+            return Err(Error::NotSupported("limit hosts or add secrets"));
+        }
+        if sandbox.internet && !sandbox.allow_hosts.is_empty() {
+            let message = "allow_hosts only works when internet is off";
+            return Err(invalid("invalid_host", message));
         }
         self.check_free_memory()?;
         let this = self.clone();
@@ -511,6 +534,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                 cpus: found.cpus,
                 memory_mb: found.memory_mb,
                 internet: found.internet,
+                allow_hosts: found.allow_hosts,
             };
             // Before the files exist, so cleanup never sees them as abandoned.
             let _saving = this.mark_busy(&snapshot.id);
@@ -702,7 +726,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         }
     }
 
-    async fn running(&self, id: &str) -> Result<Sandbox, Error> {
+    pub(crate) async fn running(&self, id: &str) -> Result<Sandbox, Error> {
         let found = self.get(id).await?;
         if found.state == State::Running {
             Ok(found)
@@ -734,7 +758,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         }
         let command = Command {
             command: new.command,
-            env: new.env,
+            env: with_proxy(&self.running(id).await?, new.env),
             cwd: new.cwd,
             timeout_seconds,
         };
@@ -983,7 +1007,40 @@ fn vm_spec(sandbox: &Sandbox, snapshot: Option<String>) -> VmSpec {
         memory_mb: sandbox.memory_mb,
         internet: sandbox.internet,
         snapshot,
+        rules: rules(sandbox),
     }
+}
+
+fn rules(sandbox: &Sandbox) -> Rules {
+    Rules {
+        allow_hosts: sandbox.allow_hosts.clone(),
+        secrets: sandbox.secrets.clone(),
+    }
+}
+
+/// Tells programs about the proxy, if it's their only way out. The request's own values win.
+pub(crate) fn with_proxy(
+    sandbox: &Sandbox,
+    mut env: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if sandbox.internet || sandbox.allow_hosts.is_empty() {
+        return env;
+    }
+    let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
+    for (name, value) in [
+        ("HTTP_PROXY", proxy.as_str()),
+        ("HTTPS_PROXY", &proxy),
+        ("http_proxy", &proxy),
+        ("https_proxy", &proxy),
+        ("NO_PROXY", "localhost,127.0.0.1,::1"),
+        ("no_proxy", "localhost,127.0.0.1,::1"),
+        // Node.js ignores the others without this.
+        ("NODE_USE_ENV_PROXY", "1"),
+    ] {
+        env.entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    env
 }
 
 fn no_room(answer: Insert, limits: Limits) -> Result<(), Error> {

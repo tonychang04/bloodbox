@@ -187,16 +187,19 @@ dependencies = [
  "maud",
  "rusqlite",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "subtle",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tower",
  "ureq",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

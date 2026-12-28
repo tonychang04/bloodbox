@@ -22,6 +22,7 @@ $ bloodbox rm "$id"
   copies of it. Needs the Firecracker backend.
 - **A closed network:** microVMs reach the internet, but not your server, each other or your private
   network. The Docker backend, for machines without KVM, doesn't have this protection.
+- **Limits and secrets:** allow only some websites, and let code use an API without seeing its key.
 - **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
 - **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
 - **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.

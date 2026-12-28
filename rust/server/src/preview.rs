@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,20 +23,10 @@ use hyper_util::rt::TokioIo;
 use tokio::io::copy_bidirectional;
 use tokio::time::{sleep, timeout};
 
+use crate::http::remove_hop_by_hop;
 use crate::orchestrator::Orchestrator;
 use crate::sandboxes::{Error, Sandboxes};
 use crate::web::PublicUrl;
-
-/// These only concern one connection, so a proxy must not pass them on.
-const HOP_BY_HOP: [HeaderName; 7] = [
-    header::CONNECTION,
-    header::PROXY_AUTHENTICATE,
-    header::PROXY_AUTHORIZATION,
-    header::TE,
-    header::TRAILER,
-    header::TRANSFER_ENCODING,
-    header::UPGRADE,
-];
 
 /// Each link can be used by this many connections at once, so one visitor can't use up the server.
 const MAX_CONNECTIONS: usize = 64;
@@ -297,21 +287,6 @@ fn prepare(
         headers.insert(name, HeaderValue::from_str(value).map_err(|_| bad())?);
     }
     Ok(())
-}
-
-fn remove_hop_by_hop(headers: &mut HeaderMap) {
-    // `Connection` can name more of them.
-    let named: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| name.trim().parse().ok())
-        .collect();
-    for name in HOP_BY_HOP.iter().chain(&named) {
-        headers.remove(name);
-    }
-    headers.remove("keep-alive");
 }
 
 fn problem(error: &Error) -> (StatusCode, String) {

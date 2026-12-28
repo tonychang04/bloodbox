@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use bloodbox::api::{ApiKey, router};
 use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::outbound::Rules;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{BeginStop, Insert, Sandbox, State, Store};
 use http_body_util::BodyExt;
@@ -883,6 +884,7 @@ fn spec(id: &str) -> VmSpec {
         memory_mb: 512,
         internet: false,
         snapshot: None,
+        rules: Rules::default(),
     }
 }
 
@@ -902,9 +904,82 @@ async fn insert_expiring(store: &Store, id: &str, expires_at: &str) {
         cpus: 1,
         memory_mb: 512,
         internet: true,
+        allow_hosts: Vec::new(),
+        secrets: Vec::new(),
     };
     assert_eq!(
         store.insert(vec![sandbox], LIMITS).await.unwrap(),
         Insert::Added
     );
+}
+
+#[tokio::test]
+async fn hosts_and_secrets_are_kept_but_values_are_never_shown() {
+    let (api, store) = api(FakeOrchestrator::default());
+    let body = r#"{"allow_hosts":["*.pypi.org"],
+        "secrets":[{"host":"api.test.com","header":"X-Key","value":"hunter2"}]}"#;
+    let made = call(&api, "POST", "/v1/sandboxes", body).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    assert!(!String::from_utf8_lossy(&made.body).contains("hunter2"));
+    let made = made.sandbox();
+    assert!(!made.internet);
+    assert_eq!(made.allow_hosts, ["*.pypi.org"]);
+    let kept = store.get(made.id.clone()).await.unwrap().unwrap();
+    assert_eq!(kept.secrets[0].value, "hunter2");
+
+    // Copies made by the same person can do the same.
+    let fork = format!("/v1/sandboxes/{}/fork", made.id);
+    let copies = call(&api, "POST", &fork, "").await;
+    assert!(!String::from_utf8_lossy(&copies.body).contains("hunter2"));
+    let copies: Vec<Sandbox> = serde_json::from_slice(&copies.body).unwrap();
+    let copy = store.get(copies[0].id.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        (copy.allow_hosts, copy.secrets),
+        (kept.allow_hosts, kept.secrets)
+    );
+
+    // A snapshot keeps the hosts, but secrets have to be given again.
+    let snapshot = format!("/v1/sandboxes/{}/snapshot", made.id);
+    let saved = call(&api, "POST", &snapshot, "").await;
+    let saved: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+    let body = serde_json::json!({ "snapshot": saved["id"] }).to_string();
+    let copy = call(&api, "POST", "/v1/sandboxes", &body).await.sandbox();
+    let copy = store.get(copy.id).await.unwrap().unwrap();
+    assert_eq!(
+        (copy.allow_hosts.as_slice(), copy.secrets.len()),
+        (["*.pypi.org".to_owned()].as_slice(), 0)
+    );
+
+    for (body, code) in [
+        (r#"{"allow_hosts":["*"]}"#, "invalid_host"),
+        (
+            r#"{"allow_hosts":["a.com"],"internet":true}"#,
+            "invalid_host",
+        ),
+        (
+            r#"{"secrets":[{"host":"a.com","header":"Host","value":"x"}]}"#,
+            "invalid_secret",
+        ),
+        (
+            r#"{"secrets":[{"host":"a.com","header":"X-Key"}]}"#,
+            "invalid_secret",
+        ),
+    ] {
+        let answer = call(&api, "POST", "/v1/sandboxes", body).await;
+        assert_eq!(answer.code(), code, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_backend_that_cant_filter_never_starts_an_open_sandbox_instead() {
+    let (api, store) = api(Down);
+    let answer = call(
+        &api,
+        "POST",
+        "/v1/sandboxes",
+        r#"{"allow_hosts":["a.com"]}"#,
+    )
+    .await;
+    assert_eq!(answer.code(), "not_supported");
+    assert!(store.list().await.unwrap().is_empty());
 }

@@ -1,5 +1,6 @@
 //! A shell in a terminal, for people.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -21,7 +22,11 @@ use crate::protocol::{Response, Size, TerminalFrame, write_message};
 ///
 /// # Errors
 /// Fails if the terminal can't be made or the connection breaks.
-pub(crate) async fn run<S>(mut stream: S, size: Size) -> io::Result<()>
+pub(crate) async fn run<S>(
+    mut stream: S,
+    size: Size,
+    env: &BTreeMap<String, String>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -40,6 +45,7 @@ where
     // `setsid --ctty` makes this the shell's own terminal, so Ctrl-C and job control work.
     let mut child = Command::new("setsid")
         .args(["--ctty", "--wait", shell, "-i"])
+        .envs(env)
         .env("TERM", "xterm-256color")
         .stdin(Stdio::from(shell_side.try_clone()?))
         .stdout(Stdio::from(shell_side.try_clone()?))

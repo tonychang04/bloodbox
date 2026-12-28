@@ -4,10 +4,12 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::outbound::Secret;
 use crate::sandboxes::Limits;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
@@ -19,7 +21,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
 )";
 
 /// Each step runs once. `user_version` counts the steps a database already has.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "
     ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
     ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default';
@@ -45,6 +47,11 @@ const MIGRATIONS: [&str; 3] = [
         port INTEGER NOT NULL,
         UNIQUE(sandbox_id, port)
     );
+    ",
+    "
+    ALTER TABLE sandboxes ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE sandboxes ADD COLUMN secrets TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE snapshots ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]';
     ",
 ];
 
@@ -107,7 +114,43 @@ pub struct Sandbox {
     pub image: String,
     pub cpus: u32,
     pub memory_mb: u32,
+    /// Whether everything on the internet can be reached.
     pub internet: bool,
+    /// The only hosts that can be reached, if `internet` is off.
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    /// The values are never sent to clients.
+    #[serde(default)]
+    pub secrets: Vec<Secret>,
+}
+
+/// Lists are stored as JSON.
+fn from_json<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, error.into()))
+}
+
+fn to_json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
+/// Unlike the JSON for clients, this has the values.
+fn secrets_to_json(secrets: &[Secret]) -> rusqlite::Result<String> {
+    let all: Vec<_> = secrets
+        .iter()
+        .map(
+            |Secret {
+                 host,
+                 header,
+                 value,
+             }| {
+                serde_json::json!({ "host": host, "header": header, "value": value })
+            },
+        )
+        .collect();
+    to_json(&all)
 }
 
 impl Sandbox {
@@ -123,6 +166,8 @@ impl Sandbox {
             cpus: row.get("cpus")?,
             memory_mb: row.get("memory_mb")?,
             internet: row.get("internet")?,
+            allow_hosts: from_json(row, "allow_hosts")?,
+            secrets: from_json(row, "secrets")?,
         })
     }
 }
@@ -137,6 +182,8 @@ pub struct Snapshot {
     pub cpus: u32,
     pub memory_mb: u32,
     pub internet: bool,
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
 }
 
 impl Snapshot {
@@ -149,6 +196,7 @@ impl Snapshot {
             cpus: row.get("cpus")?,
             memory_mb: row.get("memory_mb")?,
             internet: row.get("internet")?,
+            allow_hosts: from_json(row, "allow_hosts")?,
         })
     }
 }
@@ -331,7 +379,7 @@ impl Store {
                 }
                 transaction.execute(
                 "INSERT INTO sandboxes(id, name, state, reason, created_at, expires_at, image, cpus,
-                 memory_mb, internet) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 memory_mb, internet, allow_hosts, secrets) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     new.id,
                     new.name,
@@ -342,7 +390,9 @@ impl Store {
                     new.image,
                     new.cpus,
                     new.memory_mb,
-                    new.internet
+                    new.internet,
+                        to_json(&new.allow_hosts)?,
+                        secrets_to_json(&new.secrets)?
                 ],
             )?;
             }
@@ -522,8 +572,8 @@ impl Store {
                 return Ok(false);
             }
             transaction.execute(
-                "INSERT INTO snapshots(id, name, created_at, image, cpus, memory_mb, internet)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO snapshots(id, name, created_at, image, cpus, memory_mb, internet, allow_hosts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     new.id,
                     new.name,
@@ -531,7 +581,8 @@ impl Store {
                     new.image,
                     new.cpus,
                     new.memory_mb,
-                    new.internet
+                    new.internet,
+                    to_json(&new.allow_hosts)?
                 ],
             )?;
             transaction.commit()?;
