@@ -7,7 +7,7 @@ use crate::sandboxes::{
     DEFAULT_TIMEOUT_MINUTES, Error, Fork, Inner, NewSnapshot, Sandboxes, expiry, invalid, no_room,
     random_hex, timestamp, validate_name, validate_timeout, vm_spec, wrong_state,
 };
-use crate::store::{Move, Sandbox, Snapshot, State};
+use crate::store::{Move, STOPPED_WHILE_PAUSING, Sandbox, Snapshot, State};
 
 impl<O: Orchestrator> Sandboxes<O> {
     /// Saves a running sandbox with its memory and frees its CPUs and memory. It doesn't expire until
@@ -56,8 +56,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             if orchestrator.list().await?.contains(&id) {
                 store.cancel_pause(id).await?;
             } else {
-                let failure = "the sandbox stopped while it was being paused";
-                store.fail(id, State::Pausing, failure).await?;
+                store
+                    .fail(id, State::Pausing, STOPPED_WHILE_PAUSING)
+                    .await?;
             }
             return Err(Error::Backend(format!("could not pause: {reason}")));
         }

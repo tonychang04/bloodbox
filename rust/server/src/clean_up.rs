@@ -37,7 +37,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             let state = store.get(id.clone()).await?.map(|found| found.state);
             // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
             // delete what was saved.
-            if matches!(state, None | Some(State::Starting | State::Failed)) {
+            let is_left_over = matches!(state, None | Some(State::Starting | State::Failed));
+            // Only if it still runs: stopping one that just ended while it was being paused would delete its save.
+            if is_left_over && orchestrator.list().await?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");

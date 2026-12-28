@@ -510,3 +510,28 @@ async fn a_sandbox_can_be_paused_instead_of_deleted_when_its_time_is_up() {
     assert!(kept.expires_at.as_str() > "2026-12-01");
     assert_eq!(server.state(&made.id).await, State::Running);
 }
+
+#[tokio::test]
+async fn only_a_sandbox_that_may_be_saved_outlives_its_time() {
+    let server = Server::new();
+    let made: Sandbox = server
+        .ok("POST", "/sandboxes", r#"{"pause_on_timeout":true}"#)
+        .await;
+    for (id, reason) in [
+        ("crashed", "the VM stopped"),
+        ("saved", "the sandbox stopped while it was being paused"),
+    ] {
+        let over = Sandbox {
+            id: id.into(),
+            state: State::Starting,
+            expires_at: "2026-01-01T00:00:00Z".into(),
+            ..made.clone()
+        };
+        server.store.insert(vec![over], LIMITS).await.unwrap();
+        let failed = server.store.finish_start(id.into(), Err(reason.into()));
+        failed.await.unwrap();
+    }
+    server.sandboxes.clean_up().await.unwrap();
+    assert!(server.store.get("crashed".into()).await.unwrap().is_none());
+    assert_eq!(server.state("saved").await, State::Failed);
+}
