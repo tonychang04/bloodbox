@@ -40,6 +40,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Saving writes all of the sandbox's memory to the disk.
 const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a frozen VM gets to go on before it's ended.
+const UNFREEZE_TIMEOUT: Duration = Duration::from_mins(5);
 /// Saving is refused if less than this would be left for running sandboxes.
 const KEEP_FREE_DISK_MB: u64 = 1024;
 const DISK: &str = "disk.ext4";
@@ -351,15 +353,19 @@ impl Firecracker {
 
     /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
     async fn unfreeze(&self, id: &str) -> Result<(), VmError> {
-        let mut result = Ok(());
-        for _ in 0..3 {
-            result = self.set_running(id, true).await;
+        // Firecracker does one thing after another, so it only answers once a slow save is done.
+        let deadline = Instant::now() + UNFREEZE_TIMEOUT;
+        loop {
+            let result = self.set_running(id, true).await;
             if result.is_ok() {
                 return result;
             }
+            if Instant::now() > deadline || !self.is_alive(id) {
+                self.end_process(id).await?;
+                return result;
+            }
+            sleep(Duration::from_millis(100)).await;
         }
-        self.end_process(id).await?;
-        result
     }
 
     /// Writes the memory and state of a VM whose CPUs are paused.
@@ -478,9 +484,14 @@ impl Firecracker {
     }
 
     async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
-        self.set_running(id, false).await?;
-        // The VM is only frozen, so if anything here fails, it goes on and nothing is lost.
-        if let Err(error) = self.move_into(id, part).await {
+        let moved = async {
+            self.set_running(id, false).await?;
+            self.move_into(id, part).await
+        }
+        .await;
+        // The VM is only frozen, so if anything here fails, it goes on and nothing is lost. A request to freeze
+        // it that wasn't answered in time may still have worked.
+        if let Err(error) = moved {
             self.unfreeze(id).await?;
             return Err(error);
         }
@@ -499,8 +510,8 @@ impl Firecracker {
     }
 
     async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
-        self.set_running(id, false).await?;
         let saved = async {
+            self.set_running(id, false).await?;
             self.write_memory(id, part).await?;
             copy_disk(&self.vms.join(id).join(DISK), &part.join(COPY)).await
         }
@@ -954,6 +965,76 @@ mod tests {
         }
     }
 
+    fn firecracker(data: &Path) -> Firecracker {
+        Firecracker {
+            kernel: PathBuf::new(),
+            images: PathBuf::new(),
+            vms: data.join("vms"),
+            saved: data.join("saved"),
+            slots: 1,
+            running: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// Answers like Firecracker, but takes too long for the first requests, although it does what they ask.
+    /// The result tells whether the VM is frozen.
+    fn slow_api(vm: &Path, mut slow: u32) -> io::Result<Arc<Mutex<bool>>> {
+        let listener = UnixListener::bind(vm.join("api.sock"))?;
+        let frozen = Arc::new(Mutex::new(false));
+        let now = Arc::clone(&frozen);
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 1024];
+                let count = stream.read(&mut request).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&request[..count]).into_owned();
+                if request.contains("/vm ") {
+                    *now.lock().unwrap_or_else(PoisonError::into_inner) =
+                        request.contains("Paused");
+                }
+                if slow > 0 {
+                    slow -= 1;
+                    unanswered.push(stream);
+                    continue;
+                }
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            }
+        });
+        Ok(frozen)
+    }
+
+    /// Time that only passes while waiting is skipped.
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_goes_on_if_freezing_it_takes_too_long() -> io::Result<()> {
+        // More than three requests in a row can take too long.
+        for (slow, pause) in [(1, true), (1, false), (8, true), (8, false)] {
+            let data = tempfile::tempdir()?;
+            let firecracker = firecracker(data.path());
+            let vm = firecracker.vms.join("abc");
+            save(&vm, &[DISK])?;
+            fs::create_dir_all(&firecracker.saved)?;
+            let frozen = slow_api(&vm, slow)?;
+            assert!(firecracker.take_slot(&spec(false)).is_ok());
+            let process = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+            if let Some(vm) = firecracker.running().get_mut("abc") {
+                vm.process = Some(process);
+            }
+            let result = if pause {
+                firecracker.save_and_end("abc").await
+            } else {
+                let part = firecracker.saved.join("copy.part");
+                fs::create_dir(&part)?;
+                firecracker.snapshot_into("abc", &part).await
+            };
+            assert!(result.is_err_and(|error| error.0.contains("took too long")));
+            assert!(firecracker.is_alive("abc"), "slow {slow}, pause {pause}");
+            assert!(frozen.lock().is_ok_and(|frozen| !*frozen));
+            assert!(vm.join(DISK).exists());
+        }
+        Ok(())
+    }
+
     fn save(folder: &Path, files: &[&str]) -> io::Result<()> {
         fs::create_dir_all(folder)?;
         files
@@ -965,15 +1046,7 @@ mod tests {
     fn a_crash_never_loses_a_complete_save() -> io::Result<()> {
         let data = tempfile::tempdir()?;
         let (vms, saved) = (data.path().join("vms"), data.path().join("saved"));
-        let firecracker = Firecracker {
-            kernel: PathBuf::new(),
-            images: PathBuf::new(),
-            vms: vms.clone(),
-            saved: saved.clone(),
-            slots: 1,
-            running: Mutex::default(),
-            saving: tokio::sync::Mutex::default(),
-        };
+        let firecracker = firecracker(data.path());
         let all = [MEMORY, STATE, DISK];
         save(&saved.join("paused"), &all)?;
         // Only the last step was missing.
