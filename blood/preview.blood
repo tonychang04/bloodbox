@@ -58,17 +58,18 @@ pub fn correct_location(location: str, port: u16, link: str) -> str {
 }
 
 /// Opens the connection to a program in the sandbox.
-fn connect_port(id: str, port: u16) -> std.os.Fd
+fn connect_port(id: str, port: u16, mut cuts: u64) -> std.os.Fd
     needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError }
 {
     let _ = running_sandbox(id)?
-    open_stream(id, AgentRequest { kind: "connect", port })?
+    open_stream(id, AgentRequest { kind: "connect", port }, mut cuts)?
 }
 
-/// Sends a request after which the connection carries something else.
-fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError } {
+/// Sends a request after which the connection carries something else. It's dead once `Vm.cuts` isn't `cuts` anymore.
+fn open_stream(id: str, request: AgentRequest, mut cuts: u64) -> std.os.Fd needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError } {
     let saves = Records.saves(id)
     let fd = Vm.connect(id)?
+    cuts = Vm.cuts(id)
     errdefer std.sys.Net.close_quiet(move fd)
     let tx = std.bytes.Bytes.new()
     put_frame(mut tx, std.bytes.of_str(std.json.encode(request)))
@@ -118,14 +119,15 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
     defer LinkUse.leave(token)
     let refused = try {
         let .Some(shared) = Records.find_port(token)? else { fail missing("this link doesn't exist or was removed") }
-        let program = connect_port(shared.sandbox_id, shared.port) catch {
+        let cuts: u64 = 0
+        let program = connect_port(shared.sandbox_id, shared.port, mut cuts) catch {
             Problem { status: 400, .. } => fail backend("Nothing is listening on port ${shared.port} in this sandbox yet."),
             Problem { status, code, message } => fail Problem { status, code, message },
             RecordError { cause } => fail RecordError { cause },
             VmError { reason } => fail VmError { reason },
         }
         defer std.sys.Net.close_quiet(move program)
-        show_program(client, program, head.clone(), rest, shared)?
+        show_program(client, program, head.clone(), rest, shared, cuts)?
         Problem { status: 200, code: "", message: "" }
     } catch {
         Problem { status, code, message } => Problem { status, code, message },
@@ -146,10 +148,9 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
 
 /// Makes the request look like it comes from inside the sandbox. Many development servers refuse other host
 /// names.
-fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort)
+fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort, cuts: u64)
     needs { Records, Vm, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
 {
-    let cuts = Vm.cuts(shared.sandbox_id)
     let host = request.get("host") ?? ""
     let upgrade = request.get("upgrade")
     request.remove_hop_by_hop()

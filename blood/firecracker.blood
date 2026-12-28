@@ -27,7 +27,7 @@ const SAVE_MS: u64 = 300_000
 
 /// The process is 0 while the VM's disk is still being copied, and after the VM ended.
 @derive(Copy)
-struct RunningVm { slot: u32, memory_mb: u32, pid: u32, is_frozen: bool = false, cuts: u64 = 0 }
+struct RunningVm { slot: u32, memory_mb: u32, pid: u32, is_frozen: bool = false, will_be_cut: bool = false, cuts: u64 = 0 }
 
 @repr(C)
 @derive(Copy)
@@ -440,9 +440,15 @@ fn set_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id:
 }
 
 /// Saving makes the VM drop all its connections, but nobody closes them on this side.
+fn will_be_cut(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) {
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { will_be_cut: true, ..vm }) }
+    })
+}
+
 fn thaw(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) {
     std.sync.Shared.with_mutex(vms, { mut all =>
-        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { is_frozen: false, cuts: vm.cuts + 1, ..vm }) }
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { is_frozen: false, will_be_cut: false, cuts: vm.cuts + (if vm.will_be_cut { 1 } else { 0 }), ..vm }) }
     })
 }
 
@@ -466,9 +472,12 @@ fn connect_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, 
         while is_frozen(vms, id) { std.sys.Clock.sleep(std.time.millis(50)) }
         cuts = cuts_of(vms, id)
         match move (try connect_vm(folder, VSOCK_PORT)) {
-            .Ok(fd) => return move fd,
-            // Nothing was sent yet, so it can be tried again.
-            .Err(e) => if !is_frozen(vms, id) { fail e },
+            // If it was saved in between, this connection may be dead. Nothing was sent yet, so it can be tried again.
+            .Ok(fd) => {
+                if cuts_of(vms, id) == cuts && !is_frozen(vms, id) { return move fd }
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(e) => if cuts_of(vms, id) == cuts && !is_frozen(vms, id) { fail e },
         }
     }
 }
@@ -500,6 +509,7 @@ fn pause_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, dat
     // A request to freeze it that wasn't answered in time may still have worked.
     let written: Result<(), VmError> = try {
         set_running(folder, false)?
+        will_be_cut(vms, id)
         write_memory(folder, part)?
         // What an earlier resume left. It has no disk, so it can't be used anymore.
         remove_folder("$data/saved/$id")?
@@ -533,7 +543,7 @@ fn snapshot_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, 
 {
     let folder = "$data/vms/$id"
     set_frozen(vms, id, true)
-    let saved: Result<(), VmError> = try { set_running(folder, false)?; write_memory(folder, part)?; copy_disk("$folder/$DISK", "$part/$COPY")? }
+    let saved: Result<(), VmError> = try { set_running(folder, false)?; will_be_cut(vms, id); write_memory(folder, part)?; copy_disk("$folder/$DISK", "$part/$COPY")? }
     // Whatever happened, the sandbox has to go on.
     let goes_on = try unfreeze(vms, folder, id)
     saved?

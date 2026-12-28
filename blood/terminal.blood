@@ -42,16 +42,16 @@ fn serve_terminal(client: std.os.Fd, head: Head, rest: [u8], id: str, size: Term
 {
     let .Some(key) = head.get("sec-websocket-key") else { fail invalid("invalid_request", "this route needs a WebSocket") }
     let env = with_proxy(running_sandbox(id)?, std.Map.new<str, str>())
-    let shell = open_stream(id, AgentRequest { kind: "terminal", cols: size.cols, rows: size.rows, env })?
+    let cuts: u64 = 0
+    let shell = open_stream(id, AgentRequest { kind: "terminal", cols: size.cols, rows: size.rows, env }, mut cuts)?
     defer std.sys.Net.close_quiet(move shell)
     let tx = std.bytes.Bytes.new()
     if !http.write_websocket_upgrade(mut tx, key, "", date()) { fail invalid("invalid_request", "this route needs a WebSocket") }
     if !send_all(client, tx) { return }
-    connect_terminal(client, shell, rest, id)
+    connect_terminal(client, shell, rest, id, cuts)
 }
 
-fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8], id: str) needs { Vm, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let cuts = Vm.cuts(id)
+fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8], id: str, cuts: u64) needs { Vm, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let from_client = std.bytes.Bytes.new()
     from_client.push_bytes(rest)
     let from_shell = std.bytes.Bytes.new()
