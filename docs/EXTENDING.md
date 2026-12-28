@@ -77,6 +77,8 @@ old agent, so the server should still understand its answers. Docker sandboxes u
 
 ## Use the API
 
+For Python, TypeScript and AI agents, there are [SDKs](../sdk/README.md).
+
 Everything the website does is available over HTTP. Send
 `Authorization: Bearer $BLOODBOX_API_KEY` with every request. Only `GET /healthz`, which shows that the
 server is up, works without it.

@@ -24,7 +24,8 @@ $ bloodbox rm "$id"
   network. The Docker backend, for machines without KVM, doesn't have this protection.
 - **Limits and secrets:** allow only some websites, and let code use an API without seeing its key.
 - **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
-- **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
+- **Many ways to use it:** an HTTP API, a control panel in the browser, a command-line tool,
+  [Python and TypeScript SDKs, and an MCP server](sdk) for AI agents.
 - **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
 
 It doesn't have GPUs, user accounts or several servers.
@@ -61,6 +62,7 @@ Browser, command line or agent
 The server doesn't run as root. A small script sets up the network once, when the machine boots.
 
 - [Run it on your own server](docs/DEPLOY.md), including how much to oversell
+- [Use it from Python, TypeScript or an AI agent](sdk)
 - [Extend it](docs/EXTENDING.md) with images, backends and new actions, and the full API
 - [The design](docs/SPEC.md)
 

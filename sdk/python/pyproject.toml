@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodbox"
+version = "0.1.0"
+description = "Python client and MCP server for bloodbox, self-hosted sandboxes for AI agents"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+bloodbox-mcp = "bloodbox.mcp:main"
+
+[tool.setuptools]
+packages = ["bloodbox"]

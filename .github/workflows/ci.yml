@@ -34,6 +34,7 @@ jobs:
       - run: blood test
       - run: blood build bloodbox.main -o "$RUNNER_TEMP/bloodbox"
       - run: ../scripts/contract.sh "$RUNNER_TEMP/bloodbox"
+      - run: ../sdk/test.sh "$RUNNER_TEMP/bloodbox"
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -50,7 +51,8 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo build --locked
       - run: ../scripts/contract.sh target/debug/bloodbox
-      - run: shellcheck --severity=warning ../scripts/*.sh ../deploy/*.sh ../deploy/bloodbox-init
+      - run: ../sdk/test.sh target/debug/bloodbox
+      - run: shellcheck --severity=warning ../scripts/*.sh ../sdk/*.sh ../deploy/*.sh ../deploy/bloodbox-init
   # Real sandboxes, with both versions of the server. GitHub's Linux runners have KVM.
   e2e:
     runs-on: ubuntu-24.04
@@ -128,6 +130,7 @@ jobs:
           echo "::add-mask::$key"
           echo "BLOODBOX_API_KEY=$key" >> "$GITHUB_ENV"
       - run: sudo --preserve-env=BLOODBOX_API_KEY BLOODBOX_CLI="$SERVER" timeout 600 scripts/e2e.sh ${{ matrix.backend }}
+      - run: sdk/real.sh
       - name: Switch to the other version and back
         if: matrix.version == 'blood' && matrix.backend == 'firecracker'
         run: sudo --preserve-env=BLOODBOX_API_KEY timeout 300 scripts/switch.sh rust/target/release/bloodbox

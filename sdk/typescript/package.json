@@ -1,0 +1,17 @@
+{
+  "name": "bloodbox",
+  "version": "0.1.0",
+  "description": "TypeScript client for bloodbox, self-hosted sandboxes for AI agents",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
+  "files": ["dist/src"],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "tsc",
+    "test": "tsc && node --test dist/test/*.test.js"
+  },
+  "devDependencies": { "@types/node": "24.10.1", "typescript": "5.9.3" }
+}
