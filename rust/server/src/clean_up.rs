@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 
 use crate::orchestrator::{Orchestrator, VmError};
 use crate::sandboxes::{Error, Inner, Sandboxes, timestamp};
-use crate::store::{CRASHED_WHILE_PAUSING, STOPPED_WHILE_PAUSING, Sandbox, State};
+use crate::store::{CRASHED_WHILE_PAUSING, Sandbox, State};
 
 /// How long a sandbox goes on if it could not be paused when its time was up.
 const PAUSE_AGAIN_MINUTES: u32 = 5;
@@ -34,17 +34,11 @@ impl<O: Orchestrator> Sandboxes<O> {
             };
             // Read it now that nothing else can start or stop it. An older answer could be from before
             // the sandbox finished starting.
-            let found = store.get(id.clone()).await?;
-            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
-            // delete what was saved.
-            let is_left_over = found.is_none_or(|found| match found.state {
-                State::Starting => true,
-                State::Failed => {
-                    ![STOPPED_WHILE_PAUSING, CRASHED_WHILE_PAUSING].contains(&found.reason.as_str())
-                }
-                _ => false,
-            });
-            if is_left_over {
+            let state = store.get(id.clone()).await?.map(|found| found.state);
+            // Never one that was saved since the VMs were listed, because stopping it would delete that.
+            if matches!(state, None | Some(State::Starting | State::Failed))
+                && !orchestrator.saved().await?.contains(id)
+            {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");

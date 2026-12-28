@@ -596,13 +596,9 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
     for id in alive {
         if Busy.take(id) {
             defer Busy.release(id)
-            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
-            // delete what was saved.
-            let is_left_over = match Records.find(id)? {
-                .Some(found) => found.state == "starting" || (found.state == "failed" && found.reason != STOPPED_WHILE_PAUSING && found.reason != CRASHED_WHILE_PAUSING),
-                .None => true,
-            }
-            if is_left_over {
+            let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
+            // Never one that was saved since the VMs were listed, because stopping it would delete that.
+            if (state == "" || state == "starting" || state == "failed") && !Vm.saved()?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
             }
