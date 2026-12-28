@@ -598,9 +598,11 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
             defer Busy.release(id)
             // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
             // delete what was saved.
-            let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
-            // Only if it still runs: stopping one that just ended while it was being paused would delete its save.
-            if (state == "" || state == "starting" || state == "failed") && Vm.list()?.contains(id) {
+            let is_left_over = match Records.find(id)? {
+                .Some(found) => found.state == "starting" || (found.state == "failed" && found.reason != STOPPED_WHILE_PAUSING && found.reason != CRASHED_WHILE_PAUSING),
+                .None => true,
+            }
+            if is_left_over {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
             }
@@ -680,7 +682,7 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
             // Only a crash leaves these behind. If everything was saved, nothing is lost.
             if is_saved { let _ = Records.finish_pause(id, found.state, "")? }
             else if found.state == "starting" { let _ = Records.change(id, "starting", "failed", "the server stopped while this was starting")? }
-            else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", "the server stopped while this was being paused")? }
+            else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", CRASHED_WHILE_PAUSING)? }
         },
         _ => {},
     }
