@@ -44,7 +44,7 @@ Measure your own server with [`scripts/bench.py`](scripts/bench.py).
 | | |
 |---|---|
 | **Real microVMs** | Every sandbox has its own Linux kernel, with [Firecracker](https://firecracker-microvm.github.io) |
-| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later |
+| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later. With `--pause-on-timeout`, that also happens when its time is up, so no work is lost |
 | **Copy and save** | Start copies of a running sandbox, or new ones from a snapshot |
 | **Live terminal** | In your browser, or with `bloodbox shell` |
 | **Background programs** | Start a server, follow its output, and share it with a secret link |
