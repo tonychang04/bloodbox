@@ -9,6 +9,7 @@ import json
 import sys
 from collections.abc import Callable
 from dataclasses import asdict
+from http.client import HTTPException
 from typing import Any, TextIO
 
 from . import Bloodbox, BloodboxError, Sandbox
@@ -122,7 +123,7 @@ def _call(server: Bloodbox, name: str, args: dict[str, Any]) -> dict[str, Any]:
         found = run(server, dict(args))
         text = found if isinstance(found, str) else json.dumps(found, ensure_ascii=False)
         return {"content": [{"type": "text", "text": text}], "isError": False}
-    except (BloodboxError, OSError, ValueError, TypeError, AttributeError) as error:
+    except (BloodboxError, HTTPException, OSError, ValueError, TypeError, AttributeError) as error:
         # The agent can read this and try something else.
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
 

@@ -2,11 +2,14 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import unittest
 
 from bloodbox import Bloodbox, BloodboxError, Secret
+from bloodbox.mcp import answer
 
 
 class Client(unittest.TestCase):
@@ -68,6 +71,23 @@ class Client(unittest.TestCase):
         with self.assertRaises(BloodboxError) as missing:
             self.server.get("missing")
         self.assertEqual(missing.exception.code, "not_found")
+
+    def test_a_broken_answer_is_only_a_tool_error(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def cut_off() -> None:
+                connection, _ = listener.accept()
+                with connection:
+                    connection.recv(65536)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n[")
+
+            thread = threading.Thread(target=cut_off)
+            thread.start()
+            server = Bloodbox(f"http://127.0.0.1:{listener.getsockname()[1]}", "key")
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_sandboxes"}}
+            reply = answer(server, request)
+            thread.join()
+        assert reply is not None
+        self.assertTrue(reply["result"]["isError"])
 
     def test_an_agent_can_use_it_over_mcp(self) -> None:
         agent = subprocess.Popen(
