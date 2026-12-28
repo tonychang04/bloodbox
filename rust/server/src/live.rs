@@ -186,11 +186,12 @@ impl<O: Orchestrator> Sandboxes<O> {
         if port == 0 {
             return Err(invalid("invalid_port", "port must be from 1 to 65535"));
         }
-        if port == PROXY_PORT {
+        let found = self.get(id).await?;
+        let has_proxy = !found.allow_hosts.is_empty() || !found.secrets.is_empty();
+        if port == PROXY_PORT && has_proxy {
             let message = "this port is the sandbox's own proxy, which can add secrets";
             return Err(invalid("invalid_port", message));
         }
-        let found = self.get(id).await?;
         if !matches!(found.state, State::Running | State::Paused) {
             return Err(self.why_not(id).await);
         }

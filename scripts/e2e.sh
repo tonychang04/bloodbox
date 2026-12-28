@@ -93,7 +93,7 @@ link=$(api POST "/sandboxes/$first/ports" -d '{"port":8000}' | jq -r .url)
 page() { curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: ${link#http://}" "$url/"; }
 for _ in $(seq 20); do [ "$(page)" = 200 ] && break; sleep 0.5; done
 check "its web page opens with the link" 200 "$(page)"
-check "and not with another one" 404 "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: 0${link#http://?}" "$url/")"
+check "and not with another one" 404 "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: x${link#http://?}" "$url/")"
 check "its output goes on" yes "$(output "$server" 8 | grep -q 'GET / HTTP' && echo yes)"
 api DELETE "/sandboxes/$first/processes/$server" >/dev/null
 check "it can be stopped" 502 "$(page)"
@@ -202,23 +202,23 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   # Stays paused while the server restarts below.
   api POST "/sandboxes/$base/pause" >/dev/null
 
-  limited=$(create '{"memory_mb":256,"allow_hosts":["example.com","*.github.com"],"secrets":[{"host":"api.github.com","header":"Authorization","value":"Bearer e2e-secret"}]}')
+  limited=$(create '{"memory_mb":256,"allow_hosts":["example.com","*.cloudflare.com"],"secrets":[{"host":"www.cloudflare.com","header":"User-Agent","value":"e2e-secret"}]}')
   check "other sandboxes can use the proxy's port" "exit 0" "$(run "$first" 'timeout 2 python3 -m http.server 3128 >/dev/null 2>&1; [ $? = 124 ]')"
   check "a limited sandbox reaches an allowed host" reached "$(reach "$limited" https://example.com)"
   check "but no other host" blocked "$(reach "$limited" "-f https://www.wikipedia.org")"
   check "not even without the proxy" blocked "$(reach "$limited" "--noproxy '*' https://1.1.1.1")"
   check "it has no network device" "exit 1" "$(run "$limited" 'test -e /sys/class/net/eth0')"
-  ask() { run "$limited" "curl -s -m 20 -o /dev/null -w '%{http_code}' $1; echo" | head -1; }
-  # GitHub answers 200 without a key, and 401 for a wrong one. So 401 means that the secret was added.
-  check "without a secret, GitHub answers" 200 "$(ask https://api.github.com/zen)"
-  check "the proxy adds the secret" 401 "$(ask http://127.0.0.1:3128/api.github.com/zen)"
+  # This page shows the User-Agent that it got, so it proves that the proxy added the secret one.
+  agent() { run "$limited" "curl -s -m 20 -A mine $1/cdn-cgi/trace | grep uag=" | head -1; }
+  check "without a secret, a program sends its own header" uag=mine "$(agent https://www.cloudflare.com)"
+  check "the proxy adds the secret one" uag=e2e-secret "$(agent http://127.0.0.1:3128/www.cloudflare.com)"
   check "the sandbox can't find it" "exit 1" "$(run "$limited" "env | grep e2e-secret")"
   check "the API doesn't show it" 0 "$(api GET "/sandboxes/$limited" | grep -c e2e-secret || true)"
   check "its proxy can't be shared" invalid_port "$(api POST "/sandboxes/$limited/ports" -d '{"port":3128}' | jq -r .code)"
   api POST "/sandboxes/$limited/pause" >/dev/null
   api POST "/sandboxes/$limited/resume" >/dev/null
   check "the limits stay after a pause" "reached blocked" "$(reach "$limited" https://example.com) $(reach "$limited" "-f https://www.wikipedia.org")"
-  check "and so does the secret" 401 "$(ask http://127.0.0.1:3128/api.github.com/zen)"
+  check "and so does the secret" uag=e2e-secret "$(agent http://127.0.0.1:3128/www.cloudflare.com)"
   status DELETE "/sandboxes/$limited" >/dev/null
 
   limits=$(api GET /server)
