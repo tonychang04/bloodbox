@@ -1,0 +1,552 @@
+/// Runs each sandbox as a Firecracker microVM.
+///
+/// The server needs access to `/dev/kvm`, but not root. `deploy/network.sh` prepares one network device per
+/// slot as root when the machine boots, and sandboxes take the free ones.
+///
+/// A running microVM has a folder in `vms`, and a paused one or a snapshot has one in `saved`. The files are
+/// the same as in the Rust version, so both can use the same data folder, one after the other.
+namespace bloodbox
+
+const DISK: str = "disk.ext4"
+/// A disk that is still being copied.
+const COPY: str = "copy.ext4"
+const MEMORY: str = "memory"
+const STATE: str = "state"
+/// In the folder of a restored VM that hasn't run yet. Its disk still fits what was saved.
+const UNTOUCHED: str = "untouched"
+const VSOCK_PORT: u32 = 5000
+const SETUP_PORT: u32 = 1000
+pub const PROXY_VSOCK_PORT: u32 = 1080
+/// 50 MB/s each way, with a short burst.
+const NETWORK_BYTES_PER_SECOND: u64 = 52_428_800
+/// Saving is refused if less than this would be left for running sandboxes.
+const KEEP_FREE_DISK_MB: u64 = 1024
+const SAVE_MS: u64 = 300_000
+
+/// The process is 0 while the VM's disk is still being copied, and after the VM ended.
+@derive(Copy)
+struct RunningVm { slot: u32, memory_mb: u32, pid: u32 }
+
+@repr(C)
+@derive(Copy)
+struct ExitStatus { bits: i32 }
+
+pub shareable extern service Children {
+    fn waitpid(pid: i32, mut status: ExitStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+}
+
+const WNOHANG: i32 = 1
+
+fn new_vms() -> std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>> {
+    std.sync.Shared.new_mutex<std.Map<str, RunningVm>>(std.Map.new<str, RunningVm>())
+}
+
+fn new_saving() -> std.sync.Shared<std.sync.Mutex<u8>> { std.sync.Shared.new_mutex<u8>(0u8) }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn rename(from: str, to: str) needs { std.sys.Fs } fails { VmError } {
+    std.sys.Fs.rename(from, to) catch { e => fail io_failed(to, e) }
+}
+
+/// Whether a save has everything. The disk is always added last.
+fn is_complete(folder: str) -> bool needs { std.sys.Fs } {
+    exists("$folder/$DISK") && exists("$folder/$MEMORY") && exists("$folder/$STATE")
+}
+
+fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { VmError } {
+    let entries = std.sys.Fs.list(path) catch { e => fail io_failed(path, e) }
+    [entry.name.clone() for entry in entries]
+}
+
+/// Process IDs are reused, so this checks that the process really is this VM.
+fn kill_leftover(folder: str, id: str) needs { std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text("$folder/pid") catch { _ => return }
+    let pid = std.num.parse_u64(text.trim()) catch { _ => return }
+    let command = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return }
+    let words = std.text.from_utf8_lossy(command)
+    let program = words.split("\0").get_cloned(0) ?? ""
+    if program.ends_with("firecracker") && words.contains("\0$id\0") {
+        std.sys.Process.kill(pid, 9) catch { _ => {} }
+    }
+}
+
+/// Stops microVMs that an earlier server left behind. Never loses a complete save.
+fn remove_leftovers(data: str) needs { std.sys.Fs, std.sys.Process } fails { VmError } {
+    for id in folders_in("$data/vms")? {
+        let folder = "$data/vms/$id"
+        kill_leftover(folder, id)
+        // The server stopped in the middle of a resume.
+        if exists("$folder/$UNTOUCHED") && exists("$folder/$DISK") && exists("$data/saved/$id") {
+            rename("$folder/$DISK", "$data/saved/$id/$DISK")?
+        }
+        remove_folder(folder)?
+    }
+    for name in folders_in("$data/saved")? {
+        let folder = "$data/saved/$name"
+        if !is_complete(folder) { remove_folder(folder)? }
+        // The server stopped just before giving this its real name.
+        else if name.ends_with(".part") { rename(folder, folder[..folder.len() - 5])? }
+    }
+}
+
+fn prepare_firecracker(data: str) -> str needs { std.sys.Fs, std.sys.Process } fails { VmError } {
+    let real = std.sys.Fs.resolve(data) catch { e => fail io_failed("data folder", e) }
+    let kvm = std.sys.Fs.open("/dev/kvm", .ReadWrite) catch { e => fail io_failed("/dev/kvm", e) }
+    std.sys.Fs.close_quiet(move kvm)
+    if !exists("$real/vmlinux") { fail VmError { reason: "kernel: $real/vmlinux is missing" } }
+    for folder in ["vms", "saved"] {
+        std.sys.Fs.make_dir_all("$real/$folder") catch { e => fail io_failed(folder, e) }
+    }
+    remove_leftovers(real)?
+    real
+}
+
+/// Slot N uses the N-th block of four addresses in 172.30.0.0/16. Must match `deploy/network.sh`.
+struct SlotNetwork { device: str, host: str, guest: str, mac: str }
+
+fn slot_network(slot: u32) -> SlotNetwork {
+    let first = slot * 4
+    let (high, low) = (first / 256, first % 256)
+    SlotNetwork {
+        device: "bloodbox$slot",
+        host: "172.30.$high.${low + 1}",
+        guest: "172.30.$high.${low + 2}",
+        mac: "06:00:ac:1e:${std.enc.hex_str([high.to_u8()])}:${std.enc.hex_str([(low + 2).to_u8()])}",
+    }
+}
+
+/// The kernel sets up the network from its `ip=` option before anything else runs. Paths are relative to the
+/// VM's folder, which keeps socket paths short and lets a snapshot be restored in another folder.
+fn vm_config(kernel: str, spec: VmSpec, slot: u32) -> str {
+    let network = slot_network(slot)
+    let ip = if spec.internet { " ip=${network.guest}::${network.host}:255.255.255.252:sandbox:eth0:off" } else { "" }
+    let limit = "{\"bandwidth\":{\"size\":$NETWORK_BYTES_PER_SECOND,\"refill_time\":1000}}"
+    let interfaces = if spec.internet {
+        "[{\"iface_id\":\"eth0\",\"host_dev_name\":\"${network.device}\",\"guest_mac\":\"${network.mac}\",\"rx_rate_limiter\":$limit,\"tx_rate_limiter\":$limit}]"
+    } else { "[]" }
+    let args = "console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/usr/local/sbin/bloodbox-init$ip"
+    "{\"boot-source\":{\"kernel_image_path\":${std.json.encode(kernel)},\"boot_args\":\"$args\"},\"drives\":[{\"drive_id\":\"rootfs\",\"path_on_host\":\"$DISK\",\"is_root_device\":true,\"is_read_only\":false}],\"machine-config\":{\"vcpu_count\":${spec.cpus},\"mem_size_mib\":${spec.memory_mb}},\"network-interfaces\":$interfaces,\"vsock\":{\"guest_cid\":3,\"uds_path\":\"agent.sock\"}}"
+}
+
+/// Sends one request to Firecracker's API.
+fn vmm(folder: str, method: str, path: str, body: str, wait_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    let fd = connect_unix("$folder/api.sock")?
+    let socket = http.Socket.from_fd(move fd) catch { _ => fail VmError { reason: "firecracker: no connection" } }
+    defer http.Socket.close(move socket)
+    let deadline = std.sys.Clock.now() + wait_ms * NS_PER_MS
+    let request = "$method $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    socket.write_all(std.bytes.of_str(request), deadline) catch { _ => fail VmError { reason: "firecracker: it stopped listening" } }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if (try http.parse_reply(rx.view_of(), false)).ok() is .Some(reply) {
+            if reply.status >= 200 && reply.status < 300 { return }
+            fail VmError { reason: "firecracker: ${std.text.from_utf8_lossy(reply.body)}" }
+        }
+        let count = socket.read(mut rx, 65536, deadline) catch { _ => fail VmError { reason: "firecracker: $path took too long" } }
+        if count == 0 { fail VmError { reason: "firecracker: it stopped" } }
+    }
+}
+
+/// Pauses or continues the VM's CPUs.
+fn set_running(folder: str, running: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError } {
+    let state = if running { "Resumed" } else { "Paused" }
+    vmm(folder, "PATCH", "/vm", "{\"state\":\"$state\"}", 10_000)?
+}
+
+/// Writes the memory and state of a VM whose CPUs are paused.
+fn write_memory(folder: str, into: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError } {
+    vmm(folder, "PUT", "/snapshot/create", "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"$into/$STATE\",\"mem_file_path\":\"$into/$MEMORY\"}", SAVE_MS)?
+}
+
+/// Copies only the used parts, and shares them on filesystems that can (such as XFS and Btrfs).
+fn copy_disk(from: str, to: str) needs { std.sys.Process } fails { VmError } {
+    let _ = run_tool("cp", ["--reflink=auto", "--sparse=always", "--", from.clone(), to.clone()], 60)?
+}
+
+/// How much space a disk really takes. Its unused parts take none.
+fn disk_mb(path: str) -> u64 needs { std.sys.Process } fails { VmError } {
+    let blocks = std.num.parse_u64(run_tool("stat", ["-c", "%b", path.clone()], 10)?.trim()) catch { _ => fail VmError { reason: "disk: unknown size" } }
+    blocks * 512 / 1_048_576
+}
+
+/// Refuses if the disk could fill up, because running sandboxes write to it too.
+fn check_disk_space(data: str, needed_mb: u64) needs { std.sys.Process } fails { VmError } {
+    let sizes = run_tool("stat", ["-f", "-c", "%a %S", data.clone()], 10)?.trim().split(" ")
+    let blocks = std.num.parse_u64(sizes.get_cloned(0) ?? "") catch { _ => fail VmError { reason: "free space: unknown" } }
+    let size = std.num.parse_u64(sizes.get_cloned(1) ?? "") catch { _ => fail VmError { reason: "free space: unknown" } }
+    if blocks / 256 * size / 4096 < needed_mb + KEEP_FREE_DISK_MB {
+        fail VmError { reason: "not enough free disk space: this needs $needed_mb MB" }
+    }
+}
+
+/// Shares the saved memory with a new VM. The VM never changes these files, and they stay until nobody uses
+/// them, so the saved folder can be deleted while the VM runs.
+fn link_memory(saved: str, folder: str) needs { std.sys.Fs } fails { VmError } {
+    for file in [MEMORY, STATE] {
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$saved/$file"), std.path.OsPath.from_str("$folder/$file")) catch { e => fail io_failed("saved memory", e) }
+    }
+}
+
+/// Unused memory is all zeros. Without this, it would take real disk space.
+fn dig_holes(part: str) needs { std.sys.Process, std.sys.Stdio } {
+    let dug = try run_tool("fallocate", ["--dig-holes", "$part/$MEMORY"], 300)
+    if dug is .Err(e) { std.sys.Stdio.eprintln("bloodbox: $part takes more disk space than it needs: ${e.reason}") }
+}
+
+fn forget_process(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) {
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { pid: 0, ..vm }) }
+    })
+}
+
+/// Also collects a VM that has ended, so its process ID can't be mistaken for it later.
+fn is_alive(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> bool needs { Children } {
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        let vm = all.get_cloned(id) ?? RunningVm { slot: 0, memory_mb: 0, pid: 0 }
+        if vm.pid == 0 { false }
+        else {
+            let status = ExitStatus { bits: 0 }
+            let ended = Children.waitpid(vm.pid.to_i32(), mut status, WNOHANG) ?? vm.pid.to_i32()
+            if ended != 0 { all.insert(id.clone(), RunningVm { pid: 0, ..vm }) }
+            ended == 0
+        }
+    })
+}
+
+/// Reserves a network slot, so two sandboxes never share one.
+fn take_slot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, spec: VmSpec, slots: u32) -> u32 fails { VmError } {
+    let taken = std.sync.Shared.with_mutex(vms, { mut all =>
+        let used = [vm.slot for vm in all.values()]
+        let free: Option<u32> = .None
+        for slot in 0..slots { if free.is_none() && !used.contains(slot) { free = .Some(slot) } }
+        if free is .Some(slot) { all.insert(spec.id.clone(), RunningVm { slot, memory_mb: spec.memory_mb, pid: 0 }) }
+        free
+    })
+    taken ?? fail VmError { reason: "no free network slot" }
+}
+
+/// Starts the Firecracker process. What the VM prints is only needed if it doesn't boot.
+fn launch(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str, more: [str])
+    needs { std.sys.Process, std.sys.Fs } fails { VmError }
+{
+    let command = std.sys.command("firecracker")
+    for a in ["--api-sock", "api.sock", "--id", id.clone()] { std.sys.arg(mut command, a) }
+    for a in more { std.sys.arg(mut command, a) }
+    std.sys.in_dir(mut command, folder)
+    command.env = .Some(["PATH=/usr/local/bin:/usr/bin"])
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "$folder/console", append: true },
+        stderr: .File { path: "$folder/console", append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options) catch { e => fail io_failed("firecracker", e) }
+    let pid = match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child, .. }) => { std.sys.IoChild.abort(move child); fail VmError { reason: "firecracker: could not start" } },
+    }
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { pid, ..vm }) }
+    })
+    // Without this file, a crashed server's VM could never be found again.
+    std.sys.write_text("$folder/pid", "$pid") catch { e => fail io_failed("VM process ID", e) }
+    // If memory runs out, Linux should stop a sandbox and not the server.
+    std.sys.write_text("/proc/$pid/oom_score_adj", "500") catch { _ => {} }
+}
+
+fn end_process(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) needs { std.sys.Process, Children } {
+    let vm = std.sync.Shared.with_mutex(vms, { mut all => all.get_cloned(id) ?? RunningVm { slot: 0, memory_mb: 0, pid: 0 } })
+    if vm.pid == 0 { return }
+    std.sys.Process.kill(vm.pid.to_u64(), 9) catch { _ => {} }
+    let status = ExitStatus { bits: 0 }
+    let _ = Children.waitpid(vm.pid.to_i32(), mut status, 0) ?? 0
+    forget_process(vms, id)
+}
+
+fn last_line(folder: str) -> str needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/console") ?? [])
+    let found = "no output"
+    for line in text.lines() { if !line.trim().is_empty() { found = line.trim() } }
+    if found.len() > 300 { found[..found.floor_char_boundary(300)].clone() } else { found }
+}
+
+/// Waits until there is something to read. The time is in milliseconds.
+fn wait_readable(fd: std.os.Fd, wait_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), wait_ms) ?? 0) > 0
+}
+
+/// Connects to a vsock port in the VM. Firecracker answers with "OK <port>" and a line break. This reads one
+/// byte at a time, because everything after the line belongs to the agent.
+fn connect_vm(folder: str, port: u32) -> std.os.Fd needs { std.os.Libc, std.sys.Net } fails { VmError } {
+    let fd = connect_unix("$folder/agent.sock")?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("CONNECT $port\n")) catch { _ => fail VmError { reason: "agent: no connection" } }
+    let line = std.bytes.Bytes.new()
+    while line.len() < 32 {
+        if !wait_readable(fd, 2000) { fail VmError { reason: "agent: no answer" } }
+        let count = std.sys.Net.recv_upto(fd, mut line, 1) catch { _ => fail VmError { reason: "agent: no connection" } }
+        if count == 0 { fail VmError { reason: "agent: no connection" } }
+        if line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    if !(line.to_str() ?? "").starts_with("OK ") { fail VmError { reason: "agent: unexpected answer" } }
+    fd
+}
+
+fn can_connect(folder: str, port: u32) -> bool needs { std.os.Libc, std.sys.Net } {
+    match move (try connect_vm(folder, port)) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+fn wait_for_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str)
+    needs { Children, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { VmError }
+{
+    for _ in 0..1000 {
+        if !is_alive(vms, id) { fail VmError { reason: "the VM stopped while booting: ${last_line(folder)}" } }
+        if can_connect(folder, VSOCK_PORT) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail VmError { reason: "the VM did not boot in time" }
+}
+
+/// Loads the saved memory and state into a new process, but doesn't let it run yet. Until then, the disk
+/// stays unchanged and everything can be tried again.
+fn restore(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, spec: VmSpec, slot: u32)
+    needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    launch(vms, folder, spec.id, [])?
+    for _ in 0..2000 {
+        if exists("$folder/api.sock") { break }
+        if !is_alive(vms, spec.id) { fail VmError { reason: "firecracker did not start: ${last_line(folder)}" } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let network = if spec.internet {
+        ",\"network_overrides\":[{\"iface_id\":\"eth0\",\"host_dev_name\":\"${slot_network(slot).device}\"}]"
+    } else { "" }
+    vmm(folder, "PUT", "/snapshot/load", "{\"snapshot_path\":\"$STATE\",\"mem_backend\":{\"backend_type\":\"File\",\"backend_path\":\"$MEMORY\"}$network}", SAVE_MS)?
+}
+
+/// Lets a restored VM run, then corrects its clock and its address.
+fn run_restored(folder: str, spec: VmSpec, slot: u32)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    // This has to come first. If the VM ran while the mark was still there, a crash could combine a changed
+    // disk with the old memory.
+    std.sys.Fs.remove("$folder/$UNTOUCHED") catch { e => if !(e.kind is .NotFound) { fail io_failed("VM folder", e) } }
+    set_running(folder, true)?
+    let network = slot_network(slot)
+    let address = if spec.internet { "{\"guest\":\"${network.guest}\",\"prefix\":30,\"gateway\":\"${network.host}\"}" } else { "null" }
+    let setup = "{\"now_ms\":${std.sys.Clock.wall().ns / 1_000_000},\"address\":$address}"
+    let answer = ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], 10_000)?
+    if answer.reply.kind != "written" { fail VmError { reason: "setup after restoring: ${answer.reply.message}" } }
+    if !can_connect(folder, VSOCK_PORT) { fail VmError { reason: "agent: no answer after restoring" } }
+    offer_proxy(folder, spec)?
+}
+
+/// Without this, a program could think that it has the proxy and get no answer.
+fn offer_proxy(folder: str, spec: VmSpec) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError } {
+    if spec.allow_hosts.is_empty() && spec.secrets.is_empty() { return }
+    let too_old = VmError { reason: "this sandbox's image or snapshot is too old for allow_hosts and secrets" }
+    let answer = ask_over(connect_vm(folder, VSOCK_PORT)?, std.json.encode(AgentRequest { kind: "start_proxy" }), [], 10_000) catch { _ => fail too_old }
+    if answer.reply.kind != "written" { fail VmError { reason: "proxy in the sandbox: ${answer.reply.message}" } }
+}
+
+fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, spec: VmSpec, slot: u32)
+    needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    let folder = "$data/vms/${spec.id}"
+    std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail io_failed("VM folder", e) }
+    Proxies.open(spec, "$folder/agent.sock_$PROXY_VSOCK_PORT")?
+    let source = if spec.snapshot.is_empty() { "$data/images/${spec.image}.ext4" } else { "$data/saved/${spec.snapshot}/$DISK" }
+    check_disk_space(data, disk_mb(source)?)?
+    copy_disk(source, "$folder/$DISK")?
+    if spec.snapshot.is_empty() {
+        std.sys.write_text("$folder/config.json", vm_config("$data/vmlinux", spec, slot)) catch { e => fail io_failed("VM config", e) }
+        launch(vms, folder, spec.id, ["--config-file", "config.json"])?
+        wait_for_agent(vms, folder, spec.id)?
+        offer_proxy(folder, spec)?
+    } else {
+        link_memory("$data/saved/${spec.snapshot}", folder)?
+        restore(vms, folder, spec, slot)?
+        run_restored(folder, spec, slot)?
+    }
+}
+
+/// Without the helper in the VM, a save could never be used. Images from an older version don't have it.
+fn check_setup(folder: str) needs { std.os.Libc, std.sys.Net } fails { VmError } {
+    if !can_connect(folder, SETUP_PORT) { fail VmError { reason: "this sandbox's image is too old for this. Build the image again." } }
+}
+
+/// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
+fn unfreeze(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str)
+    needs { Children, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    for _ in 0..3 { if (try set_running(folder, true)).is_ok() { return } }
+    end_process(vms, id)
+    fail VmError { reason: "the VM could not go on after saving" }
+}
+
+/// Everything slow comes before the VM ends. The disk goes last, because it makes the save complete.
+fn pause_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str, part: str)
+    needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
+{
+    let folder = "$data/vms/$id"
+    set_running(folder, false)?
+    let written = try write_memory(folder, part)
+    if move written is .Err(e) { unfreeze(vms, folder, id)?; fail e }
+    dig_holes(part)
+    end_process(vms, id)
+    // What an earlier resume left. It has no disk, so it can't be used anymore.
+    remove_folder("$data/saved/$id")?
+    rename("$folder/$DISK", "$part/$DISK")?
+    rename(part, "$data/saved/$id")?
+}
+
+fn save_and_end(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str)
+    needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
+{
+    let memory = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.memory_mb.to_u64(), .None => 0 } })
+    check_disk_space(data, memory)?
+    let part = "$data/saved/$id.part"
+    std.sys.Fs.create_dir_mode(part, 0o700) catch { e => fail io_failed("saved folder", e) }
+    let paused = try pause_into(vms, data, id, part)
+    if paused.is_err() {
+        // A complete save gets its name when the server starts again.
+        if !is_complete(part) { remove_folder(part)? }
+        if is_alive(vms, id) { return paused? }
+    }
+    forget_vm(vms, data, id)?
+    paused?
+}
+
+fn snapshot_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str, part: str)
+    needs { Children, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
+{
+    let folder = "$data/vms/$id"
+    set_running(folder, false)?
+    let saved: Result<(), VmError> = try { write_memory(folder, part)?; copy_disk("$folder/$DISK", "$part/$COPY")? }
+    // Whatever happened, the sandbox has to go on.
+    let goes_on = try unfreeze(vms, folder, id)
+    saved?
+    // Then the copy is all that's left of the sandbox, so keep it.
+    if goes_on.is_err() { std.sys.Stdio.eprintln("bloodbox: sandbox $id was saved, but then stopped") }
+    dig_holes(part)
+    rename("$part/$COPY", "$part/$DISK")?
+}
+
+/// Removes everything of a VM that isn't running anymore. Only then can another one use its network slot.
+fn forget_vm(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str) needs { Proxies, std.sys.Fs } fails { VmError } {
+    Proxies.close(id)
+    remove_folder("$data/vms/$id")?
+    std.sync.Shared.with_mutex(vms, { mut all => let _ = all.remove(id) })
+}
+
+fn resume_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, spec: VmSpec, slot: u32)
+    needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    let (folder, saved) = ("$data/vms/${spec.id}", "$data/saved/${spec.id}")
+    std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail io_failed("VM folder", e) }
+    std.sys.write_text("$folder/$UNTOUCHED", "") catch { e => fail io_failed("VM folder", e) }
+    Proxies.open(spec, "$folder/agent.sock_$PROXY_VSOCK_PORT")?
+    link_memory(saved, folder)?
+    rename("$saved/$DISK", "$folder/$DISK")?
+    restore(vms, folder, spec, slot)?
+}
+
+pub layer Vm.Firecracker(folder: str, slots: u32): Vm
+    needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
+{
+    let data: str = prepare_firecracker(folder)?
+    let vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>> = new_vms()
+    /// Held while saving, so two saves can't both count on the same free disk space.
+    let saving: std.sync.Shared<std.sync.Mutex<u8>> = new_saving()
+
+    fn start(spec: VmSpec) fails { VmError } {
+        let slot = take_slot(vms, spec, slots)?
+        let booted = try boot(vms, data, spec, slot)
+        if move booted is .Err(e) {
+            end_process(vms, spec.id)
+            forget_vm(vms, data, spec.id)?
+            fail e
+        }
+    }
+
+    fn stop(id: str) fails { VmError } {
+        end_process(vms, id)
+        remove_folder("$data/saved/$id")?
+        forget_vm(vms, data, id)?
+    }
+
+    fn list() -> Vec<str> {
+        let ids = std.sync.Shared.with_mutex(vms, { mut all => all.keys() })
+        [id.clone() for id in ids if is_alive(vms, id)]
+    }
+
+    fn images() -> Vec<str> fails { VmError } {
+        let names = [name[..name.len() - 5].clone() for name in folders_in("$data/images")? if name.ends_with(".ext4") && !name.starts_with(".")]
+        names.sort()
+        names
+    }
+
+    fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } {
+        ask_over(connect_vm("$data/vms/$id", VSOCK_PORT)?, std.json.encode(request), body, wait_ms)?
+    }
+    fn connect(id: str) -> std.os.Fd fails { VmError } { connect_vm("$data/vms/$id", VSOCK_PORT)? }
+    fn can_filter() -> bool { true }
+    fn can_save() -> bool { true }
+
+    fn pause(id: str) fails { VmError } {
+        check_setup("$data/vms/$id")?
+        std.sync.Shared.with_mutex(saving, { mut _held => save_and_end(vms, data, id)? })
+    }
+
+    fn resume(spec: VmSpec) fails { VmError } {
+        let slot = take_slot(vms, spec, slots)?
+        let (running, saved) = ("$data/vms/${spec.id}", "$data/saved/${spec.id}")
+        let loaded = try resume_into(vms, data, spec, slot)
+        if move loaded is .Err(e) {
+            end_process(vms, spec.id)
+            // The VM never ran, so its disk still fits the saved memory.
+            if exists("$running/$DISK") { rename("$running/$DISK", "$saved/$DISK")? }
+            forget_vm(vms, data, spec.id)?
+            fail e
+        }
+        let ran = try run_restored(running, spec, slot)
+        if move ran is .Err(e) {
+            // It ran, so its disk may have changed. Save it again as it is now.
+            let again = try save_and_end(vms, data, spec.id)
+            if move again is .Err(problem) {
+                end_process(vms, spec.id)
+                remove_folder(saved)?
+                forget_vm(vms, data, spec.id)?
+                fail VmError { reason: "${e.reason}. It could not be saved again: ${problem.reason}" }
+            }
+            fail e
+        }
+        remove_folder(saved)?
+    }
+
+    fn snapshot(id: str, saved_as: str) fails { VmError } {
+        check_setup("$data/vms/$id")?
+        std.sync.Shared.with_mutex(saving, { mut _held =>
+            let memory = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.memory_mb.to_u64(), .None => 0 } })
+            check_disk_space(data, memory + disk_mb("$data/vms/$id/$DISK")?)?
+            let part = "$data/saved/$saved_as.part"
+            std.sys.Fs.create_dir_mode(part, 0o700) catch { e => fail io_failed("saved folder", e) }
+            let saved = try snapshot_into(vms, data, id, part)
+            if move saved is .Err(e) { remove_folder(part)?; fail e }
+            rename(part, "$data/saved/$saved_as")?
+        })
+    }
+
+    fn saved() -> Vec<str> fails { VmError } {
+        [name.clone() for name in folders_in("$data/saved")? if !name.ends_with(".part") && is_complete("$data/saved/$name")]
+    }
+    fn delete_saved(id: str) fails { VmError } { remove_folder("$data/saved/$id")? }
+}

@@ -9,16 +9,31 @@ use bloodbox_agent::protocol::{
     Command, ErrorKind, MAX_FILE_BYTES, MAX_OUTPUT_BYTES, Process, Request, Response, Size,
     TerminalFrame, read_message, write_message,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::JoinHandle;
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+/// Connects to an agent in this process. With `AGENT_SOCKET`, connects to one that already runs there instead, so
+/// these tests also work for the Blood version.
+async fn connect(background: &Background) -> (Box<dyn Stream>, JoinHandle<std::io::Result<()>>) {
+    if let Ok(socket) = std::env::var("AGENT_SOCKET") {
+        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        return (Box::new(stream), tokio::spawn(async { Ok(()) }));
+    }
+    let (here, there) = tokio::io::duplex(64 * 1024);
+    let background = background.clone();
+    let agent = tokio::spawn(async move { bloodbox_agent::serve(there, &background).await });
+    (Box::new(here), agent)
+}
 
 async fn ask(request: Request, body: &[u8]) -> (Response, Vec<u8>) {
     ask_agent(&Background::default(), request, body).await
 }
 
 async fn ask_agent(background: &Background, request: Request, body: &[u8]) -> (Response, Vec<u8>) {
-    let (mut here, there) = tokio::io::duplex(64 * 1024);
-    let background = background.clone();
-    let agent = tokio::spawn(async move { bloodbox_agent::serve(there, &background).await });
+    let (mut here, agent) = connect(background).await;
     write_message(&mut here, &request, body).await.unwrap();
     let answer = read_message(&mut here).await.unwrap();
     agent.await.unwrap().unwrap();
@@ -276,15 +291,18 @@ async fn file_problems_are_reported() {
 
 #[tokio::test]
 async fn a_huge_or_cut_off_message_is_refused() {
-    let (mut here, there) = tokio::io::duplex(64);
-    let agent =
-        tokio::spawn(async move { bloodbox_agent::serve(there, &Background::default()).await });
+    if std::env::var("AGENT_SOCKET").is_ok() {
+        // Another process can only be seen from outside: it closes the connection.
+        let (mut here, _) = connect(&Background::default()).await;
+        here.write_u32(u32::MAX).await.unwrap();
+        assert_eq!(here.read(&mut [0; 1]).await.unwrap_or(0), 0);
+        return;
+    }
+    let (mut here, agent) = connect(&Background::default()).await;
     here.write_u32(u32::MAX).await.unwrap();
     assert!(agent.await.unwrap().is_err());
 
-    let (mut here, there) = tokio::io::duplex(64);
-    let agent =
-        tokio::spawn(async move { bloodbox_agent::serve(there, &Background::default()).await });
+    let (mut here, agent) = connect(&Background::default()).await;
     here.write_u32(10).await.unwrap();
     here.write_all(b"abc").await.unwrap();
     drop(here);
@@ -457,8 +475,7 @@ async fn a_program_that_listens_can_be_reached() {
         let (mut from, mut to) = client.split();
         tokio::io::copy(&mut from, &mut to).await.unwrap();
     });
-    let (mut here, there) = tokio::io::duplex(1024);
-    tokio::spawn(async move { bloodbox_agent::serve(there, &Background::default()).await });
+    let (mut here, _agent) = connect(&Background::default()).await;
     write_message(&mut here, &Request::Connect { port }, b"")
         .await
         .unwrap();
@@ -498,9 +515,7 @@ async fn terminal_frames_survive_the_trip() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_terminal_runs_a_shell() {
-    let (mut here, there) = tokio::io::duplex(64 * 1024);
-    let agent =
-        tokio::spawn(async move { bloodbox_agent::serve(there, &Background::default()).await });
+    let (mut here, agent) = connect(&Background::default()).await;
     let size = Size { cols: 90, rows: 30 };
     write_message(
         &mut here,

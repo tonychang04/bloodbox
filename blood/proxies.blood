@@ -1,0 +1,76 @@
+/// The proxies of sandboxes with limited internet access. Each one is a socket that Firecracker connects to
+/// when a program in the sandbox uses its proxy. The server accepts their connections with all others.
+namespace bloodbox
+
+/// The same as one direction of a network device.
+const BYTES_PER_SECOND: u64 = 52_428_800
+/// Unused time adds up to one second, so short bursts are fast.
+const BURST_NS: u64 = 1_000_000_000
+
+pub struct Proxy { pub id: str, pub listener: i32, pub allow_hosts: Vec<str>, pub secrets: Vec<Secret>, priv paid_until: u64 = 0 }
+
+pub shareable service Proxies {
+    /// Does nothing if the sandbox has no rules.
+    fn open(spec: VmSpec, path: str) fails { VmError }
+    fn close(id: str)
+    /// Takes one waiting connection. Returns -1 if there is none, or if the proxy was closed just now.
+    fn accept(id: str) -> i32
+    fn all() -> Vec<Proxy>
+    fn is_open(id: str) -> bool
+    /// Counts bytes that a sandbox moved, and returns how many nanoseconds to wait before the next ones.
+    fn spend(id: str, bytes: u64) -> u64
+}
+
+fn no_proxies() -> std.sync.Shared<std.sync.Mutex<Vec<Proxy>>> { std.sync.Shared.new_mutex<Vec<Proxy>>([]) }
+
+pub layer Proxies.Live: Proxies needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let open_ones: std.sync.Shared<std.sync.Mutex<Vec<Proxy>>> = no_proxies()
+
+    fn open(spec: VmSpec, path: str) fails { VmError } {
+        if spec.allow_hosts.is_empty() && spec.secrets.is_empty() { return }
+        let fd = std.os.unix_listen(path, 64) catch { std.os.Errno { code } => fail VmError { reason: "proxy: errno $code" } }
+        let listener = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            all.push(Proxy { id: spec.id.clone(), listener, allow_hosts: spec.allow_hosts.clone(), secrets: spec.secrets.clone() })
+        })
+    }
+
+    fn close(id: str) {
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            for proxy in all { if proxy.id == id { std.sys.Net.close_quiet(std.os.from_raw(proxy.listener)) } }
+            all.retain { proxy => proxy.id != id }
+        })
+    }
+
+    fn accept(id: str) -> i32 {
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            let accepted: i32 = -1
+            for proxy in all {
+                if proxy.id == id {
+                    let listener = std.os.from_raw(proxy.listener)
+                    accepted = match move (try std.os.unix_accept(listener)) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+                    let _ = std.os.into_raw(move listener)
+                }
+            }
+            accepted
+        })
+    }
+
+    fn is_open(id: str) -> bool { std.sync.Shared.with_mutex(open_ones, { mut all => all.any({ proxy => proxy.id == id }) }) }
+
+    fn spend(id: str, bytes: u64) -> u64 {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(open_ones, { mut all =>
+            let wait: u64 = 0
+            for i in 0..all.len() {
+                if all[i].id == id {
+                    all[i].paid_until = std.num.max(all[i].paid_until, now) + bytes * 1_000_000_000 / BYTES_PER_SECOND
+                    if all[i].paid_until > now + BURST_NS { wait = all[i].paid_until - now - BURST_NS }
+                }
+            }
+            wait
+        })
+    }
+
+    fn all() -> Vec<Proxy> { std.sync.Shared.with_mutex(open_ones, { mut all => all.clone() }) }
+}

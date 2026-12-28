@@ -1,0 +1,60 @@
+/// Reads, writes and lists files.
+namespace agent
+
+fn answer(kind: str, move body: Vec<u8>) -> bloodbox.AgentAnswer { bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: kind.clone() }, body } }
+
+fn read_file(path: str) -> bloodbox.AgentAnswer needs { std.sys.Fs } fails { Failure } {
+    // Opening a pipe that nobody writes to would otherwise wait forever.
+    let file = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail io_failure(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let found = std.sys.Fs.stat_fd(file) catch { e => fail io_failure(e) }
+    if !(found.kind is .File) { fail invalid("not a regular file") }
+    let body = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Fs.read_some(file, mut body) catch { e => fail io_failure(e) }
+        if count == 0 { break }
+        if body.len() > MAX_FILE { fail invalid("the file is larger than 5 MB") }
+    }
+    answer("file", std.bytes.Bytes.into_vec(move body))
+}
+
+/// Creates missing folders and replaces an existing file. If something goes wrong, such as a full disk, the
+/// existing file stays as it was.
+fn write_file(path: str, body: [u8]) -> bloodbox.AgentAnswer needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Failure } {
+    // Follows links, so the file they point to is replaced and not the link.
+    if (try std.sys.Fs.read_link(path)).is_ok() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_err() { fail invalid("the path is a broken link") }
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    let existing = (try std.sys.Fs.stat(real)).ok()
+    if existing is .Some(found) && !(found.kind is .File) { fail invalid("not a regular file") }
+    let folder = std.path.parent(real) catch { _ => fail invalid("not a file name") }
+    if real.ends_with("/") { fail invalid("not a file name") }
+    std.sys.Fs.make_dir_all(folder) catch { e => fail io_failure(e) }
+    let random = std.sys.Random.bytes(8) catch { _ => fail Failure { kind: "other", message: "no random name" } }
+    let temporary = "$folder/.bloodbox-${std.enc.hex_str(random)}"
+    let mode: u32 = if existing is .Some(found) { found.mode.to_u32() & 0o7777 } else { 0o644 }
+    let written: Result<(), std.sys.IoError> = try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, mode)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, body)?
+        std.sys.Fs.rename(temporary, real)?
+    }
+    if written is .Err(e) {
+        // It may not exist, so failing is fine.
+        std.sys.Fs.remove(temporary) catch { _ => {} }
+        fail io_failure(e)
+    }
+    answer("written", [])
+}
+
+fn list_files(path: str) -> bloodbox.AgentAnswer needs { std.sys.Fs } fails { Failure } {
+    let names = std.sys.Fs.list(path) catch { e => fail io_failure(e) }
+    if names.len() > 1000 { fail invalid("the folder has more than 1000 entries") }
+    let entries: Vec<bloodbox.FileEntry> = []
+    for entry in names {
+        // It may have been deleted since it was listed.
+        let found = std.sys.Fs.stat("$path/${entry.name}") catch { _ => continue }
+        entries.push(bloodbox.FileEntry { name: entry.name.clone(), is_dir: found.kind is .Dir, bytes: if found.kind is .File { found.len } else { 0 } })
+    }
+    entries.sort_by { a, b => if a.is_dir != b.is_dir { if a.is_dir { Ordering.Less } else { Ordering.Greater } } else { a.name.cmp(b.name) } }
+    bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "files", entries }, body: [] }
+}

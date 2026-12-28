@@ -1,0 +1,259 @@
+/// What a VM backend has to do, and a fake one for tests.
+namespace bloodbox
+
+/// Why a backend could not do something. API clients can see this text.
+@derive(Eq, Show)
+pub struct VmError { pub reason: str }
+
+@derive(Eq, Show)
+pub struct VmSpec {
+    /// 32 lowercase hexadecimal digits.
+    pub id: str,
+    pub image: str = "default",
+    pub cpus: u32 = 1,
+    pub memory_mb: u32 = 512,
+    pub internet: bool = true,
+    /// Start from this snapshot instead of the image. Empty means the image.
+    pub snapshot: str = "",
+    /// What the proxy lets through.
+    pub allow_hosts: Vec<str> = [],
+    pub secrets: Vec<Secret> = [],
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct TerminalSize { pub cols: u16 = 80, pub rows: u16 = 24 }
+
+/// Everything the server can ask the agent in a sandbox. The agent ignores what a request doesn't need.
+@derive(std.Json)
+pub struct AgentRequest {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub command: str = "",
+    pub env: std.Map<str, str> = std.Map.new<str, str>(),
+    pub cwd: Option<str> = .None,
+    pub timeout_seconds: u32 = 0,
+    pub path: str = "",
+    pub id: u32 = 0,
+    pub offset: u64 = 0,
+    pub wait_ms: u32 = 0,
+    pub cols: u16 = 0,
+    pub rows: u16 = 0,
+    pub port: u16 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileEntry { pub name: str, pub is_dir: bool, pub bytes: u64 }
+
+/// A program that runs in the background.
+@derive(std.Json, Eq, Show)
+pub struct Program {
+    pub id: u32 = 0,
+    pub command: str = "",
+    pub running: bool = false,
+    pub exit_code: Option<i32> = .None,
+}
+
+/// Everything the agent can answer.
+@derive(std.Json)
+pub struct AgentReply {
+    @std.Json(rename: "type")
+    pub kind: str = "",
+    pub exit_code: Option<i32> = .None,
+    pub timed_out: bool = false,
+    pub truncated: bool = false,
+    pub stdout_bytes: u64 = 0,
+    pub entries: Vec<FileEntry> = [],
+    pub process: Program = Program {},
+    pub all: Vec<Program> = [],
+    pub offset: u64 = 0,
+    pub message: str = "",
+    // The kind of an error, or the fields of a single program.
+    @std.Json(rename: "kind")
+    pub error_kind: str = "",
+    pub id: u32 = 0,
+    pub command: str = "",
+    pub running: bool = false,
+}
+
+pub struct AgentAnswer { pub reply: AgentReply, pub body: Vec<u8> }
+
+pub shareable service Vm {
+    /// Returns once the agent in the sandbox can be reached. Cleans up after itself if it fails.
+    fn start(spec: VmSpec) fails { VmError }
+    /// Succeeds if the VM is already gone, so a failed delete can be retried. Also deletes what was saved.
+    fn stop(id: str) fails { VmError }
+    /// The IDs of all running sandboxes.
+    fn list() -> Vec<str> fails { VmError }
+    /// The images a sandbox can start from.
+    fn images() -> Vec<str> fails { VmError }
+    /// Sends one request to the agent and waits for its answer.
+    fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError }
+    /// Connects to the agent, for requests after which the connection carries something else.
+    fn connect(id: str) -> std.os.Fd from {} fails { VmError }
+    /// Whether sandboxes can use the proxy to the outside.
+    fn can_filter() -> bool
+    /// Whether the operations below work.
+    fn can_save() -> bool
+    /// Saves a running sandbox with its memory, under its own ID, and stops it. If this fails, `list` tells
+    /// whether the sandbox is still running.
+    fn pause(id: str) fails { VmError }
+    /// Continues a paused sandbox. If this fails, `saved` tells whether it can be tried again.
+    fn resume(spec: VmSpec) fails { VmError }
+    /// Saves a copy of a running sandbox under a new ID. The sandbox keeps running.
+    fn snapshot(id: str, saved_as: str) fails { VmError }
+    /// The IDs of everything that is completely saved.
+    fn saved() -> Vec<str> fails { VmError }
+    /// Succeeds if it's already gone. Sandboxes made from it keep working.
+    fn delete_saved(id: str) fails { VmError }
+}
+
+struct FakeBox { files: std.Map<str, Vec<u8>>, programs: Vec<Program> }
+
+struct FakeState { running: std.Map<str, FakeBox>, saved: std.Map<str, FakeBox> }
+
+fn new_fake() -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    std.sync.Shared.new_mutex<FakeState>(FakeState { running: std.Map.new<str, FakeBox>(), saved: std.Map.new<str, FakeBox>() })
+}
+
+fn fake_error(kind: str, message: str) -> AgentAnswer {
+    AgentAnswer { reply: AgentReply { kind: "error", error_kind: kind.clone(), message: message.clone() }, body: [] }
+}
+
+fn fake_list(files: std.Map<str, Vec<u8>>, path: str) -> AgentAnswer {
+    if files.contains(path) { return fake_error("invalid", "not a folder") }
+    let folder = if path.ends_with("/") { path.clone() } else { "$path/" }
+    // The same folder can hold many files, so this lists it once.
+    let entries: std.Map<str, FileEntry> = std.Map.new<str, FileEntry>()
+    files.for_each { file, content =>
+        if file.starts_with(folder) {
+            let rest = file[folder.len()..]
+            let slash = rest.find("/") ?? rest.len()
+            let is_dir = slash < rest.len()
+            let name = rest[..slash].clone()
+            entries.insert(name.clone(), FileEntry { name, is_dir, bytes: if is_dir { 0 } else { content.len() } })
+        }
+    }
+    if entries.is_empty() && folder != "/" { return fake_error("not_found", "no such folder") }
+    let found = entries.values()
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    AgentAnswer { reply: AgentReply { kind: "files", entries: found }, body: [] }
+}
+
+fn fake_program(programs: Vec<Program>, id: u32) -> Option<Program> {
+    for program in programs { if program.id == id { return .Some(program.clone()) } }
+    .None
+}
+
+fn fake_answer(mut state: FakeState, id: str, request: AgentRequest, body: [u8]) -> AgentAnswer {
+    let .Some(found) = state.running.get_view(id) else { return fake_error("not_found", "no such sandbox") }
+    let box: FakeBox = found.to_owned()
+    let answer = match request.kind {
+        "exec" => {
+            let output = std.bytes.of_str("fake: ${request.command}\n")
+            AgentAnswer { reply: AgentReply { kind: "exec", exit_code: .Some(0), stdout_bytes: output.len() }, body: output }
+        },
+        "read_file" => match box.files.get_view(request.path) {
+            .Some(content) => AgentAnswer { reply: AgentReply { kind: "file" }, body: content.to_owned() },
+            .None => fake_error("not_found", "no such file"),
+        },
+        "write_file" => {
+            box.files.insert(request.path.clone(), std.slice.to_vec(body))
+            AgentAnswer { reply: AgentReply { kind: "written" }, body: [] }
+        },
+        "list_files" => fake_list(box.files, request.path),
+        "start_process" => {
+            // Every fake program prints its command and ends.
+            let program = Program { id: box.programs.len().to_u32() + 1, command: request.command.clone(), running: false, exit_code: .Some(0) }
+            box.programs.push(program.clone())
+            AgentAnswer { reply: AgentReply { kind: "process", id: program.id, command: program.command, exit_code: .Some(0) }, body: [] }
+        },
+        "list_processes" => AgentAnswer { reply: AgentReply { kind: "processes", all: box.programs.clone() }, body: [] },
+        "stop_process" => match fake_program(box.programs, request.id) {
+            .Some(program) => AgentAnswer { reply: AgentReply { kind: "process", id: program.id, command: program.command, exit_code: .Some(0) }, body: [] },
+            .None => fake_error("not_found", "no such process"),
+        },
+        "read_process" => match fake_program(box.programs, request.id) {
+            .Some(program) => {
+                let output = std.bytes.of_str("fake: ${program.command}\n")
+                let from = std.num.min(request.offset, output.len())
+                AgentAnswer { reply: AgentReply { kind: "process_output", process: program, offset: request.offset }, body: output.slice(from, output.len()) }
+            },
+            .None => fake_error("not_found", "no such process"),
+        },
+        _ => fake_error("invalid", "a fake sandbox can't do this"),
+    }
+    state.running.insert(id.clone(), box)
+    answer
+}
+
+/// Keeps sandboxes in memory. Files work, but commands are only echoed, never run.
+pub layer Vm.Fake: Vm {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = new_fake()
+
+    fn start(spec: VmSpec) fails { VmError } {
+        let started = std.sync.Shared.with_mutex(state, { mut s =>
+            if spec.snapshot.is_empty() {
+                s.running.insert(spec.id.clone(), FakeBox { files: std.Map.new<str, Vec<u8>>(), programs: [] })
+                true
+            } else {
+                match s.saved.get_cloned(spec.snapshot) {
+                    .Some(copy) => { s.running.insert(spec.id.clone(), copy); true },
+                    .None => false,
+                }
+            }
+        })
+        if !started { fail VmError { reason: "no such snapshot" } }
+    }
+
+    fn stop(id: str) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let _ = s.running.remove(id)
+            let _ = s.saved.remove(id)
+        })
+    }
+
+    fn list() -> Vec<str> { std.sync.Shared.with_mutex(state, { mut s => s.running.keys() }) }
+    fn images() -> Vec<str> { ["default"] }
+    fn can_filter() -> bool { true }
+    fn can_save() -> bool { true }
+
+    fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer {
+        let _ = wait_ms
+        std.sync.Shared.with_mutex(state, { mut s => fake_answer(mut s, id, request, body) })
+    }
+
+    fn connect(id: str) -> std.os.Fd fails { VmError } { let _ = id; fail VmError { reason: "a fake sandbox can't do this" } }
+
+    fn pause(id: str) fails { VmError } {
+        let paused = std.sync.Shared.with_mutex(state, { mut s =>
+            match s.running.remove(id) {
+                .Some(box) => { s.saved.insert(id.clone(), box); true },
+                .None => false,
+            }
+        })
+        if !paused { fail VmError { reason: "no such sandbox" } }
+    }
+
+    fn resume(spec: VmSpec) fails { VmError } {
+        let resumed = std.sync.Shared.with_mutex(state, { mut s =>
+            match s.saved.remove(spec.id) {
+                .Some(box) => { s.running.insert(spec.id.clone(), box); true },
+                .None => false,
+            }
+        })
+        if !resumed { fail VmError { reason: "no such sandbox" } }
+    }
+
+    fn snapshot(id: str, saved_as: str) fails { VmError } {
+        let saved = std.sync.Shared.with_mutex(state, { mut s =>
+            match s.running.get_cloned(id) {
+                .Some(box) => { s.saved.insert(saved_as.clone(), box); true },
+                .None => false,
+            }
+        })
+        if !saved { fail VmError { reason: "no such sandbox" } }
+    }
+
+    fn saved() -> Vec<str> { std.sync.Shared.with_mutex(state, { mut s => s.saved.keys() }) }
+    fn delete_saved(id: str) { std.sync.Shared.with_mutex(state, { mut s => let _ = s.saved.remove(id) }) }
+}

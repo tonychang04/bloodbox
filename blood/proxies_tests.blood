@@ -1,0 +1,93 @@
+namespace bloodbox
+
+
+fn spec_with(allow_hosts: Vec<str>, secrets: Vec<Secret>) -> VmSpec { VmSpec { id: "abc", allow_hosts: allow_hosts.clone(), secrets: secrets.clone() } }
+
+/// Sends a request to the proxy and returns its answer.
+fn through_proxy(path: str, request: str) -> str
+    needs { Proxies, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.os.Errno }
+{
+    let program = std.os.unix_connect(path)?
+    defer std.sys.Net.close_quiet(move program)
+    let all = Proxies.all()
+    let accepted = std.os.from_raw(Proxies.accept("abc"))
+    let _ = send_all(program, std.bytes.of_str(request))
+    serve_outbound(accepted, all[0])
+    std.sys.Net.close_quiet(move accepted)
+    let answer = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(program, mut answer, 4096) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(answer.view_of())
+}
+
+test "everything that isn't allowed is refused" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Proxies.Live } {
+        // Temporary folders on macOS have names that are too long for a socket.
+        let path = "/tmp/bloodbox-refused-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove(path) ?? ()
+        let secret = Secret { host: "a.localhost", header: "X-Key", value: "hunter2" }
+        Proxies.open(spec_with(["a.localhost", "a.com", "localhost"], [secret]), path)?
+        assert Proxies.is_open("abc")
+        for (line, status) in [
+            ("CONNECT b.com:443", "403"), ("CONNECT a.com:25", "403"), ("CONNECT a.com", "400"),
+            ("GET http://b.com/", "403"), ("GET http://127.0.0.1/", "403"), ("GET http://b.com@a.com/", "400"),
+            ("GET http://a.com:x/", "400"), ("GET http://localhost/", "403"), ("CONNECT localhost:80", "403"),
+            ("GET /a.com/x", "403"), ("GET /", "403"), ("GET //a.localhost/", "403"), ("GET", "400"),
+        ] {
+            let answer = through_proxy(path, "$line HTTP/1.1\r\nHost: a.com\r\n\r\n")?
+            assert "$line ${answer[9..12]}" == "$line $status"
+            assert !answer.contains("hunter2")
+        }
+        Proxies.close("abc")
+        assert !Proxies.is_open("abc")
+        assert Proxies.accept("abc") == -1
+    }
+}
+
+test "only listed hosts are allowed" {
+    let rules: Vec<str> = ["a.com", "*.b.com"]
+    for good in ["a.com", "x.b.com", "x.y.b.com"] { assert is_allowed(rules, good) }
+    for bad in ["b.com", "x.a.com", "evila.com", "evilb.com", ".b.com", "a.com.evil.com", ""] { assert !is_allowed(rules, bad) }
+}
+
+test "private addresses are not public" {
+    for bad in ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "172.30.0.1", "192.168.1.1", "192.0.0.1", "198.19.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        assert !is_public(std.sys.Ipv4Addr.parse(bad)?)
+    }
+    for good in ["1.1.1.1", "172.32.0.1", "100.128.0.1", "192.0.2.1"] { assert is_public(std.sys.Ipv4Addr.parse(good)?) }
+}
+
+test "redirects stay on the link or keep the secret" {
+    assert correct_location("http://localhost:8000/login?a", 8000, "https://t.test") == "https://t.test/login?a"
+    assert correct_location("http://localhost:80001/", 8000, "https://t.test") == "http://localhost:80001/"
+    assert secret_location("/v1/", "a.com") == "/a.com/v1/"
+    assert secret_location("https://a.com/x", "a.com") == "/a.com/x"
+    assert secret_location("https://a.com.evil.com/", "a.com") == "https://a.com.evil.com/"
+    assert secret_location("//b.com/x", "a.com") == "//b.com/x"
+}
+
+test "a sandbox can't use all of the bandwidth" {
+    provide { std.sys.Host, std.os.Libc, Proxies.Live } {
+        let path = "/tmp/bloodbox-budget-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove(path) ?? ()
+        Proxies.open(spec_with(["a.com"], []), path)?
+        assert Proxies.spend("abc", 40_000_000) == 0
+        assert Proxies.spend("abc", 100_000_000) > 1_000_000_000
+        Proxies.close("abc")
+    }
+}
+
+test "only preview addresses have a token" {
+    let domain = "preview.example.com"
+    assert preview_token("abc.PREVIEW.example.com:8443", domain) == .Some("abc")
+    assert preview_token("preview.example.com", domain) == .Some("")
+    for other in ["example.com", "evilpreview.example.com", "abc.preview.example.com.evil.test", ""] { assert preview_token(other, domain) is .None }
+}
+
+test "a head that programs could read differently is refused" {
+    assert parse_head("GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n") is .None
+    assert parse_head("GET / HTTP/1.1\r\nno colon\r\n\r\n") is .None
+    assert parse_head("GET / HTTP/1.1\r\nA : b\r\n\r\n") is .None
+    let .Some(head) = parse_head("GET / HTTP/1.1\r\nConnection: x-secret, close\r\nX-Secret: 1\r\nKeep: 2\r\n\r\n") else { fail RecordError { cause: "no head" } }
+    head.remove_hop_by_hop()
+    assert head.to_text() == "GET / HTTP/1.1\r\nKeep: 2\r\n\r\n"
+}

@@ -1,0 +1,370 @@
+/// The command-line client for a bloodbox server.
+///
+/// Requests go through the `curl` program, because Blood's own TLS isn't audited yet and the admin key gives
+/// access to everything.
+namespace bloodbox
+
+const HELP: str = """
+    Self-hosted sandboxes for AI agents
+
+    Usage: bloodbox [COMMAND]
+
+      serve                                     Run the server (this is the default)
+      create [OPTIONS]                          Create a sandbox and print its ID
+          --name NAME --image IMAGE --cpus N --memory MB --minutes N --snapshot ID --no-internet
+          --allow-host HOST                     Only allow this host. Can be repeated
+          --secret HOST:HEADER=NAME             Add the environment variable NAME as a header. Can be repeated
+      ls                                        List sandboxes
+      exec [-e NAME=VALUE] [-c FOLDER] [-t SECONDS] ID COMMAND...
+                                                Run a command and exit with its exit code
+      shell ID                                  Open a shell. It ends when you type `exit`
+      start [-e NAME=VALUE] [-c FOLDER] ID COMMAND...
+                                                Start a program in the background and print its number
+      ps ID                                     List background programs
+      logs [-f] ID NUMBER                       Print the output of a background program
+      stop ID NUMBER                            Stop a background program
+      share [--remove] ID PORT                  Print a secret link to a web server in a sandbox
+      cp FROM TO                                Copy a file. One side is like ID:/work/file, or - for stdin/stdout
+      extend ID MINUTES                         Keep a sandbox for at least this long from now
+      pause ID | resume [--minutes N] ID        Save a sandbox with its memory, or continue it
+      fork [-n COUNT] [--minutes N] ID          Copy a running sandbox and print the new IDs
+      snapshot save [--name NAME] ID | snapshot ls | snapshot rm ID...
+      rm ID...                                  Delete sandboxes
+
+    Client commands use BLOODBOX_API_KEY, and BLOODBOX_URL if the server isn't on this machine.
+    """
+
+@derive(Eq, Show)
+struct CliError { message: str, code: u8 = 1 }
+
+fn stop_with(message: str) -> CliError { CliError { message: message.clone() } }
+
+struct Client { url: str, key: str }
+
+fn client() -> Client needs { std.sys.Env } fails { CliError } {
+    let url = std.sys.Env.var("BLOODBOX_URL") ?? "http://127.0.0.1:8080"
+    let key = std.sys.Env.var("BLOODBOX_API_KEY") ?? fail stop_with("set BLOODBOX_API_KEY to your server's key")
+    if !valid_api_key(key) || url.contains("\n") || url.contains("\"") { fail stop_with("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid") }
+    let local = false
+    for start in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if url == start || url.starts_with("$start:") || url.starts_with("$start/") { local = true }
+    }
+    if !url.starts_with("https://") && !local { fail stop_with("BLOODBOX_URL must start with https://, or your key could be read on the way") }
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    Client { url, key }
+}
+
+/// Percent-encodes everything that isn't always safe in a URL.
+fn encode(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push(std.text.from_utf8_lossy([b])) } else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    out
+}
+
+/// The key and the body go through stdin, so other users of this machine can't see them in the list of
+/// processes. Redirects aren't followed, because they could send files or commands somewhere else.
+fn call(c: Client, method: str, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+    let random = std.sys.Random.bytes(8) catch { _ => fail stop_with("no random name") }
+    let file = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodbox-${std.enc.hex_str(random)}"
+    let has_body = body.len() > 0
+    if has_body {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600) catch { e => fail stop_with("$file: ${std.text.show(e.kind)}") }
+        let written = try std.sys.Fs.write_all(fd, body)
+        std.sys.Fs.close_quiet(move fd)
+        if written.is_err() { let _ = try std.sys.Fs.remove(file); fail stop_with("$file: could not write") }
+    }
+    defer std.sys.Fs.remove(file) ?? ()
+    let config = "url = \"${c.url}/v1$path\"\nrequest = \"$method\"\nheader = \"Authorization: Bearer ${c.key.replace("\\", "\\\\").replace("\"", "\\\"")}\"\nmax-time = 660\nsilent\nshow-error\nwrite-out = \"%{http_code}\"\n"
+    if has_body { config.push("data-binary = \"@$file\"\n") }
+    let command = std.sys.command("curl")
+    for a in ["-q", "-K", "-"] { std.sys.arg(mut command, a) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch { _ => fail stop_with("this needs the curl program") }
+    child.write_all(std.bytes.of_str(config)) catch { _ => {} }
+    child.close_stdin()
+    let (answer, problem) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    while (child.read_stdout_some(mut answer) ?? 0) > 0 {}
+    while (child.read_stderr_some(mut problem) ?? 0) > 0 {}
+    let status = std.sys.IoChild.wait(move child) catch { _ => fail stop_with("curl did not end") }
+    if !(status is .Code(0)) { fail stop_with("could not reach ${c.url}: ${std.text.from_utf8_lossy(problem.view_of()).trim()}") }
+    // The status comes after the body.
+    let end = answer.len() - 3
+    let code = std.num.parse_u64(std.text.from_utf8_lossy(answer.view_of()[end..])) ?? 0
+    let content = std.slice.to_vec(answer.view_of()[..end])
+    if code >= 200 && code < 300 { return content }
+    let known = std.json.decode<http.ErrorEnvelope>(std.text.from_utf8_lossy(content)) catch { _ => fail stop_with("the server answered $code") }
+    fail stop_with(known.message)
+}
+
+fn call_json<T: std.Json>(c: Client, method: str, path: str, body: str) -> T needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+    let answer = call(c, method, path, std.bytes.of_str(body))?
+    std.json.decode<T>(std.text.from_utf8_lossy(answer)) catch { bad => fail stop_with("unexpected answer: ${std.text.show(bad)}") }
+}
+
+/// The options and the other words of a command. Options with a value are in `with_value`.
+struct Words { options: Vec<(str, str)>, rest: Vec<str> }
+
+fn read_words(args: Vec<str>, with_value: Vec<str>, flags: Vec<str>, stop_after: u64) -> Words fails { CliError } {
+    let words = Words { options: [], rest: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if words.rest.len() >= stop_after || !word.starts_with("-") || word == "-" { words.rest.push(word); continue }
+        if flags.contains(word) { words.options.push((word, "")); continue }
+        let cut = word.find("=") ?? word.len()
+        let name = if word.starts_with("--") { word[..cut].clone() } else { word.clone() }
+        if !with_value.contains(name) { fail CliError { message: "there is no option $word. Try `bloodbox help`", code: 2 } }
+        if word.starts_with("--") && cut < word.len() { words.options.push((name, word[cut + 1..].clone())); continue }
+        if i >= args.len() { fail CliError { message: "$word needs a value", code: 2 } }
+        words.options.push((name, args[i].clone()))
+        i += 1
+    }
+    words
+}
+
+fn Words.get(w: Words, name: str) -> Option<str> {
+    for (key, value) in w.options { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+fn Words.either(w: Words, short: str, long: str) -> Option<str> { if w.get(short) is .Some(value) { .Some(value) } else { w.get(long) } }
+
+fn Words.number(w: Words, name: str) -> Option<u32> fails { CliError } {
+    match w.get(name) { .Some(text) => .Some(parse_number(text)?), .None => .None }
+}
+
+fn Words.need(w: Words, count: u64) fails { CliError } {
+    if w.rest.len() != count { fail CliError { message: "wrong number of arguments. Try `bloodbox help`", code: 2 } }
+}
+
+fn parse_number(text: str) -> u32 fails { CliError } {
+    let number = std.num.parse_u64(text) catch { _ => fail CliError { message: "$text isn't a whole number", code: 2 } }
+    std.num.min(number, std.u32.MAX.to_u64()).to_u32()
+}
+
+/// One argument is a script. Several are a program and its arguments.
+pub fn shell_words(words: Vec<str>) -> str {
+    if words.len() == 1 { return words[0].clone() }
+    std.text.join(["'${word.replace("'", "'\\''")}'" for word in words], " ")
+}
+
+fn variables(w: Words) -> std.Map<str, str> fails { CliError } {
+    let all: std.Map<str, str> = std.Map.new<str, str>()
+    for (key, value) in w.options {
+        if key == "-e" || key == "--env" {
+            let cut = value.find("=") catch { _ => fail CliError { message: "use NAME=value", code: 2 } }
+            all.insert(value[..cut].clone(), value[cut + 1..].clone())
+        }
+    }
+    all
+}
+
+fn pad(text: str, width: u64) -> str {
+    let padded = text.clone()
+    while padded.len() < width { padded.push(" ") }
+    padded
+}
+
+fn pad_left(text: str, width: u64) -> str {
+    let padded = text.clone()
+    while padded.len() < width { padded = " $padded" }
+    padded
+}
+
+/// Turns `ID:/path` into its API path. Returns `.None` for local paths.
+pub fn remote_path(text: str) -> Option<str> {
+    let cut = text.find(":/") catch { _ => return .None }
+    if cut != 32 { return .None }
+    for i in 0..32 {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return .None }
+    }
+    .Some("/sandboxes/${text[..32]}/files?path=${encode(text[33..].clone())}")
+}
+
+fn write_out(bytes: [u8]) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(bytes) catch { _ => fail stop_with("could not write the output") }
+}
+
+fn print(line: str) needs { std.sys.Stdio } fails { CliError } { write_out(std.bytes.of_str("$line\n"))? }
+
+@derive(std.Json)
+struct SharedLink { port: u16, url: str }
+
+fn secrets_from(w: Words) -> Vec<Secret> needs { std.sys.Env } fails { CliError } {
+    let all: Vec<Secret> = []
+    for (key, value) in w.options {
+        if key != "--secret" { continue }
+        let bad = CliError { message: "use HOST:HEADER=NAME", code: 2 }
+        let colon = value.find(":") catch { _ => fail bad }
+        let equals = value.find("=") catch { _ => fail bad }
+        if equals < colon { fail bad }
+        let name = value[equals + 1..].clone()
+        all.push(Secret { host: value[..colon].clone(), header: value[colon + 1..equals].clone(), value: std.sys.Env.var(name) ?? fail stop_with("the environment variable $name isn't set") })
+    }
+    all
+}
+
+fn show_sandboxes(all: Vec<Sandbox>) needs { std.sys.Stdio } fails { CliError } {
+    print("${pad("ID", 32)}  ${pad("NAME", 16)}  ${pad("STATE", 8)}  CPUS      MB  EXPIRES")?
+    for found in all { print("${pad(found.id, 32)}  ${pad(found.name, 16)}  ${pad(found.state, 8)}  ${pad_left("${found.cpus}", 4)}  ${pad_left("${found.memory_mb}", 6)}  ${found.expires_at}")? }
+}
+
+/// Runs a client command and returns the exit code.
+fn run_client(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc } fails { CliError }
+{
+    let name = args[0].clone()
+    let rest = args.slice(1, args.len())
+    if name == "help" || name == "--help" || name == "-h" { write_out(std.bytes.of_str(HELP))?; return 0 }
+    if name == "--version" || name == "-V" { print("bloodbox 0.1.0")?; return 0 }
+    let c = client()?
+    match name {
+        "create" => {
+            let w = read_words(rest, ["--name", "--image", "--cpus", "--memory", "--minutes", "--snapshot", "--allow-host", "--secret"], ["--no-internet"], 99)?
+            w.need(0)?
+            let hosts = [value.clone() for (key, value) in w.options if key == "--allow-host"]
+            let new = NewSandbox {
+                name: w.get("--name") ?? "",
+                image: w.get("--image"),
+                cpus: w.number("--cpus")?,
+                memory_mb: w.number("--memory")?,
+                timeout_minutes: w.number("--minutes")?,
+                internet: if w.get("--no-internet").is_some() { .Some(false) } else { .None },
+                snapshot: w.get("--snapshot"),
+                allow_hosts: if hosts.is_empty() { .None } else { .Some(hosts) },
+                secrets: secrets_from(w)?,
+            }
+            print(call_json<Sandbox>(c, "POST", "/sandboxes", std.json.encode(new))?.id)?
+        },
+        "ls" => show_sandboxes(call_json<Vec<Sandbox>>(c, "GET", "/sandboxes", "")?)?,
+        "exec" => return exec_command(c, rest)?,
+        "shell" => {
+            if rest.len() != 1 { fail CliError { message: "use bloodbox shell ID", code: 2 } }
+            return run_shell(c, rest[0])?
+        },
+        "start" => {
+            let w = read_words(rest, ["-e", "--env", "-c", "--cwd"], [], 1)?
+            if w.rest.len() < 2 { fail CliError { message: "use bloodbox start ID COMMAND...", code: 2 } }
+            let new = NewProgram { command: shell_words(w.rest.slice(1, w.rest.len())), env: variables(w)?, cwd: w.either("-c", "--cwd") }
+            print("${call_json<Program>(c, "POST", "/sandboxes/${encode(w.rest[0])}/processes", std.json.encode(new))?.id}")?
+        },
+        "ps" => {
+            if rest.len() != 1 { fail CliError { message: "use bloodbox ps ID", code: 2 } }
+            print("  ID  ${pad("STATE", 10)}  COMMAND")?
+            for found in call_json<Vec<Program>>(c, "GET", "/sandboxes/${encode(rest[0])}/processes", "")? {
+                let state = if found.running { "running" } else { match found.exit_code { .Some(code) => "exit $code", .None => "killed" } }
+                print("${pad_left("${found.id}", 4)}  ${pad(state, 10)}  ${found.command}")?
+            }
+        },
+        "logs" => {
+            let w = read_words(rest, [], ["-f", "--follow"], 99)?
+            w.need(2)?
+            let follow = !w.options.is_empty()
+            let offset: u64 = 0
+            loop {
+                let next = call_json<ProgramOutput>(c, "GET", "/sandboxes/${encode(w.rest[0])}/processes/${encode(w.rest[1])}?offset=$offset&wait_seconds=${if follow { "20" } else { "0" }}", "")?
+                write_out(std.bytes.of_str(next.output))?
+                if next.output.is_empty() && !(follow && next.running) { break }
+                offset = next.next_offset
+            }
+        },
+        "stop" => {
+            if rest.len() != 2 { fail CliError { message: "use bloodbox stop ID NUMBER", code: 2 } }
+            let _ = call(c, "DELETE", "/sandboxes/${encode(rest[0])}/processes/${encode(rest[1])}", [])?
+        },
+        "share" => {
+            let w = read_words(rest, [], ["--remove"], 99)?
+            w.need(2)?
+            let path = "/sandboxes/${encode(w.rest[0])}/ports"
+            if w.options.is_empty() { print(call_json<SharedLink>(c, "POST", path, "{\"port\":${parse_number(w.rest[1])?}}")?.url)? }
+            else { let _ = call(c, "DELETE", "$path/${encode(w.rest[1])}", [])? }
+        },
+        "cp" => {
+            if rest.len() != 2 { fail CliError { message: "use bloodbox cp FROM TO", code: 2 } }
+            copy_file(c, rest[0], rest[1])?
+        },
+        "extend" => {
+            if rest.len() != 2 { fail CliError { message: "use bloodbox extend ID MINUTES", code: 2 } }
+            print(call_json<Sandbox>(c, "POST", "/sandboxes/${encode(rest[0])}/extend", "{\"timeout_minutes\":${parse_number(rest[1])?}}")?.expires_at)?
+        },
+        "pause" => {
+            if rest.len() != 1 { fail CliError { message: "use bloodbox pause ID", code: 2 } }
+            let _ = call(c, "POST", "/sandboxes/${encode(rest[0])}/pause", [])?
+        },
+        "resume" => {
+            let w = read_words(rest, ["--minutes"], [], 99)?
+            w.need(1)?
+            print(call_json<Sandbox>(c, "POST", "/sandboxes/${encode(w.rest[0])}/resume", "{\"timeout_minutes\":${w.number("--minutes")? ?? 30}}")?.expires_at)?
+        },
+        "fork" => {
+            let w = read_words(rest, ["-n", "--count", "--minutes"], [], 99)?
+            w.need(1)?
+            let count = w.number("-n")? ?? w.number("--count")? ?? 1
+            for made in call_json<Vec<Sandbox>>(c, "POST", "/sandboxes/${encode(w.rest[0])}/fork", "{\"count\":$count,\"timeout_minutes\":${w.number("--minutes")? ?? 30}}")? { print(made.id)? }
+        },
+        "snapshot" => snapshot_command(c, rest)?,
+        "rm" => {
+            if rest.is_empty() { fail CliError { message: "use bloodbox rm ID...", code: 2 } }
+            for id in rest { let _ = call(c, "DELETE", "/sandboxes/${encode(id)}", [])? }
+        },
+        _ => fail CliError { message: "there is no command $name. Try `bloodbox help`", code: 2 },
+    }
+    0
+}
+
+fn snapshot_command(c: Client, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+    let action = args.get_cloned(0) ?? ""
+    let w = read_words(if args.is_empty() { [] } else { args.slice(1, args.len()) }, ["--name"], [], 99)?
+    match action {
+        "save" => {
+            w.need(1)?
+            print(call_json<Snapshot>(c, "POST", "/sandboxes/${encode(w.rest[0])}/snapshot", std.json.encode(NewSnapshot { name: w.get("--name") ?? "" }))?.id)?
+        },
+        "ls" => {
+            print("${pad("ID", 32)}  ${pad("NAME", 16)}  CPUS      MB  SAVED")?
+            for found in call_json<Vec<Snapshot>>(c, "GET", "/snapshots", "")? {
+                print("${pad(found.id, 32)}  ${pad(found.name, 16)}  ${pad_left("${found.cpus}", 4)}  ${pad_left("${found.memory_mb}", 6)}  ${found.created_at}")?
+            }
+        },
+        "rm" => for id in w.rest { let _ = call(c, "DELETE", "/snapshots/${encode(id)}", [])? },
+        _ => fail CliError { message: "use bloodbox snapshot save, ls or rm", code: 2 },
+    }
+}
+
+fn exec_command(c: Client, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+    let w = read_words(args, ["-e", "--env", "-c", "--cwd", "-t", "--timeout"], [], 1)?
+    if w.rest.len() < 2 { fail CliError { message: "use bloodbox exec ID COMMAND...", code: 2 } }
+    let seconds = w.number("-t")? ?? w.number("--timeout")? ?? 60
+    let new = NewCommand { command: shell_words(w.rest.slice(1, w.rest.len())), env: variables(w)?, cwd: w.either("-c", "--cwd"), timeout_seconds: .Some(seconds) }
+    let result = call_json<CommandResult>(c, "POST", "/sandboxes/${encode(w.rest[0])}/exec", std.json.encode(new))?
+    write_out(std.bytes.of_str(result.stdout))?
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(result.stderr)) catch { _ => {} }
+    if result.truncated { std.sys.Stdio.eprintln("bloodbox: some output was cut off") }
+    if result.timed_out {
+        std.sys.Stdio.eprintln("bloodbox: the command was stopped after $seconds seconds")
+        return 124 // Like timeout(1).
+    }
+    match result.exit_code { .Some(code) => if code >= 0 && code <= 255 { code.to_u8() } else { 1 }, .None => 1 }
+}
+
+fn copy_file(c: Client, from: str, to: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+    let (source, target) = (remote_path(from), remote_path(to))
+    if source is .Some(path) && target.is_none() {
+        let content = call(c, "GET", path, [])?
+        if to == "-" { write_out(content)? } else { std.sys.Fs.write(to, content) catch { e => fail stop_with("$to: ${std.text.show(e.kind)}") } }
+        return
+    }
+    if target is .Some(path) && source.is_none() {
+        let content = if from == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(MAX_FILE_BYTES + 1) catch { _ => fail stop_with("stdin: could not read") }) }
+            else { std.sys.Fs.read(from) catch { e => fail stop_with("$from: ${std.text.show(e.kind)}") } }
+        if content.len() > MAX_FILE_BYTES { fail stop_with("$from: files can be up to 5 MB") }
+        let _ = call(c, "PUT", path, content)?
+        return
+    }
+    fail stop_with("one side must be a path in a sandbox, like ID:/work/file")
+}

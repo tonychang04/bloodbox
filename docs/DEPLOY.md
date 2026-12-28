@@ -1,6 +1,9 @@
 # Run bloodbox on your own server
 
-This sets up the Rust server with Firecracker microVMs. It takes about 15 minutes.
+This sets up the server with Firecracker microVMs. It takes about 15 minutes. To try the
+[Blood version](../README.md#two-languages) instead, build it with
+`blood build bloodbox.main -o ../bloodbox` and `blood build agent.main -o ../agent`, and start the
+installer with `sudo BLOODBOX_SERVER=../bloodbox BLOODBOX_AGENT_BINARY=../agent ../deploy/install.sh`.
 
 ## What you need
 

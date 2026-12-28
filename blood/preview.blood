@@ -1,0 +1,195 @@
+/// Shows web servers that run in sandboxes, each on an address of its own.
+///
+/// The first part of the address is a secret token, so only people who got the link can open it. These pages
+/// are made by code that isn't trusted. They never share an address with the control panel, so a browser
+/// keeps them apart.
+namespace bloodbox
+
+/// Each link can be used by this many connections at once, so one visitor can't use up the server.
+const MAX_LINK_CONNECTIONS: u64 = 64
+
+/// Counts how many connections each link has.
+pub shareable service LinkUse {
+    fn enter(token: str) -> bool
+    fn leave(token: str)
+}
+
+fn no_counts() -> std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> { std.sync.Shared.new_mutex<std.Map<str, u64>>(std.Map.new<str, u64>()) }
+
+pub layer LinkUse.Memory: LinkUse {
+    let counts: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = no_counts()
+    fn enter(token: str) -> bool {
+        std.sync.Shared.with_mutex(counts, { mut all =>
+            let count = all.get_cloned(token) ?? 0
+            if count >= MAX_LINK_CONNECTIONS { false } else { all.insert(token.clone(), count + 1); true }
+        })
+    }
+    fn leave(token: str) {
+        std.sync.Shared.with_mutex(counts, { mut all =>
+            let count = all.get_cloned(token) ?? 0
+            if count <= 1 { let _ = all.remove(token) } else { all.insert(token.clone(), count - 1) }
+        })
+    }
+}
+
+/// Returns `.None` if this isn't a preview address. The port doesn't matter, because an SSH tunnel can use
+/// another one.
+pub fn preview_token(host: str, domain: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(host.split(":").get_cloned(0) ?? "")
+    if name == domain { return .Some("") }
+    if name.ends_with(".$domain") { .Some(name[..name.len() - domain.len() - 1].clone()) } else { .None }
+}
+
+fn link_exists(token: str) -> bool needs { Records } { (Records.find_port(token) ?? .Some(SharedPort { token: "", sandbox_id: "", port: 0 })).is_some() }
+
+/// Programs think that they are on `localhost`, so they may send the browser there.
+pub fn correct_location(location: str, port: u16, link: str) -> str {
+    for local in ["http://localhost:$port", "http://127.0.0.1:$port"] {
+        if location.starts_with(local) {
+            let rest = location[local.len()..].clone()
+            if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return "$link$rest" }
+        }
+    }
+    location.clone()
+}
+
+/// Opens the connection to a program in the sandbox.
+fn connect_port(id: str, port: u16) -> std.os.Fd
+    needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError }
+{
+    let _ = running_sandbox(id)?
+    open_stream(id, AgentRequest { kind: "connect", port })?
+}
+
+/// Sends a request after which the connection carries something else.
+fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.Net, std.os.Libc } fails { Problem, VmError } {
+    let fd = Vm.connect(id)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.new()
+    put_frame(mut tx, std.bytes.of_str(std.json.encode(request)))
+    put_frame(mut tx, [])
+    if !send_all(fd, tx) { fail backend("the sandbox stopped listening") }
+    let json = raw_frame(fd)?
+    let _ = raw_frame(fd)?
+    let reply = std.json.decode<AgentReply>(std.text.from_utf8_lossy(json)) catch { _ => fail backend("the sandbox sent an unexpected answer") }
+    if reply.kind == "error" {
+        if reply.error_kind == "invalid" { fail invalid("invalid_request", reply.message) }
+        fail backend(reply.message)
+    }
+    fd
+}
+
+/// Reads exactly one frame, because what follows belongs to someone else.
+fn raw_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
+    let head = raw_exact(fd, 4)?
+    let length = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
+    if length > MAX_REPLY_JSON { fail backend("the sandbox sent an unexpected answer") }
+    raw_exact(fd, length)?
+}
+
+/// Reads one frame of at most `most` bytes. Waits as long as it takes for it to start.
+fn raw_exact_or_fail(fd: std.os.Fd, most: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
+    let head = raw_exact(fd, 4)?
+    let length = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
+    if length > most { fail invalid("invalid_request", "message is too large") }
+    raw_exact(fd, length)?
+}
+
+fn raw_exact(fd: std.os.Fd, size: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < size {
+        if !wait_readable(fd, CONNECT_MS) { fail backend("the sandbox did not answer in time") }
+        let count = std.sys.Net.recv_upto(fd, mut bytes, std.num.min(size - bytes.len(), 65536)) catch { _ => fail backend("the sandbox did not answer") }
+        if count == 0 { fail backend("the sandbox did not answer") }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Answers a request for a preview address. `rest` is what the client sent after the head.
+fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
+    needs { Records, Vm, Settings, LinkUse, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+{
+    if !LinkUse.enter(token) {
+        let _ = send_all(client, std.bytes.of_str(plain_answer("503 Service Unavailable", "Too many people are using this link right now. Try again soon.")))
+        return
+    }
+    defer LinkUse.leave(token)
+    let refused = try {
+        let .Some(shared) = Records.find_port(token)? else { fail missing("this link doesn't exist or was removed") }
+        let program = connect_port(shared.sandbox_id, shared.port) catch {
+            Problem { status: 400, .. } => fail backend("Nothing is listening on port ${shared.port} in this sandbox yet."),
+            Problem { status, code, message } => fail Problem { status, code, message },
+            RecordError { cause } => fail RecordError { cause },
+            VmError { reason } => fail VmError { reason },
+        }
+        defer std.sys.Net.close_quiet(move program)
+        show_program(client, program, head.clone(), rest, shared)?
+        Problem { status: 200, code: "", message: "" }
+    } catch {
+        Problem { status, code, message } => Problem { status, code, message },
+        RecordError { cause } => internal(cause),
+        VmError { reason } => backend(reason),
+    }
+    if refused.status == 200 { return }
+    if refused.code == "internal" { std.sys.Stdio.eprintln("bloodbox: ${refused.message}") }
+    let status = match refused.status {
+        404 => "404 Not Found",
+        409 => "503 Service Unavailable",
+        500 => "500 Internal Server Error",
+        _ => "502 Bad Gateway",
+    }
+    let _ = send_all(client, std.bytes.of_str(plain_answer(status, if refused.code == "internal" { "something went wrong" } else { refused.message })))
+}
+
+/// Makes the request look like it comes from inside the sandbox. Many development servers refuse other host
+/// names.
+fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort)
+    needs { Records, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
+{
+    let host = request.get("host") ?? ""
+    let upgrade = request.get("upgrade")
+    request.remove_hop_by_hop()
+    request.set("Host", "localhost:${shared.port}")
+    request.set("X-Forwarded-Host", host)
+    let link = Settings.preview_link(shared.token)
+    request.set("X-Forwarded-Proto", if link.starts_with("https") { "https" } else { "http" })
+    // Each connection carries one request, so that nothing can be hidden behind it.
+    if upgrade is .Some(kind) {
+        request.set("Connection", "upgrade")
+        request.set("Upgrade", kind)
+    } else { request.set("Connection", "close") }
+    let unreachable = backend("The program on port ${shared.port} didn't answer correctly.")
+    if !send_all(program, std.bytes.of_str(request.to_text())) || !send_all(program, rest) { fail unreachable }
+
+    let after = std.bytes.Bytes.new()
+    let .Some(answer) = read_answer_head(client, program, mut after) else { fail unreachable }
+    if (answer.first.split(" ").get_cloned(1) ?? "") != "101" {
+        answer.remove_hop_by_hop()
+        answer.set("Connection", "close")
+        if answer.get("location") is .Some(location) { answer.set("Location", correct_location(location, shared.port, link)) }
+    }
+    // The address is a secret, so it shouldn't reach the websites that this page links to.
+    if answer.get("referrer-policy").is_none() { answer.set("Referrer-Policy", "same-origin") }
+    if !send_all(client, std.bytes.of_str(answer.to_text())) || !send_all(client, after) { return }
+    relay(client, program, { => !link_exists(shared.token) }, { _ => {} })
+}
+
+/// Passes on the request's body until the program starts to answer.
+fn read_answer_head(client: std.os.Fd, program: std.os.Fd, mut after: std.bytes.Bytes) -> Option<Head> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let client_open = true
+    let last = std.sys.Clock.now()
+    loop {
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        batch.items[0] = std.os.PollFd.new(program.borrow(), std.os.POLLIN)
+        if client_open { batch.items[1] = std.os.PollFd.new(client.borrow(), std.os.POLLIN) }
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 5000) ?? 0
+        if batch.items[0].revents != 0 && ready > 0 { return read_head(program, mut after, 30_000) }
+        if ready > 0 {
+            last = std.sys.Clock.now()
+            let bytes = std.bytes.Bytes.new()
+            let count = std.sys.Net.recv_upto(client, mut bytes, 65536) ?? 0
+            // Some clients close their side once they've sent everything.
+            if count == 0 { client_open = false } else if !send_all(program, bytes) { return .None }
+        } else if (std.sys.Clock.now() - last) / 1_000_000 > 120_000 { return .None }
+    }
+}

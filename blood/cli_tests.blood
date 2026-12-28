@@ -1,0 +1,21 @@
+namespace bloodbox
+
+test "sandbox paths are recognized and encoded" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert remote_path("$id:/work/a b&c") == .Some("/sandboxes/$id/files?path=%2Fwork%2Fa%20b%26c")
+    for local in ["/work/file", "file", "./a:/b", ":/a", "C:/file"] { assert remote_path(local) is .None }
+}
+
+test "words survive the shell" {
+    assert shell_words(["echo $$HOME"]) == "echo $$HOME"
+    assert shell_words(["it's", "a  b"]) == "'it'\\''s' 'a  b'"
+}
+
+test "options end where the sandbox's command starts" {
+    let words = read_words(["-e", "A=b=c", "--timeout=5", "id", "ls", "-la", "--color"], ["-e", "--timeout"], [], 1)?
+    assert words.rest == ["id", "ls", "-la", "--color"]
+    assert words.number("--timeout")? == .Some(5)
+    assert variables(words)?.get_cloned("A") == .Some("b=c")
+    assert (try read_words(["--nope"], [], [], 1)).is_err()
+    assert (try read_words(["-e"], ["-e"], [], 1)).is_err()
+}

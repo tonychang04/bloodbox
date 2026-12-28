@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use bloodbox_agent::Background;
 use tokio::io::{AsyncWriteExt, copy, stdin, stdout};
 use tokio::net::{UnixListener, UnixStream};
 
-/// Where the agent of a container listens. Any user of the container may use it, because they are all
+/// Where the agent of a container listens, unless the second argument is another path. Any user of the container may use it, because they are all
 /// the same person.
 const SOCKET: &str = "/tmp/.bloodbox-agent.sock";
 
@@ -36,10 +37,17 @@ async fn main() -> ExitCode {
     }
 }
 
+fn socket() -> String {
+    std::env::args().nth(2).unwrap_or_else(|| SOCKET.into())
+}
+
 async fn listen_unix() -> io::Result<()> {
+    let socket = socket();
     // A container that was stopped and started again still has the old one.
-    let _ = fs::remove_file(SOCKET);
-    let listener = UnixListener::bind(SOCKET)?;
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket)?;
+    // A server outside may share the folder, and has another user.
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
     let background = Background::default();
     loop {
         let (stream, _) = listener.accept().await?;
@@ -53,7 +61,7 @@ async fn listen_unix() -> io::Result<()> {
 }
 
 async fn bridge() -> io::Result<()> {
-    let (mut from_agent, mut to_agent) = UnixStream::connect(SOCKET).await?.into_split();
+    let (mut from_agent, mut to_agent) = UnixStream::connect(socket()).await?.into_split();
     let sending = async {
         copy(&mut stdin(), &mut to_agent).await?;
         to_agent.shutdown().await?;
@@ -75,7 +83,7 @@ async fn bridge() -> io::Result<()> {
 
 async fn check() -> io::Result<()> {
     let mut tries = 0;
-    while let Err(error) = UnixStream::connect(SOCKET).await {
+    while let Err(error) = UnixStream::connect(socket()).await {
         tries += 1;
         if tries == 100 {
             return Err(error);

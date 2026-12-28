@@ -1,0 +1,322 @@
+/// Starts the agent. See `rust/agent/src/main.rs` for the same options.
+namespace agent
+
+const SOCKET: str = "/tmp/.bloodbox-agent.sock"
+const VSOCK_PORT: u32 = 5000
+/// Only root can listen on ports below 1024.
+const SETUP_PORT: u32 = 1000
+const PROXY_PORT: u16 = 3128
+const AF_VSOCK: i32 = 40
+const HOST_CID: u32 = 2
+const ANY_CID: u32 = 4_294_967_295
+
+@repr(C)
+@derive(Copy)
+struct VsockAddress { family: u16, reserved: u16, port: u32, cid: u32, zero: u32 }
+
+@repr(C)
+@derive(Copy)
+struct AddressLength { bytes: u32 }
+
+@repr(C)
+@derive(Copy)
+struct WallTime { seconds: i64, nanoseconds: i64 }
+
+shareable extern service Vsock {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, address: VsockAddress, length: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept(fd: i32, mut address: VsockAddress, mut length: AddressLength) -> i32 fails { std.os.Errno } = "accept"
+    fn connect(fd: i32, address: VsockAddress, length: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn clock_settime(clock: i32, time: WallTime) -> i32 fails { std.os.Errno } = "clock_settime"
+}
+
+fn vsock_address(cid: u32, port: u32) -> VsockAddress { VsockAddress { family: AF_VSOCK.to_u16(), reserved: 0, port, cid, zero: 0 } }
+
+fn vsock_listen(port: u32) -> i32 needs { Vsock } fails { std.os.Errno } {
+    let fd = Vsock.socket(AF_VSOCK, 1, 0)?
+    let _ = Vsock.bind(fd, vsock_address(ANY_CID, port), 16)?
+    let _ = Vsock.listen(fd, 128)?
+    fd
+}
+
+/// Whether this sandbox offers the server's proxy yet.
+shareable service Bridge { fn open() -> bool }
+
+fn unopened() -> std.sync.Shared<std.sync.Mutex<bool>> { std.sync.Shared.new_mutex<bool>(false) }
+
+/// Opening it hands over its listener to the accept loop, which already waits for it.
+layer Bridge.Live(listener_for: std.sync.Sink<i32>): Bridge needs { std.sys.Net } {
+    let opened: std.sync.Shared<std.sync.Mutex<bool>> = unopened()
+    fn open() -> bool {
+        std.sync.Shared.with_mutex(opened, { mut done =>
+            // A restored copy may already have it.
+            if !done {
+                match move (try http.listen_on(http.LOOPBACK, PROXY_PORT)) {
+                    .Ok(fd) => { done = listener_for.send(std.os.into_raw(move fd)).is_ok() },
+                    .Err(_) => {},
+                }
+            }
+            done
+        })
+    }
+}
+
+fn send_answer(fd: std.os.Fd, reply: bloodbox.AgentAnswer) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    bloodbox.put_frame(mut tx, std.bytes.of_str(bloodbox.reply_json(reply.reply)))
+    bloodbox.put_frame(mut tx, reply.body)
+    let _ = bloodbox.send_all(fd, tx)
+}
+
+/// Many programs listen on only one of these addresses.
+fn connect_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Failure } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(fd) => fd,
+        .Err(_) => std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), .None) catch { _ => fail invalid("nothing listens on port $port") },
+    }
+}
+
+fn started() -> bloodbox.AgentAnswer { answer("started", []) }
+
+/// Answers one connection.
+fn serve(fd: std.os.Fd, runners: std.sync.Channel<NewProgram>)
+    needs { Start, System, Programs, Bridge, pty.PtySys, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc }
+{
+    let result = try {
+        let request = read_request(fd)?
+        let body = bloodbox.raw_exact_or_fail(fd, MAX_FILE)?
+        match request.kind {
+            "terminal" => { run_terminal(fd, request)?; return },
+            "connect" => {
+                let program = connect_local(request.port)?
+                defer std.sys.Net.close_quiet(move program)
+                send_answer(fd, started())
+                bloodbox.relay(fd, program, { => false }, { _ => {} })
+                return
+            },
+            "exec" => exec(request)?,
+            "read_file" => read_file(request.path)?,
+            "write_file" => write_file(request.path, body)?,
+            "list_files" => list_files(request.path)?,
+            "start_process" => start_program(request, runners)?,
+            "list_processes" => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "processes", all: Programs.list() }, body: [] },
+            "read_process" => read_program(request.id, request.offset, request.wait_ms)?,
+            "stop_process" => stop_program(request.id)?,
+            "start_proxy" => if Bridge.open() { answer("written", []) } else { fail Failure { kind: "other", message: "the proxy's port is taken" } },
+            _ => fail invalid("the agent doesn't know this request"),
+        }
+    } catch {
+        Failure { kind, message } => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: kind, message }, body: [] },
+        bloodbox.Problem { .. } => return,
+    }
+    send_answer(fd, result)
+}
+
+fn read_request(fd: std.os.Fd) -> bloodbox.AgentRequest needs { std.sys.Net, std.os.Libc } fails { Failure, bloodbox.Problem } {
+    let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST)?
+    std.json.decode<bloodbox.AgentRequest>(std.text.from_utf8_lossy(json)) catch { _ => fail invalid("the agent doesn't understand this request") }
+}
+
+/// Runs a shell in a terminal until it ends or the other side leaves.
+fn run_terminal(fd: std.os.Fd, request: bloodbox.AgentRequest)
+    needs { Start, System, pty.PtySys, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Failure }
+{
+    let shell = if std.sys.Fs.exists("/bin/bash") ?? false { "/bin/bash" } else { "/bin/sh" }
+    let variables: Vec<(str, str)> = []
+    for each in environment(request.env) {
+        let at = each.find("=") ?? each.len()
+        variables.push((each[..at].clone(), each[at + 1..].clone()))
+    }
+    variables.push(("TERM", "xterm-256color"))
+    let options = pty.SpawnOptions { env: .Clear(variables), size: pty.WinSize { rows: std.num.max(request.rows, 1), cols: std.num.max(request.cols, 1) } }
+    let terminal = pty.Pty.spawn(shell, ["-i"], options) catch { e => fail io_failure(e) }
+    send_answer(fd, started())
+    let code = follow_terminal(fd, mut terminal)
+    let _ = pty.Pty.kill_and_close(move terminal)
+    if code is .Some(ended) {
+        let content = std.bytes.Bytes.new()
+        if ended is .Exited(number) { content.push_u32_be(number) }
+        let _ = bloodbox.send_all(fd, bloodbox.terminal_frame(2, content))
+    }
+}
+
+/// Returns how the shell ended, or `.None` if the client left or sent something that makes no sense.
+fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let typed = std.bytes.Bytes.new()
+    let ended: Option<pty.ExitStatus> = .None
+    let last_words: u64 = 0
+    loop {
+        if ended.is_none() {
+            ended = terminal.try_wait()
+            // Background jobs can keep the terminal open, so this only waits a moment for the shell's last words.
+            if ended.is_some() { last_words = std.sys.Clock.now() + OUTPUT_GRACE_NS }
+        } else if std.sys.Clock.now() > last_words || terminal.is_eof() { return ended }
+        if bloodbox.wait_readable(fd, 0) {
+            if (std.sys.Net.recv_upto(fd, mut typed, 65536) ?? 0) == 0 { return .None }
+            if !type_frames(mut terminal, mut typed) { return .None }
+        }
+        let shown = std.bytes.Bytes.new()
+        match try terminal.read_within(mut shown, std.time.millis(10)) {
+            .Ok(0) => if ended.is_none() { std.sys.Clock.sleep(std.time.millis(5)) },
+            .Ok(_) => {
+                for start in 0..(shown.len() + 32767) / 32768 {
+                    let end = std.num.min((start + 1) * 32768, shown.len())
+                    if !bloodbox.send_all(fd, bloodbox.terminal_frame(0, shown.view_of()[start * 32768..end])) { return .None }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn type_frames(mut terminal: pty.Pty, mut rx: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+    while rx.len() >= 5 {
+        let bytes = rx.view_of()
+        let length = (bytes[1].to_u64() << 24) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 8) | bytes[4].to_u64()
+        if length > 65536 { return false }
+        if rx.len() < 5 + length { return true }
+        let kind = bytes[0]
+        let content = std.slice.to_vec(bytes[5..5 + length])
+        rx = bloodbox.tail_of(rx, 5 + length)
+        if kind == 0 {
+            terminal.write_all(content) catch { _ => return false }
+        } else if kind == 1 && content.len() == 4 {
+            let cols = (content[0].to_u16() << 8) | content[1].to_u16()
+            let rows = (content[2].to_u16() << 8) | content[3].to_u16()
+            terminal.resize(pty.WinSize { rows: std.num.max(rows, 1), cols: std.num.max(cols, 1) }) catch { _ => {} }
+        } else { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+struct NewAddress { guest: str, prefix: u8, gateway: str }
+
+@derive(std.Json)
+struct Setup { now_ms: u64, address: Option<NewAddress> = .None }
+
+/// Gives a restored microVM the right time and address. This part runs as root, so it only looks for programs in
+/// folders that the sandbox user can't change.
+fn set_up(setup: Setup) needs { Vsock, std.sys.Process } fails { bloodbox.VmError } {
+    let time = WallTime { seconds: (setup.now_ms / 1000).to_i64(), nanoseconds: (setup.now_ms % 1000 * NS_PER_MS).to_i64() }
+    let _ = Vsock.clock_settime(0, time) catch { std.os.Errno { code } => fail bloodbox.VmError { reason: "clock: errno $code" } }
+    let .Some(address) = setup.address else { return }
+    let safe_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    // Removing the old address also removes the old route.
+    let steps: Vec<Vec<str>> = [
+        ["address", "flush", "dev", "eth0"],
+        ["address", "add", "${address.guest}/${address.prefix}", "dev", "eth0"],
+        ["route", "replace", "default", "via", address.gateway.clone()],
+    ]
+    for step in steps {
+        let args: Vec<str> = ["-i", safe_path.clone(), "ip"]
+        args.append_cloned(step)
+        let _ = bloodbox.run_tool("/usr/bin/env", args, 10)?
+    }
+}
+
+/// Only the server may change the clock and the address, not programs in the sandbox.
+fn listen_for_setup() -> u8 needs { Vsock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let listener = vsock_listen(SETUP_PORT) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
+    loop {
+        let from = vsock_address(0, 0)
+        let length = AddressLength { bytes: 16 }
+        let raw = Vsock.accept(listener, mut from, mut length) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
+        let fd = std.os.from_raw(raw)
+        if from.cid == HOST_CID {
+            let reply = try {
+                let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST)?
+                let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE)?
+                set_up(std.json.decode<Setup>(std.text.from_utf8_lossy(json))?)?
+                answer("written", [])
+            } catch {
+                bloodbox.VmError { reason } => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: "other", message: reason }, body: [] },
+                _ => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: "invalid", message: "the agent doesn't understand this request" }, body: [] },
+            }
+            send_answer(fd, reply)
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// A connection that waits for a worker. It's from the server, or from a program that uses the proxy.
+@derive(Copy)
+struct Job { fd: i32, to_proxy: bool }
+
+fn accept_all(listener: i32, to_proxy: bool, queue: std.sync.Channel<Job>) needs { Vsock, std.sys.Clock } {
+    loop {
+        let from = vsock_address(0, 0)
+        let length = AddressLength { bytes: 16 }
+        match try Vsock.accept(listener, mut from, mut length) {
+            .Ok(fd) => if queue.send(Job { fd, to_proxy }).is_err() { return },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+    }
+}
+
+/// Connects a program to the server's proxy.
+fn bridge(program: std.os.Fd) needs { Vsock, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let raw = Vsock.socket(AF_VSOCK, 1, 0) catch { _ => return }
+    let proxy = std.os.from_raw(raw)
+    if (try Vsock.connect(raw, vsock_address(HOST_CID, bloodbox.PROXY_VSOCK_PORT), 16)).is_ok() { bloodbox.relay(program, proxy, { => false }, { _ => {} }) }
+    std.sys.Net.close_quiet(move proxy)
+}
+
+fn serve_forever(listener: i32) needs { Start, System, Vsock, pty.PtySys, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let queue: std.sync.Channel<Job> = std.sync.Channel.new(256)
+    defer std.sync.Channel.release(move queue)
+    let runners: std.sync.Channel<NewProgram> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move runners)
+    let bridges: std.sync.Channel<i32> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move bridges)
+    let sink = bridges.sink()
+    defer std.sync.Sink.release(move sink)
+    provide { Programs.Live, Bridge.Live(sink) } {
+        scope {
+            let accepting = fork { accept_all(listener, false, queue) }
+            let bridging = fork { if (try bridges.recv()).ok() is .Some(open) { accept_all(open, true, queue) } }
+            let running = fork { std.tasks.parallel_for(MAX_PROGRAMS) { _ => while (try runners.recv()).ok() is .Some(new) { run_program(new) } } }
+            std.tasks.parallel_for(WORKERS) { _ =>
+                while (try queue.recv()).ok() is .Some(job) {
+                    let fd = std.os.from_raw(job.fd)
+                    if job.to_proxy { bridge(fd) } else { serve(fd, runners) }
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            std.tasks.Task.join_ok(move accepting)
+            std.tasks.Task.join_ok(move bridging)
+            std.tasks.Task.join_ok(move running)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, System, Vsock, pty.PtySys } {
+        let args = std.os.args()
+        let mode = args.get_cloned(0) ?? ""
+        let socket = args.get_cloned(1) ?? SOCKET
+        let all = std.sys.Env.vars()
+        let listener = match mode {
+            "--setup" => return listen_for_setup(),
+            "--vsock" => vsock_listen(VSOCK_PORT) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } },
+            "--unix" => {
+                // A container that was stopped and started again still has the old one.
+                std.sys.Fs.remove(socket) catch { _ => {} }
+                // A server outside may share the folder, and has another user.
+                std.os.into_raw(std.os.unix_listen_with_mode(socket, 128, 0o666) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: $socket: errno $code"); return 1 } })
+            },
+            "--check" => {
+                for _ in 0..100 {
+                    if move (try std.os.unix_connect(socket)) is .Ok(fd) { std.sys.Net.close_quiet(move fd); return 0 }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                std.sys.Stdio.eprintln("bloodbox-agent: nothing listens on $socket")
+                return 1
+            },
+            _ => { std.sys.Stdio.eprintln("bloodbox-agent: usage: bloodbox-agent --vsock | --setup | --unix [PATH] | --check [PATH]"); return 1 },
+        }
+        provide { Start.With(all) } { serve_forever(listener) }
+        1
+    }
+}

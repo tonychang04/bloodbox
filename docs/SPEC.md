@@ -1,7 +1,7 @@
 # Bloodbox v0.1 design
 
-This is a proof of concept, not a production service. It describes the Rust version. The Blood version
-has the first part of the API (create, list, get and delete) with a fake backend.
+This is a proof of concept, not a production service. There are two versions, in Rust and in Blood, and both
+follow this design. File names below are those of the Rust version.
 
 ## Goal
 
@@ -20,7 +20,7 @@ code reviewers catch, miss or get wrong on the same pull requests.
 | Users | One admin with one API key |
 | Website | A public landing page and a private control panel, made on the server. Only the terminal page needs JavaScript. |
 | Internet in sandboxes | On by default, with limits |
-| Languages | Everything we write is Rust, except the Blood version. Firecracker and Linux are used as they are. |
+| Languages | Everything is written twice, in Rust and in Blood. Firecracker and Linux are used as they are. |
 
 ## Parts
 

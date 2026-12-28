@@ -1,0 +1,168 @@
+/// The agent inside every sandbox. It speaks the same protocol as the Rust one, so either server can use either
+/// agent.
+///
+/// Each connection carries one request and one answer. After some requests, it then carries a terminal or a
+/// connection to a program in the sandbox.
+namespace agent
+
+/// Each connection keeps one worker until it ends.
+const WORKERS: u64 = 128
+/// How many background programs can run at once. As many finished ones are remembered.
+const MAX_PROGRAMS: u64 = 32
+/// How much of stdout and of stderr is kept.
+const MAX_OUTPUT: u64 = 1_048_576
+const MAX_FILE: u64 = 5_242_880
+const MAX_REQUEST: u64 = 2_097_152
+/// The most output of a background program in one answer.
+const MAX_READ: u64 = 262_144
+/// How long to wait for more output after a command exits. A background process it started may hold the pipes
+/// open forever.
+const OUTPUT_GRACE_NS: u64 = 250_000_000
+const NS_PER_MS: u64 = 1_000_000
+
+/// Why a request failed. The kind is `not_found`, `invalid` or `other`.
+@derive(Eq, Show)
+struct Failure { kind: str, message: str }
+
+fn invalid(message: str) -> Failure { Failure { kind: "invalid", message: message.clone() } }
+
+fn io_failure(e: std.sys.IoError) -> Failure {
+    let kind = match e.kind {
+        .NotFound => "not_found",
+        .Denied | .IsDir | .NotDir | .Invalid | .NotPermitted => "invalid",
+        _ => "other",
+    }
+    Failure { kind, message: std.sys.IoKind.message(e.kind) }
+}
+
+/// What the agent was started with. Commands get these variables, and their own ones on top.
+shareable service Start {
+    fn variables() -> Vec<(str, str)>
+}
+
+layer Start.With(move all: Vec<(str, str)>): Start {
+    fn variables() -> Vec<(str, str)> { all.clone() }
+}
+
+shareable extern service System {
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+}
+
+fn signal(pid: i32, number: i32) -> bool needs { System } { (try System.kill(pid, number)).is_ok() }
+
+/// Finds children, their children and so on. Returns nothing on systems without `/proc`.
+fn descendants(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let parents: Vec<(u32, u32)> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let child = std.num.parse_u64(entry.name) catch { _ => continue }
+        let stat = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$child/stat") ?? [])
+        // The program's name is in parentheses and can contain anything. After it come the state and the parent.
+        let end = std.text.rfind(stat, ")") catch { _ => continue }
+        let parent = std.num.parse_u64(stat[end + 1..].trim().split(" ").get_cloned(1) ?? "") catch { _ => continue }
+        parents.push((child.to_u32(), parent.to_u32()))
+    }
+    let found: Vec<u32> = [pid]
+    let next: u64 = 0
+    while next < found.len() {
+        let of = found[next]
+        for (child, parent) in parents { if parent == of && !found.contains(child) { found.push(child) } }
+        next += 1
+    }
+    found.slice(1, found.len())
+}
+
+/// Kills a command, its process group and everything it started. Some programs, like `timeout`, put their
+/// children in a group of their own.
+fn kill_all(pid: u32) needs { System, std.sys.Fs } {
+    if pid == 0 { return }
+    let started = descendants(pid)
+    let _ = signal(-pid.to_i32(), 9)
+    for each in started { let _ = signal(each.to_i32(), 9) }
+}
+
+fn shell_command(request: bloodbox.AgentRequest) -> std.sys.Command needs { Start } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, request.command)
+    if request.cwd is .Some(cwd) { std.sys.in_dir(mut command, cwd) }
+    command.env = .Some(environment(request.env))
+    command
+}
+
+fn environment(more: std.Map<str, str>) -> Vec<str> needs { Start } {
+    let all: Vec<str> = []
+    for (name, value) in Start.variables() { if !more.contains(name) { all.push("$name=$value") } }
+    for name in more.keys() { all.push("$name=${more.get_cloned(name) ?? ""}") }
+    all
+}
+
+fn piped(stderr: std.sys.Stream) -> std.sys.SpawnOptions {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = stderr.clone()
+    options.own_group = true
+    options
+}
+
+/// Keeps only so much, but goes on reading, so a command never blocks on a full pipe.
+fn keep(mut kept: std.bytes.Bytes, new: std.bytes.Bytes) -> bool {
+    let room = MAX_OUTPUT - kept.len()
+    let count = std.num.min(room, new.len())
+    kept.push_bytes(new.view_of()[..count])
+    count < new.len()
+}
+
+/// Runs a command to its end.
+fn exec(request: bloodbox.AgentRequest) -> bloodbox.AgentAnswer
+    needs { Start, System, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure }
+{
+    let child = std.sys.spawn_io(shell_command(request), piped(.Capture)) catch { e => fail io_failure(e) }
+    let pid = child.pid()
+    let (stdout, stderr) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (stdout_open, stderr_open, truncated, timed_out) = (true, true, false, false)
+    let deadline = std.sys.Clock.now() + request.timeout_seconds.to_u64() * 1000 * NS_PER_MS
+    let status: Option<std.sys.Exit> = .None
+    let last_output: u64 = 0
+    while status.is_none() || stdout_open || stderr_open {
+        let now = std.sys.Clock.now()
+        if status.is_none() {
+            if !timed_out && now >= deadline { timed_out = true; kill_all(pid) }
+            status = child.try_wait() ?? .Some(.Unknown)
+            if status.is_some() { last_output = now + OUTPUT_GRACE_NS }
+        } else if now > last_output { break }
+        let new = std.bytes.Bytes.new()
+        if stdout_open {
+            match try child.read_stdout_within(mut new, 5 * NS_PER_MS) {
+                .Ok(0) => { stdout_open = false },
+                .Ok(_) => if keep(mut stdout, new) { truncated = true },
+                .Err(e) => if !(e.kind is .TimedOut) { stdout_open = false },
+            }
+        }
+        let more = std.bytes.Bytes.new()
+        if stderr_open {
+            match try child.read_stderr_within(mut more, if stdout_open { 0 } else { 5 * NS_PER_MS }) {
+                .Ok(0) => { stderr_open = false },
+                .Ok(_) => if keep(mut stderr, more) { truncated = true },
+                .Err(e) => if !(e.kind is .TimedOut | .WouldBlock) { stderr_open = false },
+            }
+        }
+        if !stdout_open && !stderr_open && status.is_none() { status = child.wait_within(5 * NS_PER_MS) ?? .None }
+    }
+    // What it left in the background goes on.
+    let_go(move child)
+    let exit_code: Option<i32> = if timed_out { .None } else { match status { .Some(.Code(code)) => .Some(code.to_i32()), _ => .None } }
+    let cut = stdout.len()
+    stdout.push_bytes(stderr)
+    bloodbox.AgentAnswer {
+        reply: bloodbox.AgentReply { kind: "exec", exit_code, timed_out, truncated, stdout_bytes: cut },
+        body: std.bytes.Bytes.into_vec(move stdout),
+    }
+}
+
+/// Stops watching a program without ending it.
+fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child),
+    }
+}

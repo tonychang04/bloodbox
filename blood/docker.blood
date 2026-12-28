@@ -1,0 +1,92 @@
+/// Runs each sandbox as a Docker container.
+///
+/// This works on machines without KVM, but containers share the server's kernel, so the isolation is weaker
+/// than a microVM's. Use it for development, not for code you don't trust. The agent's socket is in a folder
+/// that the container and the server share, so this needs Docker on Linux itself, not Docker Desktop.
+namespace bloodbox
+
+const PREFIX: str = "bloodbox-"
+const AGENT: str = "/usr/local/bin/bloodbox-agent"
+const SHARED: str = "/run/bloodbox"
+
+fn docker(args: [str]) -> str needs { std.sys.Process } fails { VmError } { run_tool("docker", args, 60)? }
+
+/// Checks that Docker works, and makes the network. Without inter-container communication, sandboxes can't
+/// reach each other.
+fn prepare_docker(agent_path: str, sockets: str) -> str needs { std.sys.Process, std.sys.Fs } fails { VmError } {
+    let agent = std.sys.Fs.resolve(agent_path) catch { e => fail io_failed("agent $agent_path", e) }
+    let known = try docker(["network", "inspect", "bloodbox"])
+    if known.is_err() {
+        let _ = docker(["network", "create", "--opt", "com.docker.network.bridge.enable_icc=false", "bloodbox"])?
+    }
+    let made = std.sys.Fs.exists(sockets) ?? false
+    if !made { std.sys.Fs.create_dir_mode(sockets, 0o700) catch { e => fail io_failed("socket folder", e) } }
+    agent
+}
+
+fn start_container(spec: VmSpec, agent: str, sockets: str, label: str) needs { std.sys.Process, std.sys.Fs } fails { VmError } {
+    let name = "$PREFIX${spec.id}"
+    let folder = "$sockets/${spec.id}"
+    // Only this server can reach the folder, and the user of the container has to write to it.
+    std.sys.Fs.create_dir_mode(folder, 0o777) catch { e => fail io_failed("socket folder", e) }
+    let _ = run_tool("chmod", ["777", folder.clone()], 10)?
+    let network = if spec.internet { "bloodbox" } else { "none" }
+    let _ = docker([
+        "run", "--detach", "--init", "--pull", "never", "--name", name.clone(), "--label", label.clone(), "--hostname", "sandbox",
+        "--cpus", "${spec.cpus}", "--memory", "${spec.memory_mb}m", "--memory-swap", "${spec.memory_mb}m",
+        "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", network.clone(),
+        "--mount", "type=bind,source=$agent,target=$AGENT,readonly", "--mount", "type=bind,source=$folder,target=$SHARED",
+        "--entrypoint", AGENT, "bloodbox:${spec.image}", "--unix", "$SHARED/agent.sock",
+    ])?
+    // The container could have stopped already, or not be able to run the agent.
+    let _ = docker(["exec", name.clone(), AGENT, "--check", "$SHARED/agent.sock"])?
+}
+
+pub layer Vm.Docker(agent_path: str, sockets: str, label: str): Vm
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
+{
+    let agent: str = prepare_docker(agent_path, sockets)?
+
+    fn start(spec: VmSpec) fails { VmError } {
+        let started = try start_container(spec, agent, sockets, label)
+        if move started is .Err(e) {
+            // Docker keeps a container that it created but could not start.
+            remove_container(spec.id, sockets)?
+            fail e
+        }
+    }
+    fn stop(id: str) fails { VmError } { remove_container(id, sockets)? }
+
+    fn list() -> Vec<str> fails { VmError } {
+        let names = docker(["ps", "--filter", "label=$label", "--format", "{{.Names}}"])?
+        [name[PREFIX.len()..].clone() for name in names.lines() if name.starts_with(PREFIX)]
+    }
+    fn images() -> Vec<str> fails { VmError } { docker(["images", "bloodbox", "--format", "{{.Tag}}"])?.lines() }
+
+    fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } {
+        ask_over(connect_unix("$sockets/$id/agent.sock")?, std.json.encode(request), body, wait_ms)?
+    }
+    fn connect(id: str) -> std.os.Fd fails { VmError } { connect_unix("$sockets/$id/agent.sock")? }
+    fn can_filter() -> bool { false }
+    fn can_save() -> bool { false }
+    fn pause(id: str) fails { VmError } { let _ = id; fail cannot_save() }
+    fn resume(spec: VmSpec) fails { VmError } { let _ = spec; fail cannot_save() }
+    fn snapshot(id: str, saved_as: str) fails { VmError } { let _ = id; let _ = saved_as; fail cannot_save() }
+    fn saved() -> Vec<str> { [] }
+    fn delete_saved(id: str) { let _ = id }
+}
+
+fn cannot_save() -> VmError { VmError { reason: "this backend can't save sandboxes" } }
+
+fn remove_container(id: str, sockets: str) needs { std.sys.Process, std.sys.Fs } fails { VmError } {
+    // With --force, removing a container that doesn't exist succeeds.
+    let _ = docker(["rm", "--force", "--volumes", "$PREFIX$id"])?
+    remove_folder("$sockets/$id")?
+}
+
+/// Succeeds if it's already gone.
+fn remove_folder(path: str) needs { std.sys.Fs } fails { VmError } {
+    std.sys.Fs.remove_tree(path) catch {
+        e => if !(e.kind is .NotFound) { fail io_failed(path, e) },
+    }
+}

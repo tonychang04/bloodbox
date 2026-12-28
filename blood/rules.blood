@@ -1,0 +1,64 @@
+/// Which hosts a sandbox may reach, and which secrets are added on the way.
+namespace bloodbox
+
+/// The last part of an IP address is a number, and that of a name never is.
+fn is_host_name(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") { return false }
+    let has_letter = false
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        has_letter = false
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let letter = b >= 'a' && b <= 'z'
+            if letter { has_letter = true }
+            if !letter && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+        }
+    }
+    has_letter
+}
+
+fn is_header_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && !"!#$$%&'*+-.^_`|~".contains(name[i..i + 1]) { return false }
+    }
+    !name.is_empty()
+}
+
+fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 0x20 && b != 0x09) || b == 0x7f { return false }
+    }
+    !value.is_empty() && value.len() <= 8192
+}
+
+fn check_host(host: str) fails { Problem } {
+    if !is_host_name(host) { fail invalid("invalid_host", "\"$host\" isn't a lowercase host name like example.com or *.example.com") }
+}
+
+fn check_rules(allow_hosts: Vec<str>, secrets: Vec<Secret>) fails { Problem } {
+    if allow_hosts.len() > 100 { fail invalid("invalid_host", "allow_hosts can have at most 100 hosts") }
+    for host in allow_hosts { if host.starts_with("*.") { check_host(host[2..])? } else { check_host(host)? } }
+    if secrets.len() > 20 { fail invalid("invalid_secret", "there can be at most 20 secrets") }
+    // These would change what the request means.
+    let reserved: Vec<str> = ["host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "expect"]
+    for secret in secrets {
+        check_host(secret.host)?
+        if !is_header_name(secret.header) || reserved.contains(std.text.ascii_lower_str(secret.header)) || !is_header_value(secret.value) {
+            fail invalid("invalid_secret", "the secret for ${secret.host} needs a header name and a value that fits in a header")
+        }
+    }
+}
+
+/// `*.a.com` matches everything below `a.com`, but not `a.com` or `evila.com`.
+pub fn is_allowed(allow_hosts: Vec<str>, host: str) -> bool {
+    for allowed in allow_hosts {
+        if allowed.starts_with("*") {
+            if host.len() > allowed.len() - 1 && host.ends_with(allowed[1..]) { return true }
+        } else if host == allowed { return true }
+    }
+    false
+}

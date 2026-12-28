@@ -1,0 +1,142 @@
+namespace bloodbox
+
+const SMALL: Limits = Limits { max_sandboxes: 5, cpus: 4, memory_mb: 2048, min_free_memory_mb: 0, max_saved: 2 }
+
+/// Refuses every request, like a backend that is down.
+layer Vm.Down: Vm {
+    fn start(spec: VmSpec) fails { VmError } { let _ = spec; fail VmError { reason: "no kvm" } }
+    fn stop(id: str) fails { VmError } { let _ = id; fail VmError { reason: "vm is busy" } }
+    fn list() -> Vec<str> { [] }
+    fn images() -> Vec<str> { ["default"] }
+    fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } { let _ = id; let _ = request; let _ = body; let _ = wait_ms; fail VmError { reason: "unreachable" } }
+    fn connect(id: str) -> std.os.Fd fails { VmError } { let _ = id; fail VmError { reason: "unreachable" } }
+    fn can_filter() -> bool { false }
+    fn can_save() -> bool { false }
+    fn pause(id: str) fails { VmError } { let _ = id; fail cannot_save() }
+    fn resume(spec: VmSpec) fails { VmError } { let _ = spec; fail cannot_save() }
+    fn snapshot(id: str, saved_as: str) fails { VmError } { let _ = id; let _ = saved_as; fail cannot_save() }
+    fn saved() -> Vec<str> { [] }
+    fn delete_saved(id: str) { let _ = id }
+}
+
+fn made() -> str
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, RecordError, VmError }
+{
+    let id = create_sandbox(NewSandbox { name: "demo" })?.id
+    write_file(id, "/work/mark", std.bytes.of_str(id))?
+    id
+}
+
+fn state_of(id: str) -> str needs { Records } fails { RecordError } { match Records.find(id)? { .Some(found) => found.state, .None => "gone" } }
+
+test "a sandbox that can't start or stop is kept with its reason" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Down, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let refused = try { let _ = create_sandbox(NewSandbox {})?; "ok" } catch { Problem { code, .. } => code, _ => "other" }
+        assert refused == "start_failed"
+        let all = Records.list()?
+        assert all[0].state == "failed"
+        assert all[0].reason == "no kvm"
+        let kept = try { delete_sandbox(all[0].id)?; "ok" } catch { Problem { code, .. } => code, _ => "other" }
+        assert kept == "stop_failed"
+        assert state_of(all[0].id)? == "stopping"
+        // Never an open sandbox instead of a limited one.
+        let limited = try { let _ = create_sandbox(NewSandbox { allow_hosts: .Some(["a.com"]) })?; "ok" } catch { Problem { code, .. } => code, _ => "other" }
+        assert limited == "not_supported"
+    }
+}
+
+test "a crash while saving loses only what wasn't saved" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let (saved, lost, other) = (made()?, made()?, made()?)
+        for id in [saved.clone(), lost.clone()] { assert Records.begin_pause(id, SMALL)? == .Free }
+        Vm.pause(saved)?
+        Vm.stop(lost)?
+        // A snapshot whose record was never written.
+        Vm.snapshot(other, "orphan")?
+        clean_up()?
+        assert state_of(saved)? == "paused"
+        assert state_of(lost)? == "failed"
+        assert state_of(other)? == "running"
+        assert Vm.saved()? == [saved.clone()]
+        let _ = resume_sandbox(saved, .None)?
+        assert std.text.from_utf8_lossy(read_file(saved, "/work/mark")?) == saved
+    }
+}
+
+test "clean-up notices crashed sandboxes, leftovers and lost saves" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let (crashed, paused) = (made()?, made()?)
+        Vm.stop(crashed)?
+        let _ = pause_sandbox(paused)?
+        Vm.delete_saved(paused)?
+        Vm.start(VmSpec { id: "leftover" })?
+        clean_up()?
+        assert state_of(crashed)? == "failed"
+        assert state_of(paused)? == "failed"
+        assert Vm.list()?.is_empty()
+    }
+}
+
+test "clean-up leaves a busy sandbox alone" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let id = made()?
+        assert Records.change(id, "running", "starting", "")?
+        assert Busy.take(id)
+        clean_up()?
+        assert state_of(id)? == "starting"
+        assert Vm.list()?.contains(id)
+        Busy.release(id)
+        clean_up()?
+        assert state_of(id)? == "failed"
+        assert Vm.list()?.is_empty()
+    }
+}
+
+test "a fork makes all copies or none" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let id = made()?
+        let copies = fork_sandbox(id, Fork { count: .Some(2) })?
+        for copy in copies {
+            assert copy.state == "running"
+            assert std.text.from_utf8_lossy(read_file(copy.id, "/work/mark")?) == id
+        }
+        let refused = try { let _ = fork_sandbox(id, Fork { count: .Some(2) })?; "ok" } catch { Problem { code, .. } => code, _ => "other" }
+        assert refused == "no_capacity"
+        assert Records.list()?.len() == 3
+        assert Vm.saved()?.is_empty()
+        assert Busy.is_idle()
+    }
+}
+
+test "characters are never cut in half" {
+    let text = std.bytes.of_str("aé€😀")
+    for (length, whole) in [(0u64, 0u64), (1, 1), (2, 1), (3, 3), (4, 3), (5, 3), (6, 6), (7, 6), (9, 6), (10, 10)] {
+        assert whole_characters(text.slice(0, length)) == whole
+    }
+    assert whole_characters([0x80, 0x80, 0x80, 0x80]) == 4
+}
+
+test "rules are checked" {
+    for good in ["a.com", "*.a-b.co.uk", "xn--bcher-kva.example"] { assert (try check_rules([good.clone()], [])).is_ok() }
+    for bad in ["", "*", "*.", "com", "A.com", "a..com", "-a.com", "a.com.", "1.2.3.4", "a.com:443", "a.com/x", "*.*.com", "é.com"] {
+        assert (try check_rules([bad.clone()], [])).is_err()
+    }
+    for (header, value, ok) in [("Authorization", "Bearer x", true), ("Host", "x", false), ("a b", "x", false), ("", "x", false), ("X-Key", "", false), ("X-Key", "a\r\nb", false)] {
+        assert (try check_rules([], [Secret { host: "a.com", header: header.clone(), value: value.clone() }])).is_ok() == ok
+    }
+}
+
+test "text from outside can't become part of a page" {
+    assert esc("<script>\"&'") == "&lt;script&gt;&quot;&amp;'"
+    assert safe_name("/work/a b\".txt") == "a_b_.txt"
+}
+
+test "only known addresses are accepted" {
+    for good in ["127.0.0.1:8080", "localhost:9000", "LOCALHOST", "[::1]:80"] { assert is_this_machine_name(good) }
+    for bad in ["evil.test", "localhost.evil.test", "127.0.0.1.evil.test", ""] { assert !is_this_machine_name(bad) }
+    assert is_same_site("https://box.test", "box.test")
+    assert !is_same_site("https://evil.test", "box.test")
+    assert !is_same_site("", "")
+    assert session_tokens("a=b; bloodbox_session=x; bloodbox_session=y") == ["x", "y"]
+}

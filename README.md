@@ -66,12 +66,23 @@ The server doesn't run as root. A small script sets up the network once, when th
 
 ## Two languages
 
-bloodbox started as a test of [Blood](https://blood-lang.org), a new programming language. The
-control plane exists in both: [`blood/`](blood) has the first version of the API with a fake backend,
-and [`rust/`](rust) has everything. `scripts/contract.sh` checks that the shared part behaves the same.
+bloodbox is also a test of [Blood](https://blood-lang.org), a new programming language. The whole
+project exists twice: [`rust/`](rust) and [`blood/`](blood) each have a server, website, command line,
+agent, and Docker and Firecracker backends. **They're interchangeable.** They use the same API, database and
+files, and each one's command line and agent work with the other's server.
 
-To run the Blood version, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and
-Clang 16 or newer, set `BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch && blood run`.
+CI runs the same checks on both: more than 80 API checks, a comparison of every page of the website, the
+same agent tests, and the same tests with real microVMs.
+
+**For a real server, use the Rust version.** Blood is still pre-alpha. The Blood version also has a few limits:
+
+- Requests with secrets go through `openssl`, and the command line uses `curl`, because Blood's own TLS isn't
+  audited yet. `bloodbox shell` only works over an SSH tunnel.
+- The Docker backend needs Docker on Linux itself, not Docker Desktop.
+- It answers up to 200 connections at once.
+
+To run it, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer, set
+`BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch && blood run`.
 
 ## Test it
 
@@ -79,7 +90,8 @@ Clang 16 or newer, set `BLOODBOX_API_KEY`, and run `cd blood && blood pkg fetch 
 |---|---|
 | Rust | `cd rust && cargo test --workspace` |
 | Blood | `cd blood && blood pkg fetch && blood test` |
-| Both, over HTTP | `scripts/contract.sh path/to/bloodbox` |
+| Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
+| Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
 | Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
 
 CI runs all of them for every pull request, including real microVMs.

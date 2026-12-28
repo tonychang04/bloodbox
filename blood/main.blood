@@ -1,44 +1,190 @@
-/// The bloodbox control plane.
+/// The bloodbox server. All settings are `BLOODBOX_*` environment variables.
 namespace bloodbox
 
-const PORT: u16 = 8080
+struct Config {
+    key: str,
+    port: u16,
+    db_path: str,
+    backend: str,
+    /// The static agent binary that is mounted into Docker sandboxes.
+    agent_path: str,
+    /// Holds the kernel, the images and the disks of running microVMs.
+    data_dir: str,
+    limits: Limits,
+    preview_url: str,
+    /// Where the website is opened from other machines, or empty.
+    public_url: str,
+}
+
+@derive(Eq, Show)
+struct BadSetting { message: str }
+
+fn number_setting(name: str, default_: u64, least: u64, most: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+    let .Some(text) = std.sys.Env.var(name) else { return default_ }
+    let number = std.num.parse_u64(text) catch { _ => fail BadSetting { message: "$name: must be a whole number" } }
+    if number < least || number > most { fail BadSetting { message: "$name: must be from $least to $most" } }
+    number
+}
+
+fn ratio_setting(name: str, default_: f64) -> f64 needs { std.sys.Env } fails { BadSetting } {
+    let .Some(text) = std.sys.Env.var(name) else { return default_ }
+    let ratio = std.num.parse_f64(text) catch { _ => fail BadSetting { message: "$name: must be a number" } }
+    if !(ratio >= 1.0 && ratio <= 100.0) { fail BadSetting { message: "$name: must be from 1 (no overselling) to 100" } }
+    ratio
+}
+
+/// Reads an address like `https://sandboxes.example.com`, without the usual port, because browsers leave it out.
+fn read_url(name: str) -> str needs { std.sys.Env } fails { BadSetting } {
+    let text = std.sys.Env.var(name) ?? ""
+    if text.is_empty() { return "" }
+    let problem = BadSetting { message: "$name: must look like https://sandboxes.example.com" }
+    let parts = text.split("://")
+    if parts.len() != 2 || (parts[0] != "https" && parts[0] != "http") { fail problem }
+    let host = std.text.ascii_lower_str(parts[1])
+    while host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    let usual = if parts[0] == "https" { ":443" } else { ":80" }
+    if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
+    let pieces = host.split(":")
+    let port_ok = pieces.len() == 1 || (pieces.len() == 2 && (std.num.parse_u64(pieces[1]) ?? 0) >= 1 && (std.num.parse_u64(pieces[1]) ?? 99999) <= 65535)
+    if pieces[0].is_empty() || !port_ok { fail problem }
+    for i in 0..pieces[0].len() {
+        let b = pieces[0].byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { fail problem }
+    }
+    "${parts[0]}://$host"
+}
+
+fn cpu_count() -> u64 needs { std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/cpuinfo") catch { _ => return 4 }
+    let count: u64 = 0
+    for line in info.lines() { if line.starts_with("processor") { count += 1 } }
+    if count == 0 { 1 } else { count }
+}
+
+fn read_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
+    let key = std.sys.Env.var("BLOODBOX_API_KEY") ?? ""
+    if !valid_api_key(key) {
+        fail BadSetting { message: "set BLOODBOX_API_KEY to at least $MIN_KEY_LEN visible ASCII characters, with no spaces or line breaks" }
+    }
+    let most = std.u32.MAX.to_u64()
+    let port = number_setting("BLOODBOX_PORT", 8080, 1, 65535)?
+    let cpus = number_setting("BLOODBOX_CPUS", cpu_count(), 1, most)?
+    let memory = number_setting("BLOODBOX_MEMORY_MB", (memory_mb("MemTotal") ?? 8192).to_u64(), 1, most)?
+    // Conversions stop at the limits of u32.
+    let limits = Limits {
+        max_sandboxes: number_setting("BLOODBOX_MAX_SANDBOXES", 5, 1, 16384)?.to_u32(),
+        cpus: (cpus.to_f64() * ratio_setting("BLOODBOX_CPU_OVERSELL", 4.0)?).to_u32(),
+        memory_mb: (memory.to_f64() * ratio_setting("BLOODBOX_MEMORY_OVERSELL", 1.5)?).to_u32(),
+        min_free_memory_mb: number_setting("BLOODBOX_MIN_FREE_MEMORY_MB", 512, 0, most)?.to_u32(),
+        max_saved: number_setting("BLOODBOX_MAX_SAVED", 10, 0, most)?.to_u32(),
+    }
+    let chosen = read_url("BLOODBOX_PREVIEW_URL")?
+    let preview = if chosen.is_empty() { "http://preview.localhost:$port" } else { chosen }
+    let host = preview.split("://").get_cloned(1) ?? ""
+    let name = host.split(":").get_cloned(0) ?? ""
+    if !preview.starts_with("https://") && !(preview.starts_with("http://") && (name == "localhost" || name.ends_with(".localhost"))) {
+        fail BadSetting { message: "BLOODBOX_PREVIEW_URL: must start with https://, or the secret links could be read on the way" }
+    }
+    let public = read_url("BLOODBOX_PUBLIC_URL")?
+    let panel = (public.split("://").get_cloned(1) ?? "").split(":").get_cloned(0) ?? ""
+    if panel == name || panel.ends_with(".$name") {
+        fail BadSetting { message: "BLOODBOX_PREVIEW_URL: must not contain BLOODBOX_PUBLIC_URL, because sandboxes could then pretend to be the control panel" }
+    }
+    Config {
+        key,
+        port: port.to_u16(),
+        db_path: std.sys.Env.var("BLOODBOX_DB") ?? "bloodbox.db",
+        backend: std.sys.Env.var("BLOODBOX_BACKEND") ?? "fake",
+        agent_path: std.sys.Env.var("BLOODBOX_AGENT") ?? "/usr/local/bin/bloodbox-agent",
+        data_dir: std.sys.Env.var("BLOODBOX_DATA") ?? "/var/lib/bloodbox",
+        limits,
+        preview_url: preview,
+        public_url: public,
+    }
+}
 
 fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bloodbox: $message")
     1
 }
 
+/// Waits for a signal, then lets work finish that would leave something half done. The exit ends the rest.
+fn wait_for_end(signals: std.sys.SignalWatcher) needs { Busy, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+    let _ = std.sys.Signals.wait(signals, .None) catch { _ => .None }
+    for _ in 0..800 {
+        if Busy.is_idle() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Process.exit(0)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let api_key = std.sys.Env.var("BLOODBOX_API_KEY") ?? ""
-        if !valid_api_key(api_key) {
-            return fatal("set BLOODBOX_API_KEY to at least $MIN_KEY_LEN visible ASCII characters, with no spaces or line breaks")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] != "serve" {
+            return provide { std.os.Libc } {
+                run_client(args) catch { CliError { message, code } => { std.sys.Stdio.eprintln("bloodbox: $message"); code } }
+            }
         }
-        let db_path = std.sys.Env.var("BLOODBOX_DB") ?? "bloodbox.db"
-        // Take the port first. If another copy is running, this fails before touching its records.
-        let listener = http.listen_on(http.LOOPBACK, PORT) catch {
-            std.sys.IoError { kind, .. } => return fatal("could not listen on port $PORT: ${std.text.show(kind)}"),
+        let config = read_config() catch { BadSetting { message } => return fatal(message) }
+        // Take the port first. If another copy is running, this fails before touching its sandboxes.
+        let listener = http.listen_on(http.LOOPBACK, config.port) catch {
+            std.sys.IoError { kind, .. } => return fatal("could not listen on port ${config.port}: ${std.text.show(kind)}"),
         }
         defer std.sys.Net.close_quiet(move listener)
         try {
-            provide { sql.sqlite.Open(db_path, .{}), Orchestrator.Fake } {
-                init_db()?
-                recover_interrupted()?
-                provide { Api(move api_key) } {
-                    std.sys.Stdio.eprintln("bloodbox: http://127.0.0.1:$PORT (fake orchestrator, no VMs are started)")
-                    try {
-                        let signals = std.sys.Signals.open([.Int, .Term])?
-                        defer signals.close() ?? ()
-                        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
-                        0u8
-                    } catch {
-                        std.sys.IoError { kind, .. } => fatal("could not serve on port $PORT: ${std.text.show(kind)}"),
-                        err => fatal("invalid routes: ${std.text.show(err)}"),
-                    }
+            // Another copy could use another port, so the database and the VMs need their own locks. They use the
+            // real path, because a link could lead to the same database.
+            let made = std.sys.Fs.open(config.db_path, .ReadWriteCreate)?
+            std.sys.Fs.close_quiet(move made)
+            let db_path = std.sys.Fs.resolve(config.db_path)?
+            let database = lock_file("$db_path.lock")?
+            defer std.sys.Fs.close_quiet(move database)
+            provide { Records.Sqlite(db_path), Busy.Memory, LinkUse.Memory, Proxies.Live, Sessions.Memory, Settings.Fixed(config.limits, config.preview_url.clone(), config.public_url.clone()), Access.Key(config.key.clone()), std.os.Libc, Children } {
+                match config.backend {
+                    "firecracker" => {
+                        let vms = lock_file("${config.data_dir}/lock")?
+                        defer std.sys.Fs.close_quiet(move vms)
+                        provide { Vm.Firecracker(config.data_dir, config.limits.max_sandboxes) } { run(listener, config)? }
+                    },
+                    "docker" => {
+                        std.sys.Stdio.eprintln("bloodbox: Docker sandboxes can reach this machine's network, including cloud metadata. Don't run code you don't trust.")
+                        provide { Vm.Docker(config.agent_path, "$db_path.sockets", "bloodbox=$db_path") } { run(listener, config)? }
+                    },
+                    "fake" => provide { Vm.Fake } { run(listener, config)? },
+                    other => return fatal("BLOODBOX_BACKEND: \"$other\" isn't firecracker, docker or fake"),
                 }
             }
+            0u8
         } catch {
-            err => fatal("could not open or set up $db_path: ${std.text.show(err)}"),
+            BadSetting { message } => fatal(message),
+            std.sys.IoError { kind, path } => fatal("$path: ${std.text.show(kind)}"),
+            RecordError { cause } => fatal(cause),
+            VmError { reason } => fatal(reason),
+            e => fatal("could not open or set up ${config.db_path}: ${std.text.show(e)}"),
         }
+    }
+}
+
+/// Holds a file for as long as the result is open. The system releases it if the server crashes.
+fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { BadSetting, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch { _ => fail BadSetting { message: "$path is in use by another bloodbox server" } }
+    file
+}
+
+fn run(listener: std.os.Fd, config: Config)
+    needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Signals }
+    fails { RecordError, VmError, std.sys.IoError }
+{
+    clean_up()?
+    std.sys.Stdio.eprintln("bloodbox: http://127.0.0.1:${config.port} (${config.backend} backend)")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    scope {
+        let serving = fork { serve(listener) }
+        wait_for_end(signals)
+        std.tasks.Task.join_ok(move serving)
     }
 }

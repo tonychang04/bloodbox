@@ -1,0 +1,95 @@
+/// The `shell` command: connects this terminal to one in a sandbox.
+namespace bloodbox
+
+fn window(output: std.os.Fd) -> TerminalSize needs { std.sys.Tty } {
+    let size = std.sys.Tty.winsize(output) catch { _ => return TerminalSize {} }
+    TerminalSize { cols: std.num.max(size.cols, 1), rows: std.num.max(size.rows, 1) }
+}
+
+/// Runs until the shell ends.
+fn run_shell(c: Client, id: str) -> u8
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { CliError }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail stop_with("this needs a terminal. Use `bloodbox exec` in scripts") }
+    if !c.url.starts_with("http://") {
+        // Blood's own TLS isn't audited yet, and the admin key gives access to everything.
+        fail stop_with("the Blood version can't open a shell over https. Use an SSH tunnel and BLOODBOX_URL=http://127.0.0.1:8080, or the Rust version")
+    }
+    let address = c.url[7..].clone()
+    let host = address.split("/").get_cloned(0) ?? ""
+    let pieces = host.split(":")
+    let port = if host.starts_with("[") || pieces.len() < 2 { 80u16 } else { parse_number(pieces[pieces.len() - 1])?.to_u16() }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail stop_with("could not reach ${c.url}") }
+    defer std.sys.Net.close_quiet(move socket)
+    let (input, output) = (std.os.from_raw(0), std.os.from_raw(1))
+    let reason = shell_session(c, id, host, socket, input, output)
+    let _ = std.os.into_raw(move input)
+    let _ = std.os.into_raw(move output)
+    let ended = match move reason { .Ok(text) => text, .Err(e) => fail e }
+    if ended.starts_with("exit code ") { return (std.num.parse_u64(ended[10..]) ?? 1).to_u8() }
+    std.sys.Stdio.eprintln("bloodbox: $ended")
+    1
+}
+
+/// Returns why the connection ended.
+fn shell_session(c: Client, id: str, host: str, socket: std.os.Fd, input: std.os.Fd, output: std.os.Fd) -> Result<str, CliError>
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc }
+{
+    let size = window(output)
+    let nonce = std.sys.Random.bytes(16) catch { _ => return .Err(stop_with("no random bytes")) }
+    let request = "GET /v1/sandboxes/${encode(id)}/terminal?cols=${size.cols}&rows=${size.rows} HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer ${c.key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${std.enc.base64_str(nonce, .Standard)}\r\n\r\n"
+    if !send_all(socket, std.bytes.of_str(request)) { return .Err(stop_with("could not reach ${c.url}")) }
+    let rx = std.bytes.Bytes.new()
+    let .Some(head) = read_head(socket, mut rx, 30_000) else { return .Err(stop_with("the server did not answer")) }
+    let status = head.first.split(" ").get_cloned(1) ?? ""
+    if status != "101" {
+        while (std.sys.Net.recv_upto(socket, mut rx, 65536) ?? 0) > 0 {}
+        let known = std.json.decode<http.ErrorEnvelope>(std.text.from_utf8_lossy(rx.view_of())) catch { _ => return .Err(stop_with("the server answered $status")) }
+        return .Err(stop_with(known.message))
+    }
+    let before = std.sys.Tty.raw_mode(input) catch { _ => return .Err(stop_with("this terminal can't pass on every key")) }
+    let reason = pass_keys(socket, input, output, mut rx, size)
+    std.sys.Tty.restore(input, before) catch { _ => {} }
+    .Ok(reason)
+}
+
+fn send_masked(socket: std.os.Fd, opcode: u8, content: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+    let random = std.sys.Random.bytes(4) catch { _ => return false }
+    send_all(socket, http.ws_encode_frame(true, opcode, content, .Some([random[0], random[1], random[2], random[3]])))
+}
+
+fn pass_keys(socket: std.os.Fd, input: std.os.Fd, output: std.os.Fd, mut rx: std.bytes.Bytes, start: TerminalSize) -> str
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Random, std.os.Libc }
+{
+    let shown = start
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx = tail_of(rx, consumed)
+                if frame.opcode == 2 { std.sys.Stdio.write_out(frame.payload) catch { _ => return "the terminal was closed" } }
+                if frame.opcode == 8 { return if frame.payload.len() > 2 { std.text.from_utf8_lossy(frame.payload.view_of()[2..]) } else { "the connection was lost" } }
+                if frame.opcode == 9 && !send_masked(socket, 10, frame.payload) { return "the connection was lost" }
+                continue
+            },
+            .Incomplete => {},
+            _ => return "the server sent something unexpected",
+        }
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        batch.items[0] = std.os.PollFd.new(input.borrow(), std.os.POLLIN)
+        batch.items[1] = std.os.PollFd.new(socket.borrow(), std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), 500) ?? 0
+        let now = window(output)
+        if now != shown {
+            shown = now
+            if !send_masked(socket, 1, std.bytes.of_str(std.json.encode(now))) { return "the connection was lost" }
+        }
+        if ready <= 0 { continue }
+        if batch.items[1].revents != 0 && (std.sys.Net.recv_upto(socket, mut rx, 65536) ?? 0) == 0 { return "the connection was lost" }
+        if batch.items[0].revents != 0 {
+            let typed: Vec<u8> = Vec.filled(4096, 0u8)
+            let count = std.os.Libc.read(0, mut typed.slice_mut(0, 4096)) catch { _ => return "the keyboard was closed" }
+            if count <= 0 { return "the keyboard was closed" }
+            if !send_masked(socket, 2, typed.view_of()[..count.to_u64()]) { return "the connection was lost" }
+        }
+    }
+}

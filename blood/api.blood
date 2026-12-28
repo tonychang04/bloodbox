@@ -1,21 +1,18 @@
 /// The HTTP API.
 namespace bloodbox
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-pub struct CreateRequest { pub name: str = "" }
+const MIN_KEY_LEN: u64 = 32
+const MAX_JSON_BYTES: u64 = 262_144
+pub const MAX_FILE_BYTES: u64 = 5_242_880
 
-pub fn routes() -> Vec<http.Endpoint> {
-    [
-        http.get_route("/healthz"),
-        http.post_route("/v1/sandboxes").with_status(201),
-        http.get_route("/v1/sandboxes"),
-        http.get_route("/v1/sandboxes/{id}"),
-        http.delete_route("/v1/sandboxes/{id}"),
-    ]
+/// Knows the admin key, and never shows it.
+pub shareable service Access {
+    fn is_admin(key: str) -> bool
 }
 
-const MIN_KEY_LEN: u64 = 32
+pub layer Access.Key(move key: str): Access {
+    fn is_admin(given: str) -> bool { std.crypto.ct_eq(given, key) }
+}
 
 /// Spaces, line breaks and non-ASCII characters can't be sent in a Bearer header.
 fn valid_api_key(key: str) -> bool {
@@ -27,111 +24,192 @@ fn valid_api_key(key: str) -> bool {
     true
 }
 
-fn authorized(req: http.Request, api_key: str) -> bool {
-    let .Some(given) = req.bearer() else { return false }
-    std.crypto.ct_eq(given, api_key)
-}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Extend { timeout_minutes: u32 }
 
-/// Empty means no name. Otherwise 1 to 40 lowercase letters, digits or hyphens.
-fn valid_name(name: str) -> bool {
-    if name.len() > 40 { return false }
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
-        if !ok { return false }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Resume { timeout_minutes: Option<u32> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Share { port: u16 }
+
+@derive(std.Json)
+struct Link { port: u16, url: str }
+
+/// Hides the cause of internal errors, and logs it.
+fn problem_response(problem: Problem) -> http.Response needs { std.sys.Stdio } {
+    if problem.code == "internal" {
+        std.sys.Stdio.eprintln("bloodbox: ${problem.message}")
+        return http.Response.error_json(500, "internal", "something went wrong")
     }
-    true
+    http.Response.error_json(problem.status, problem.code, problem.message)
 }
 
-/// Logs the cause, but keeps it out of the answer.
-fn internal_error(cause: str) -> http.Response needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodbox: $cause")
-    http.Response.error_json(500, "internal", "something went wrong")
+/// Reads a JSON object. No body means all defaults, if `optional`.
+fn parse<T: std.Json>(body: [u8], optional: bool) -> T fails { Problem } {
+    if body.len() > MAX_JSON_BYTES { fail Problem { status: 413, code: "invalid_body", message: "the request body couldn't be read" } }
+    let text = std.bytes.to_str(body) catch { _ => fail invalid("invalid_json", "the body isn't text") }
+    let object = if text.is_empty() && optional { "{}" } else { text }
+    if !object.trim().starts_with("{") { fail invalid("invalid_json", "the body must be a JSON object") }
+    std.json.decode<T>(object) catch { bad => fail invalid("invalid_json", std.text.show(bad)) }
 }
 
-fn not_found() -> http.Response {
-    http.Response.error_json(404, "not_found", "sandbox not found")
+fn query_value(req: http.Request, name: str) -> Option<str> {
+    let raw = std.bytes.to_str(req.query()) catch { _ => return .None }
+    let pairs = http.parse_query_pairs(raw) catch { _ => return .None }
+    for (key, value) in pairs { if key == name { return .Some(value.clone()) } }
+    .None
 }
 
-fn create(body: [u8]) -> http.Response
-    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { sql.Error, std.os.Errno }
+fn query_number(req: http.Request, name: str) -> u64 fails { Problem } {
+    let .Some(text) = query_value(req, name) else { return 0 }
+    std.num.parse_u64(text) catch { _ => fail invalid("invalid_request", "$name must be a whole number") }
+}
+
+fn path_query(req: http.Request) -> str fails { Problem } {
+    query_value(req, "path") ?? fail invalid("invalid_path", "add ?path=/an/absolute/path")
+}
+
+fn number_in_path(text: str, most: u64) -> u64 fails { Problem } {
+    let number = std.num.parse_u64(text) catch { _ => fail invalid("invalid_id", "an ID or number in the address isn't valid") }
+    if number > most { fail invalid("invalid_id", "an ID or number in the address isn't valid") }
+    number
+}
+
+/// The file comes from untrusted code, so a browser must never open it as a page.
+fn file_response(move content: Vec<u8>) -> http.Response {
+    http.Response.bytes(200, move content)
+        .with_content_type("application/octet-stream")
+        .with_header("Content-Disposition", "attachment")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+fn method_name(method: http.Method) -> str {
+    match method { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE", _ => "OTHER" }
+}
+
+fn wrong_method() -> Problem { Problem { status: 405, code: "method_not_allowed", message: "this route doesn't support that method" } }
+
+/// The parts of the path after `/v1`.
+fn route(req: http.Request, method: str, path: Vec<str>) -> http.Response
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, RecordError, VmError }
 {
-    let input = if body.len() == 0 { CreateRequest {} } else {
-        std.json.decode_bytes<CreateRequest>(body) catch {
-            bad => return http.Response.error_json(400, "invalid_json", bad.format_in(body)),
+    let body = req.body_bytes()
+    let count = path.len()
+    let first = path[0].clone()
+    if first == "server" && count == 1 {
+        if method != "GET" { fail wrong_method() }
+        return http.Response.json(200, server_info()?)
+    }
+    if first == "snapshots" {
+        if count == 1 {
+            if method != "GET" { fail wrong_method() }
+            return http.Response.json(200, Records.snapshots()?)
         }
-    }
-    if !valid_name(input.name) {
-        return http.Response.error_json(400, "invalid_name", "name must be 1 to 40 lowercase letters, digits or hyphens")
-    }
-    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
-    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
-    if !insert_sandbox(id, input.name, created_at)? {
-        return http.Response.error_json(409, "limit_reached", "delete a sandbox before creating another")
-    }
-    try { Orchestrator.start(id)? } catch {
-        VmError { reason } => {
-            let _ = finish_start(id, "failed", reason)?
-            return http.Response.error_json(502, "start_failed", "sandbox $id could not start: $reason")
-        }
-    }
-    if !finish_start(id, "running", "")? {
-        return internal_error("sandbox $id changed while starting")
-    }
-    let .Some(made) = get_sandbox(id)? else { return not_found() }
-    http.Response.json(201, made)
-}
-
-fn delete(id: str) -> http.Response needs { sql.Db, Orchestrator } fails { sql.Error } {
-    if !begin_stop(id)? {
-        if get_sandbox(id)? is .None { return http.Response.no_content() }
-        return http.Response.error_json(409, "still_starting", "sandbox $id is still starting, try again")
-    }
-    try { Orchestrator.stop(id)? } catch {
-        VmError { reason } => {
-            record_stop_failure(id, reason)?
-            return http.Response.error_json(502, "stop_failed", "sandbox $id could not be stopped, try again: $reason")
-        }
-    }
-    remove_sandbox(id)?
-    http.Response.no_content()
-}
-
-fn dispatch(req: http.Request) -> http.Response
-    needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { sql.Error, std.os.Errno }
-{
-    match req.route_id() {
-        1u32 => create(req.body_bytes())?,
-        2u32 => http.Response.json(200, list_sandboxes()?),
-        3u32 => {
-            match get_sandbox(req.param(0) ?? "")? {
-                .Some(found) => http.Response.json(200, found),
-                .None => not_found(),
+        if count == 2 {
+            match method {
+                "GET" => return http.Response.json(200, get_snapshot(path[1])?),
+                "DELETE" => { delete_snapshot(path[1])?; return http.Response.no_content() },
+                _ => fail wrong_method(),
             }
-        },
-        4u32 => delete(req.param(0) ?? "")?,
-        _ => not_found(),
+        }
     }
+    if first != "sandboxes" || count > 6 { fail missing("route not found") }
+    if count == 1 {
+        match method {
+            "GET" => return http.Response.json(200, Records.list()?),
+            "POST" => return http.Response.json(201, create_sandbox(parse<NewSandbox>(body, true)?)?),
+            _ => fail wrong_method(),
+        }
+    }
+    let id = path[1].clone()
+    if count == 2 {
+        match method {
+            "GET" => return http.Response.json(200, get_sandbox(id)?),
+            "DELETE" => { delete_sandbox(id)?; return http.Response.no_content() },
+            _ => fail wrong_method(),
+        }
+    }
+    let action = path[2].clone()
+    if count == 3 {
+        match "$method $action" {
+            "POST extend" => return http.Response.json(200, extend_sandbox(id, parse<Extend>(body, false)?.timeout_minutes)?),
+            "POST pause" => return http.Response.json(200, pause_sandbox(id)?),
+            "POST resume" => return http.Response.json(200, resume_sandbox(id, parse<Resume>(body, true)?.timeout_minutes)?),
+            "POST fork" => return http.Response.json(201, fork_sandbox(id, parse<Fork>(body, true)?)?),
+            "POST snapshot" => return http.Response.json(201, snapshot_sandbox(id, parse<NewSnapshot>(body, true)?)?),
+            "POST exec" => return http.Response.json(200, run_command(id, parse<NewCommand>(body, false)?)?),
+            "GET files" => return file_response(read_file(id, path_query(req)?)?),
+            "PUT files" => { write_file(id, path_query(req)?, body)?; return http.Response.no_content() },
+            "GET processes" => return http.Response.json(200, list_programs(id)?),
+            "POST processes" => return http.Response.json(201, start_program(id, parse<NewProgram>(body, false)?)?),
+            "GET ports" => return http.Response.json(200, [link_to(shared) for shared in list_ports(id)?]),
+            "POST ports" => return http.Response.json(201, link_to(share_port(id, parse<Share>(body, false)?.port)?)),
+            _ => {
+                let known: Vec<str> = ["extend", "pause", "resume", "fork", "snapshot", "exec", "files", "processes", "ports"]
+                if known.contains(action) { fail wrong_method() }
+            },
+        }
+    }
+    if count == 4 && action == "files" && path[3] == "list" {
+        if method != "GET" { fail wrong_method() }
+        return http.Response.json(200, list_files(id, path_query(req)?)?)
+    }
+    if count == 4 && action == "processes" {
+        let program = number_in_path(path[3], std.u32.MAX.to_u64())?.to_u32()
+        match method {
+            "GET" => {
+                let wait = query_number(req, "wait_seconds")?
+                let seconds = std.num.min(wait, 1000).to_u32()
+                return http.Response.json(200, read_program(id, program, query_number(req, "offset")?, seconds)?)
+            },
+            "DELETE" => return http.Response.json(200, stop_program(id, program)?),
+            _ => fail wrong_method(),
+        }
+    }
+    if count == 4 && action == "ports" {
+        if method != "DELETE" { fail wrong_method() }
+        Records.unshare_port(id, number_in_path(path[3], 65535)?.to_u16())?
+        return http.Response.no_content()
+    }
+    fail missing("route not found")
 }
 
-pub layer Api(move api_key: str): http.App needs { sql.Db, Orchestrator, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let all = routes()
-        for i in 0..all.len() { b.add_endpoint(all[i], i.to_u32())? }
-    }
+fn link_to(shared: SharedPort) -> Link needs { Settings } {
+    Link { port: shared.port, url: Settings.preview_link(shared.token) }
+}
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer.into_json_error() }
-        if req.route_id() == 0u32 { return http.Response.text(200, move "ok\n") }
-        if !authorized(req, api_key) {
-            return http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <key>")
-                .with_header("WWW-Authenticate", "Bearer")
+/// Splits a path into its decoded parts. `/a/b%20c` is `a` and `b c`.
+fn path_parts(req: http.Request) -> Vec<str> fails { Problem } {
+    let bad = invalid("invalid_id", "an ID or number in the address isn't valid")
+    let raw = std.bytes.to_str(req.path()) catch { _ => fail bad.clone() }
+    let parts: Vec<str> = []
+    let relative = raw[1..].clone()
+    for part in relative.split("/") {
+        parts.push(http.internal.decode_param_raw(part) catch { _ => fail bad.clone() })
+    }
+    parts
+}
+
+/// Answers everything under `/v1`, and `/healthz`.
+pub fn answer_api(req: http.Request) -> http.Response
+    needs { Access, Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    try {
+        let path = path_parts(req)?
+        if path[0] == "healthz" && path.len() == 1 { return http.Response.text(200, "ok\n") }
+        if path[0] != "v1" || path.len() < 2 { fail missing("route not found") }
+        if !Access.is_admin(req.bearer() ?? "") {
+            return http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer")
         }
-        try { dispatch(req)? } catch {
-            std.os.Errno { code } => internal_error("random bytes failed with errno $code"),
-            err => internal_error("database: ${std.text.show(err)}"),
-        }
+        route(req, method_name(req.method()), path.slice(1, path.len()))?
+    } catch {
+        Problem { status, code, message } => problem_response(Problem { status, code, message }),
+        RecordError { cause } => problem_response(internal(cause)),
+        VmError { reason } => problem_response(backend(reason)),
     }
 }

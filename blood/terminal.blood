@@ -1,0 +1,120 @@
+/// Connects a WebSocket to a terminal in a sandbox.
+///
+/// Binary messages carry what is typed and shown. The client sends its size as text, like
+/// `{"cols":80,"rows":24}`. When the shell ends, the server closes the connection and gives the exit code as
+/// the reason.
+namespace bloodbox
+
+const MAX_MESSAGE: u64 = 65536
+
+/// A kind, a big-endian `u32` length and the content. 0 is data, 1 a new size, and 2 the exit code.
+fn terminal_frame(kind: u8, content: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(kind)
+    put_frame(mut frame, content)
+    frame
+}
+
+fn send_close(client: std.os.Fd, reason: str) needs { std.sys.Net } {
+    let content = std.bytes.Bytes.new()
+    content.push_byte(3)
+    content.push_byte(232)
+    content.push_str(reason)
+    let _ = send_all(client, http.ws_encode_frame(true, 8, content, .None))
+}
+
+/// Opens the shell first, so problems are still ordinary HTTP errors. `rest` is what came after the request.
+fn serve_terminal(client: std.os.Fd, head: Head, rest: [u8], id: str, size: TerminalSize)
+    needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError }
+{
+    let .Some(key) = head.get("sec-websocket-key") else { fail invalid("invalid_request", "this route needs a WebSocket") }
+    let env = with_proxy(running_sandbox(id)?, std.Map.new<str, str>())
+    let shell = open_stream(id, AgentRequest { kind: "terminal", cols: size.cols, rows: size.rows, env })?
+    defer std.sys.Net.close_quiet(move shell)
+    let tx = std.bytes.Bytes.new()
+    if !http.write_websocket_upgrade(mut tx, key, "", date()) { fail invalid("invalid_request", "this route needs a WebSocket") }
+    if !send_all(client, tx) { return }
+    connect_terminal(client, shell, rest)
+}
+
+fn connect_terminal(client: std.os.Fd, shell: std.os.Fd, rest: [u8]) needs { std.sys.Net, std.os.Libc } {
+    let from_client = std.bytes.Bytes.new()
+    from_client.push_bytes(rest)
+    let from_shell = std.bytes.Bytes.new()
+    loop {
+        if !handle_messages(client, shell, mut from_client) { return }
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        batch.items[0] = std.os.PollFd.new(client.borrow(), std.os.POLLIN)
+        batch.items[1] = std.os.PollFd.new(shell.borrow(), std.os.POLLIN)
+        if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1) ?? 0) <= 0 { continue }
+        if batch.items[0].revents != 0 {
+            if (std.sys.Net.recv_upto(client, mut from_client, MAX_MESSAGE) ?? 0) == 0 { return }
+        }
+        if batch.items[1].revents != 0 {
+            if (std.sys.Net.recv_upto(shell, mut from_shell, MAX_MESSAGE) ?? 0) == 0 {
+                send_close(client, "the sandbox stopped answering")
+                return
+            }
+            if !show_frames(client, mut from_shell) { return }
+        }
+    }
+}
+
+/// Sends everything complete from the shell to the client. Returns false when it's over.
+fn show_frames(client: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while rx.len() >= 5 {
+        let bytes = rx.view_of()
+        let length = (bytes[1].to_u64() << 24) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 8) | bytes[4].to_u64()
+        if length > MAX_MESSAGE { return false }
+        if rx.len() < 5 + length { return true }
+        let kind = bytes[0]
+        let content = std.slice.to_vec(bytes[5..5 + length])
+        rx = tail_of(rx, 5 + length)
+        if kind == 0 {
+            if !send_all(client, http.ws_encode_frame(true, 2, content, .None)) { return false }
+        } else {
+            let reason = if content.len() == 4 {
+                let code = (content[0].to_u32() << 24) | (content[1].to_u32() << 16) | (content[2].to_u32() << 8) | content[3].to_u32()
+                "exit code ${code.to_i32()}"
+            } else { "the shell was killed" }
+            send_close(client, reason)
+            return false
+        }
+    }
+    true
+}
+
+fn tail_of(rx: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(rx.view_of()[from..])
+    left
+}
+
+/// Passes on everything complete from the client to the shell. Returns false if the client left or sent
+/// something that makes no sense.
+fn handle_messages(client: std.os.Fd, shell: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        match http.ws_decode_frame(rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => return true,
+            .Frame { frame, consumed } => {
+                rx = tail_of(rx, consumed)
+                if !frame.masked { return false }
+                match frame.opcode {
+                    // A message in several parts is still just more typing.
+                    0 | 2 => if !send_all(shell, terminal_frame(0, frame.payload)) { return false },
+                    1 => {
+                        let size = std.json.decode<TerminalSize>(std.text.from_utf8_lossy(frame.payload)) catch { _ => return false }
+                        let content = std.bytes.Bytes.new()
+                        content.push_u16_be(size.cols)
+                        content.push_u16_be(size.rows)
+                        if !send_all(shell, terminal_frame(1, content)) { return false }
+                    },
+                    9 => if !send_all(client, http.ws_encode_frame(true, 10, frame.payload, .None)) { return false },
+                    10 => {},
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+}

@@ -1,0 +1,781 @@
+/// What can be done with sandboxes. The API and the website both use this.
+namespace bloodbox
+
+pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30
+pub const MAX_TIMEOUT_MINUTES: u32 = 1440
+const DEFAULT_COMMAND_SECONDS: u32 = 60
+const MAX_COMMAND_SECONDS: u32 = 600
+const MAX_NAME_LEN: u64 = 40
+const MAX_CPUS: u32 = 8
+const MIN_MEMORY_MB: u32 = 128
+const MAX_MEMORY_MB: u32 = 16384
+/// How long the agent may take on top of the command's own time limit.
+const AGENT_GRACE_MS: u64 = 10_000
+
+/// Why something can't be done. `internal` ones are logged, and clients don't see their cause.
+@derive(Eq, Show)
+pub struct Problem { pub status: u16, pub code: str, pub message: str }
+
+/// Everything is optional. A snapshot already decides the image, size and internet access.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewSandbox {
+    pub name: str = "",
+    pub image: Option<str> = .None,
+    pub cpus: Option<u32> = .None,
+    pub memory_mb: Option<u32> = .None,
+    pub timeout_minutes: Option<u32> = .None,
+    pub internet: Option<bool> = .None,
+    pub snapshot: Option<str> = .None,
+    /// Turns internet access off, except for these hosts.
+    pub allow_hosts: Option<Vec<str>> = .None,
+    /// Added to requests, so programs can use an API without seeing its key.
+    pub secrets: Vec<Secret> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewSnapshot { pub name: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fork {
+    pub count: Option<u32> = .None,
+    /// The original's name if it's left out.
+    pub name: Option<str> = .None,
+    pub timeout_minutes: Option<u32> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewCommand {
+    pub command: str,
+    pub env: std.Map<str, str> = std.Map.new<str, str>(),
+    pub cwd: Option<str> = .None,
+    pub timeout_seconds: Option<u32> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewProgram {
+    pub command: str,
+    pub env: std.Map<str, str> = std.Map.new<str, str>(),
+    pub cwd: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CommandResult {
+    pub stdout: str,
+    pub stderr: str,
+    /// `null` if the command was killed.
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ProgramOutput {
+    pub id: u32,
+    pub command: str,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub output: str,
+    /// Where the output starts. Later than what was asked for if older output is gone.
+    pub offset: u64,
+    /// Ask for this offset next.
+    pub next_offset: u64,
+}
+
+@derive(std.Json)
+pub struct ServerInfo {
+    pub images: Vec<str>,
+    pub limits: Limits,
+    pub used: Usage,
+    pub can_save: bool,
+    pub can_filter: bool,
+}
+
+/// Sandboxes that something is happening to right now. Whoever takes one has to release it.
+pub shareable service Busy {
+    fn take(id: str) -> bool
+    fn release(id: str)
+    fn is_idle() -> bool
+}
+
+fn no_ids() -> std.sync.Shared<std.sync.Mutex<std.Set<str>>> { std.sync.Shared.new_mutex<std.Set<str>>(std.Set.new<str>()) }
+
+pub layer Busy.Memory: Busy {
+    let ids: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = no_ids()
+    fn take(id: str) -> bool { std.sync.Shared.with_mutex(ids, { mut all => all.insert(id.clone()) }) }
+    fn release(id: str) { std.sync.Shared.with_mutex(ids, { mut all => let _ = all.remove(id) }) }
+    fn is_idle() -> bool { std.sync.Shared.with_mutex(ids, { mut all => all.len() == 0 }) }
+}
+
+/// The settings that the rest of the server needs.
+pub shareable service Settings {
+    fn limits() -> Limits
+    /// The address of a shared port.
+    fn preview_link(token: str) -> str
+    /// Where the website is opened from other machines, or empty.
+    fn public_url() -> str
+    /// The host name that all shared ports are below.
+    fn preview_domain() -> str
+}
+
+/// `previews` looks like `http://preview.localhost:8080`.
+pub layer Settings.Fixed(limits: Limits, move previews: str, move public: str): Settings {
+    fn limits() -> Limits { limits }
+    fn preview_link(token: str) -> str { previews.replace("://", "://$token.") }
+    fn public_url() -> str { public.clone() }
+    fn preview_domain() -> str { ((previews.split("://").get_cloned(1) ?? "").split(":").get_cloned(0) ?? "") }
+}
+
+fn invalid(code: str, message: str) -> Problem { Problem { status: 400, code: code.clone(), message: message.clone() } }
+fn conflict(code: str, message: str) -> Problem { Problem { status: 409, code: code.clone(), message: message.clone() } }
+fn missing(message: str) -> Problem { Problem { status: 404, code: "not_found", message: message.clone() } }
+fn internal(cause: str) -> Problem { Problem { status: 500, code: "internal", message: cause.clone() } }
+fn backend(message: str) -> Problem { Problem { status: 502, code: "backend_failed", message: message.clone() } }
+fn not_supported(what: str) -> Problem { Problem { status: 501, code: "not_supported", message: "this server's backend can't $what" } }
+fn start_failed(id: str, reason: str) -> Problem { Problem { status: 502, code: "start_failed", message: "sandbox $id could not start: $reason" } }
+
+fn no_room(room: Room, limits: Limits) fails { Problem } {
+    match room {
+        .Free => {},
+        .TooMany => fail conflict("limit_reached", "this server allows ${limits.max_sandboxes} sandboxes, so delete one before creating another"),
+        .NoCpus => fail conflict("no_capacity", "the server doesn't have enough CPU left"),
+        .NoMemory => fail conflict("no_capacity", "the server doesn't have enough memory left"),
+        .TooManySaved => fail conflict("save_limit_reached", "this server keeps ${limits.max_saved} paused sandboxes and snapshots, so delete one first"),
+        .WrongState => fail internal("a sandbox was in an unexpected state"),
+    }
+}
+
+/// Something else is happening to this sandbox right now.
+fn busy_problem(found: Sandbox) -> Problem {
+    match found.state {
+        "starting" => conflict("still_starting", "sandbox ${found.id} is still starting, try again"),
+        "stopping" => conflict("still_stopping", "sandbox ${found.id} is already being stopped"),
+        "pausing" => conflict("still_pausing", "sandbox ${found.id} is being paused, try again"),
+        _ => conflict("busy", "sandbox ${found.id} is being copied or changed, try again"),
+    }
+}
+
+/// Why something can't be done with this sandbox now.
+fn state_problem(found: Sandbox) -> Problem {
+    let code = match found.state {
+        "running" => "already_running",
+        "paused" => "paused",
+        _ => "not_running",
+    }
+    conflict(code, "sandbox ${found.id} is ${found.state}")
+}
+
+/// Empty means no name. Otherwise 1 to 40 lowercase letters, digits or hyphens.
+fn check_name(name: str) fails { Problem } {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok || name.len() > MAX_NAME_LEN {
+            fail invalid("invalid_name", "name must be 1 to 40 lowercase letters, digits or hyphens")
+        }
+    }
+}
+
+fn check_timeout(minutes: u32) fails { Problem } {
+    if minutes < 1 || minutes > MAX_TIMEOUT_MINUTES {
+        fail invalid("invalid_timeout", "timeout_minutes must be from 1 to $MAX_TIMEOUT_MINUTES")
+    }
+}
+
+fn has_nul(text: str) -> bool { text.contains("\0") }
+
+fn check_command(command: str, cwd: Option<str>, env: std.Map<str, str>) fails { Problem } {
+    let bad = command.trim().is_empty() || has_nul(command) || has_nul(cwd.clone() ?? "")
+    for name in env.keys() {
+        if name.is_empty() || name.contains("=") || has_nul(name) || has_nul(env.get_cloned(name) ?? "") { bad = true }
+    }
+    if bad { fail invalid("invalid_command", "command, cwd or env is empty or has characters that aren't allowed") }
+}
+
+fn check_path(path: str) fails { Problem } {
+    if !path.starts_with("/") || has_nul(path) { fail invalid("invalid_path", "path must start with /") }
+}
+
+/// Whole seconds always have the same length, so these can be compared as text.
+fn timestamp(at: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: at.ns - at.ns % 1_000_000_000 })
+}
+
+fn now() -> str needs { std.sys.Clock } { timestamp(std.sys.Clock.wall()) }
+
+fn in_minutes(minutes: u32) -> str needs { std.sys.Clock } {
+    timestamp(std.time.Timestamp { ns: std.sys.Clock.wall().ns + minutes.to_i64() * 60_000_000_000 })
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail internal("random bytes failed with errno $code") }
+    std.enc.hex_str(bytes)
+}
+
+/// Reads a line of /proc/meminfo in MB. Returns `.None` on systems without it.
+fn memory_mb(field: str) -> Option<u32> needs { std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/meminfo") catch { _ => return .None }
+    for line in info.lines() {
+        if line.starts_with("$field:") {
+            let number = line[field.len() + 1..].trim().replace(" kB", "")
+            let kilobytes = std.num.parse_u64(number) catch { _ => return .None }
+            return .Some((kilobytes / 1024).to_u32())
+        }
+    }
+    .None
+}
+
+fn check_free_memory() needs { Settings, std.sys.Fs } fails { Problem } {
+    if memory_mb("MemAvailable") is .Some(free) && free < Settings.limits().min_free_memory_mb {
+        fail conflict("no_capacity", "the server doesn't have enough free memory left")
+    }
+}
+
+fn spec_of(sandbox: Sandbox, secrets: Vec<Secret>, snapshot: str) -> VmSpec {
+    VmSpec {
+        id: sandbox.id.clone(),
+        image: sandbox.image.clone(),
+        cpus: sandbox.cpus,
+        memory_mb: sandbox.memory_mb,
+        internet: sandbox.internet,
+        snapshot: snapshot.clone(),
+        allow_hosts: sandbox.allow_hosts.clone(),
+        secrets: secrets.clone(),
+    }
+}
+
+pub fn server_info() -> ServerInfo needs { Records, Vm, Settings } fails { Problem, RecordError, VmError } {
+    ServerInfo {
+        images: Vm.images()?,
+        limits: Settings.limits(),
+        used: Records.usage()?,
+        can_save: Vm.can_save(),
+        can_filter: Vm.can_filter(),
+    }
+}
+
+pub fn get_sandbox(id: str) -> Sandbox needs { Records } fails { Problem, RecordError } {
+    Records.find(id)? ?? fail missing("sandbox not found")
+}
+
+fn running_sandbox(id: str) -> Sandbox needs { Records } fails { Problem, RecordError } {
+    let found = get_sandbox(id)?
+    if found.state != "running" { fail state_problem(found) }
+    found
+}
+
+/// Takes an existing sandbox, or explains why that isn't possible.
+fn take(id: str) needs { Records, Busy } fails { Problem, RecordError } {
+    if !Busy.take(id) { fail busy_problem(get_sandbox(id)?) }
+}
+
+pub fn create_sandbox(new: NewSandbox) -> Sandbox
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, RecordError, VmError }
+{
+    check_name(new.name)?
+    let minutes = new.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES
+    check_timeout(minutes)?
+    let sandbox = Sandbox {
+        id: new_id()?,
+        name: new.name.clone(),
+        created_at: now(),
+        expires_at: in_minutes(minutes),
+        image: new.image.clone() ?? "default",
+        cpus: new.cpus ?? 1,
+        memory_mb: new.memory_mb ?? 512,
+        // Limited access never goes through a network device.
+        internet: new.internet ?? new.allow_hosts.is_none(),
+        allow_hosts: new.allow_hosts.clone() ?? [],
+        secrets: [SecretName { host: s.host.clone(), header: s.header.clone() } for s in new.secrets],
+    }
+    let snapshot = new.snapshot.clone() ?? ""
+    if new.snapshot.is_some() {
+        if !Vm.can_save() { fail not_supported("start from snapshots") }
+        if new.image.is_some() || new.cpus.is_some() || new.memory_mb.is_some() || new.internet.is_some() {
+            fail invalid("invalid_snapshot", "a snapshot already decides image, cpus, memory_mb and internet")
+        }
+        let found = get_snapshot(snapshot)?
+        sandbox.image = found.image.clone()
+        sandbox.cpus = found.cpus
+        sandbox.memory_mb = found.memory_mb
+        sandbox.internet = found.internet
+        if new.allow_hosts.is_none() { sandbox.allow_hosts = found.allow_hosts.clone() }
+    } else {
+        if sandbox.cpus < 1 || sandbox.cpus > MAX_CPUS { fail invalid("invalid_cpus", "cpus must be from 1 to $MAX_CPUS") }
+        if sandbox.memory_mb < MIN_MEMORY_MB || sandbox.memory_mb > MAX_MEMORY_MB {
+            fail invalid("invalid_memory", "memory_mb must be from $MIN_MEMORY_MB to $MAX_MEMORY_MB")
+        }
+        if !Vm.images()?.contains(sandbox.image) { fail invalid("invalid_image", "there is no image called \"${sandbox.image}\"") }
+    }
+    check_rules(sandbox.allow_hosts, new.secrets)?
+    let limited = !sandbox.allow_hosts.is_empty() || !new.secrets.is_empty()
+    if limited && !Vm.can_filter() { fail not_supported("limit hosts or add secrets") }
+    if sandbox.internet && !sandbox.allow_hosts.is_empty() { fail invalid("invalid_host", "allow_hosts only works when internet is off") }
+    check_free_memory()?
+
+    // Before the record exists, so clean-up never sees it as abandoned.
+    let _ = Busy.take(sandbox.id)
+    defer Busy.release(sandbox.id)
+    no_room(Records.insert([sandbox.clone()], new.secrets, Settings.limits())?, Settings.limits())?
+    try { Vm.start(spec_of(sandbox, new.secrets, snapshot))? } catch {
+        VmError { reason } => {
+            let _ = Records.change(sandbox.id, "starting", "failed", reason)?
+            fail start_failed(sandbox.id, reason)
+        }
+    }
+    finish_start(sandbox.id)?
+    get_sandbox(sandbox.id)?
+}
+
+/// If the record can't say that the VM runs, the VM must not stay behind.
+fn finish_start(id: str) needs { Records, Vm, std.sys.Stdio } fails { Problem, RecordError } {
+    let saved = try Records.change(id, "starting", "running", "")
+    if saved is .Ok(true) { return }
+    Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
+    match move saved {
+        .Err(e) => fail e,
+        .Ok(_) => fail internal("sandbox $id changed while starting"),
+    }
+}
+
+/// Stops a sandbox and removes its record. Succeeds if it's already gone.
+pub fn delete_sandbox(id: str) needs { Records, Vm, Busy } fails { Problem, RecordError } {
+    if !Busy.take(id) {
+        match Records.find(id)? {
+            .None => return,
+            .Some(found) => fail busy_problem(found),
+        }
+    }
+    defer Busy.release(id)
+    if !Records.begin_stop(id)? {
+        match Records.find(id)? {
+            .None => return,
+            .Some(found) => fail busy_problem(found),
+        }
+    }
+    try { Vm.stop(id)? } catch {
+        VmError { reason } => {
+            Records.record_stop_failure(id, reason)?
+            fail Problem { status: 502, code: "stop_failed", message: "sandbox $id could not be stopped, try again: $reason" }
+        }
+    }
+    Records.remove(id)?
+}
+
+/// Keeps a running sandbox for at least this many minutes from now. Never shortens its time.
+pub fn extend_sandbox(id: str, minutes: u32) -> Sandbox needs { Records, std.sys.Clock } fails { Problem, RecordError } {
+    check_timeout(minutes)?
+    if !Records.extend(id, in_minutes(minutes))? { fail state_problem(get_sandbox(id)?) }
+    get_sandbox(id)?
+}
+
+/// Saves a running sandbox with its memory and frees its CPUs and memory.
+pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } {
+    if !Vm.can_save() { fail not_supported("pause sandboxes") }
+    take(id)?
+    defer Busy.release(id)
+    let room = Records.begin_pause(id, Settings.limits())?
+    if room is .WrongState { fail state_problem(get_sandbox(id)?) }
+    no_room(room, Settings.limits())?
+    try { Vm.pause(id)? } catch {
+        VmError { reason } => {
+            // It may still be running, for example because the disk is full.
+            if Vm.list()?.contains(id) {
+                let _ = Records.change(id, "pausing", "running", "")?
+            } else {
+                let _ = Records.change(id, "pausing", "failed", "the sandbox stopped while it was being paused")?
+            }
+            fail backend("could not pause: $reason")
+        }
+    }
+    let _ = Records.finish_pause(id, "pausing", "")?
+    get_sandbox(id)?
+}
+
+/// Continues a paused sandbox where it stopped.
+pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, RecordError, VmError }
+{
+    if !Vm.can_save() { fail not_supported("resume sandboxes") }
+    let minutes = timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES
+    check_timeout(minutes)?
+    check_free_memory()?
+    take(id)?
+    defer Busy.release(id)
+    let room = Records.begin_resume(id, in_minutes(minutes), Settings.limits())?
+    if room is .WrongState { fail state_problem(get_sandbox(id)?) }
+    no_room(room, Settings.limits())?
+    let sandbox = get_sandbox(id)?
+    try { Vm.resume(spec_of(sandbox, Records.secrets(id)?, ""))? } catch {
+        VmError { reason } => {
+            // Usually it's still saved, and can be tried again.
+            if Vm.saved()?.contains(id) {
+                let _ = Records.finish_pause(id, "starting", reason)?
+            } else {
+                let _ = Records.change(id, "starting", "failed", reason)?
+            }
+            fail start_failed(id, reason)
+        },
+        RecordError { cause } => fail RecordError { cause },
+    }
+    finish_start(id)?
+    get_sandbox(id)?
+}
+
+fn save_copy(id: str, saved_as: str) needs { Vm } fails { Problem } {
+    Vm.snapshot(id, saved_as) catch { VmError { reason } => fail backend("could not save: $reason") }
+}
+
+fn forget_saved(id: str) needs { Vm, std.sys.Stdio } {
+    Vm.delete_saved(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not delete saved files $id: $reason") }
+}
+
+/// Saves a copy of a running sandbox. New sandboxes can start from it.
+pub fn snapshot_sandbox(id: str, new: NewSnapshot) -> Snapshot
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Problem, RecordError }
+{
+    if !Vm.can_save() { fail not_supported("save snapshots") }
+    check_name(new.name)?
+    // Saving takes a while, so don't start if there's no room. The insert checks again.
+    if Records.usage()?.saved >= Settings.limits().max_saved { no_room(.TooManySaved, Settings.limits())? }
+    take(id)?
+    defer Busy.release(id)
+    let found = running_sandbox(id)?
+    let snapshot = Snapshot {
+        id: new_id()?,
+        name: new.name.clone(),
+        created_at: now(),
+        image: found.image.clone(),
+        cpus: found.cpus,
+        memory_mb: found.memory_mb,
+        internet: found.internet,
+        allow_hosts: found.allow_hosts.clone(),
+    }
+    // Before the files exist, so clean-up never sees them as abandoned.
+    let _ = Busy.take(snapshot.id)
+    defer Busy.release(snapshot.id)
+    save_copy(id, snapshot.id)?
+    let added = try Records.insert_snapshot(snapshot, Settings.limits())
+    if added is .Ok(true) { return snapshot.clone() }
+    forget_saved(snapshot.id)
+    match move added {
+        .Err(e) => fail e,
+        .Ok(_) => { no_room(.TooManySaved, Settings.limits())?; snapshot.clone() },
+    }
+}
+
+pub fn get_snapshot(id: str) -> Snapshot needs { Records } fails { Problem, RecordError } {
+    Records.find_snapshot(id)? ?? fail missing("snapshot not found")
+}
+
+/// Succeeds if it's already gone. Sandboxes made from it aren't affected.
+pub fn delete_snapshot(id: str) needs { Records, Vm } fails { RecordError, VmError } {
+    if Records.find_snapshot(id)?.is_none() { return }
+    // The record goes last, so a failed delete can be tried again.
+    Vm.delete_saved(id)?
+    Records.remove_snapshot(id)?
+}
+
+/// Makes copies of a running sandbox, with its files, memory and running programs. Makes all or none.
+pub fn fork_sandbox(id: str, fork_: Fork) -> Vec<Sandbox>
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, RecordError }
+{
+    if !Vm.can_save() { fail not_supported("fork sandboxes") }
+    let count = fork_.count ?? 1
+    let most = Settings.limits().max_sandboxes
+    if count < 1 || count > most { fail invalid("invalid_count", "count must be from 1 to $most") }
+    check_name(fork_.name.clone() ?? "")?
+    let minutes = fork_.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES
+    check_timeout(minutes)?
+    check_free_memory()?
+    take(id)?
+    defer Busy.release(id)
+    let original = running_sandbox(id)?
+    let secrets = Records.secrets(id)?
+    let copies: Vec<Sandbox> = []
+    for _ in 0..count {
+        copies.push(Sandbox {
+            id: new_id()?,
+            name: fork_.name.clone() ?? original.name.clone(),
+            state: "starting",
+            created_at: now(),
+            expires_at: in_minutes(minutes),
+            ..original.clone()
+        })
+    }
+    let saved = new_id()?
+    let _ = Busy.take(saved)
+    defer Busy.release(saved)
+    for copy in copies { let _ = Busy.take(copy.id) }
+    let made = try fork_into(id, copies, secrets, saved)
+    forget_saved(saved)
+    if made.is_err() { for copy in copies { discard(copy.id) } }
+    for copy in copies { Busy.release(copy.id) }
+    match move made {
+        .Ok(_) => {},
+        .Err(problem) => fail problem,
+    }
+    [get_sandbox(copy.id)? for copy in copies]
+}
+
+/// Nobody can use a copy before all of them run, so nothing is lost if they have to be removed again.
+fn fork_into(id: str, copies: Vec<Sandbox>, secrets: Vec<Secret>, saved: str) needs { Records, Vm, Settings, std.sys.Stdio } fails { Problem } {
+    try {
+        no_room(Records.insert(copies, secrets, Settings.limits())?, Settings.limits())?
+        save_copy(id, saved)?
+        for copy in copies {
+            Vm.start(spec_of(copy, secrets, saved)) catch { VmError { reason } => fail start_failed(copy.id, reason) }
+        }
+        for copy in copies { finish_start(copy.id)? }
+    } catch {
+        RecordError { cause } => fail internal(cause),
+        Problem { status, code, message } => fail Problem { status, code, message },
+    }
+}
+
+/// Removes a copy that nobody has been told about. If stopping it fails, clean-up tries again.
+fn discard(id: str) needs { Records, Vm, std.sys.Stdio } {
+    try {
+        // One that didn't get to start is still `starting`, and can't be deleted like that.
+        let _ = Records.change(id, "starting", "failed", "the fork failed")?
+        let _ = Records.begin_stop(id)?
+        Vm.stop(id)?
+        Records.remove(id)?
+    } catch {
+        RecordError { cause } => std.sys.Stdio.eprintln("bloodbox: could not remove sandbox $id: $cause"),
+        VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not remove sandbox $id: $reason"),
+    }
+}
+
+/// Makes the records and the real VMs agree again, and deletes expired sandboxes. Runs when the server
+/// starts and then regularly.
+pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fails { RecordError, VmError } {
+    let alive = Vm.list()?
+    let saved = Vm.saved()?
+    for sandbox in Records.list()? {
+        if Busy.take(sandbox.id) {
+            defer Busy.release(sandbox.id)
+            correct_record(sandbox.id, alive, saved)?
+        }
+    }
+    for id in alive {
+        if Busy.take(id) {
+            defer Busy.release(id)
+            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
+            // delete what was saved.
+            let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
+            if state == "" || state == "starting" || state == "failed" {
+                // One stuck VM must not hold up the rest. The next run tries it again.
+                Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
+            }
+        }
+    }
+    for id in saved {
+        if Busy.take(id) {
+            defer Busy.release(id)
+            let needed = match Records.find(id)? {
+                .Some(found) => found.state != "running",
+                .None => Records.find_snapshot(id)?.is_some(),
+            }
+            if !needed { forget_saved(id) }
+        }
+    }
+    if Vm.can_save() {
+        for snapshot in Records.snapshots()? {
+            // It may be newer than the list.
+            if !saved.contains(snapshot.id) && !Vm.saved()?.contains(snapshot.id) {
+                std.sys.Stdio.eprintln("bloodbox: the files of snapshot ${snapshot.id} are gone")
+                Records.remove_snapshot(snapshot.id)?
+            }
+        }
+    }
+    Records.stop_expired(now())?
+    for sandbox in Records.list()? {
+        if sandbox.state == "stopping" {
+            try { delete_sandbox(sandbox.id)? } catch {
+                Problem { status, message, .. } => if status != 409 { std.sys.Stdio.eprintln("bloodbox: $message") },
+                RecordError { cause } => fail RecordError { cause },
+            }
+        }
+    }
+}
+
+/// Fixes a record that doesn't fit what really exists. Nothing else can change this sandbox now, but it may
+/// have changed since the lists were made, so anything suspicious is checked again.
+fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm } fails { RecordError, VmError } {
+    let .Some(found) = Records.find(id)? else { return }
+    let is_saved = saved.contains(id)
+    match found.state {
+        "running" => {
+            if !alive.contains(id) && !Vm.list()?.contains(id) {
+                let _ = Records.change(id, "running", "failed", "the sandbox stopped unexpectedly")?
+            }
+        },
+        "paused" => {
+            // Another backend may have saved it.
+            if Vm.can_save() && !is_saved && !Vm.saved()?.contains(id) {
+                let _ = Records.change(id, "paused", "failed", "what was saved is missing")?
+            }
+        },
+        "starting" | "pausing" | "failed" => {
+            // Only a crash leaves these behind. If everything was saved, nothing is lost.
+            if is_saved { let _ = Records.finish_pause(id, found.state, "")? }
+            else if found.state == "starting" { let _ = Records.change(id, "starting", "failed", "the server stopped while this was starting")? }
+            else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", "the server stopped while this was being paused")? }
+        },
+        _ => {},
+    }
+}
+
+fn ask(id: str, request: AgentRequest, body: [u8], extra_ms: u64) -> AgentAnswer needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let _ = running_sandbox(id)?
+    let answer = Vm.ask(id, request, body, extra_ms + AGENT_GRACE_MS)?
+    if answer.reply.kind == "error" {
+        match answer.reply.error_kind {
+            "not_found" => fail missing(answer.reply.message),
+            "invalid" => fail invalid("invalid_request", answer.reply.message),
+            _ => fail backend(answer.reply.message),
+        }
+    }
+    answer
+}
+
+fn expect(answer: AgentAnswer, kind: str) fails { Problem } {
+    if answer.reply.kind != kind { fail backend("the sandbox sent an unexpected answer") }
+}
+
+/// Tells programs about the proxy, if it's their only way out. The request's own values win.
+fn with_proxy(sandbox: Sandbox, env: std.Map<str, str>) -> std.Map<str, str> {
+    let all = env.clone()
+    if sandbox.internet || sandbox.allow_hosts.is_empty() { return all }
+    let proxy = "http://127.0.0.1:3128"
+    let local = "localhost,127.0.0.1,::1"
+    // Node.js ignores the others without the last one.
+    for (name, value) in [
+        ("HTTP_PROXY", proxy.clone()), ("HTTPS_PROXY", proxy.clone()), ("http_proxy", proxy.clone()), ("https_proxy", proxy),
+        ("NO_PROXY", local.clone()), ("no_proxy", local), ("NODE_USE_ENV_PROXY", "1"),
+    ] {
+        if !all.contains(name) { all.insert(name.clone(), value.clone()) }
+    }
+    all
+}
+
+pub fn run_command(id: str, new: NewCommand) -> CommandResult needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let seconds = new.timeout_seconds ?? DEFAULT_COMMAND_SECONDS
+    if seconds < 1 || seconds > MAX_COMMAND_SECONDS { fail invalid("invalid_timeout", "timeout_seconds must be from 1 to $MAX_COMMAND_SECONDS") }
+    check_command(new.command, new.cwd, new.env)?
+    let env = with_proxy(running_sandbox(id)?, new.env)
+    let request = AgentRequest { kind: "exec", command: new.command.clone(), env, cwd: new.cwd.clone(), timeout_seconds: seconds }
+    let answer = ask(id, request, [], seconds.to_u64() * 1000)?
+    expect(answer, "exec")?
+    let cut = answer.reply.stdout_bytes
+    if cut > answer.body.len() { fail backend("the sandbox sent an unexpected answer") }
+    CommandResult {
+        stdout: std.text.from_utf8_lossy(answer.body.view_of()[..cut]),
+        stderr: std.text.from_utf8_lossy(answer.body.view_of()[cut..]),
+        exit_code: answer.reply.exit_code,
+        timed_out: answer.reply.timed_out,
+        truncated: answer.reply.truncated,
+    }
+}
+
+pub fn read_file(id: str, path: str) -> Vec<u8> needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    check_path(path)?
+    let answer = ask(id, AgentRequest { kind: "read_file", path: path.clone() }, [], 0)?
+    expect(answer, "file")?
+    answer.body
+}
+
+pub fn write_file(id: str, path: str, body: [u8]) needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    check_path(path)?
+    expect(ask(id, AgentRequest { kind: "write_file", path: path.clone() }, body, 0)?, "written")?
+}
+
+pub fn list_files(id: str, path: str) -> Vec<FileEntry> needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    check_path(path)?
+    let answer = ask(id, AgentRequest { kind: "list_files", path: path.clone() }, [], 0)?
+    expect(answer, "files")?
+    answer.reply.entries
+}
+
+fn program_of(answer: AgentAnswer) -> Program fails { Problem } {
+    expect(answer, "process")?
+    Program { id: answer.reply.id, command: answer.reply.command.clone(), running: answer.reply.running, exit_code: answer.reply.exit_code }
+}
+
+/// Starts a program that keeps running in the background.
+pub fn start_program(id: str, new: NewProgram) -> Program needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    check_command(new.command, new.cwd, new.env)?
+    let env = with_proxy(running_sandbox(id)?, new.env)
+    program_of(ask(id, AgentRequest { kind: "start_process", command: new.command.clone(), env, cwd: new.cwd.clone() }, [], 0)?)?
+}
+
+pub fn list_programs(id: str) -> Vec<Program> needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let answer = ask(id, AgentRequest { kind: "list_processes" }, [], 0)?
+    expect(answer, "processes")?
+    answer.reply.all
+}
+
+/// Kills a program and everything it started.
+pub fn stop_program(id: str, program: u32) -> Program needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    program_of(ask(id, AgentRequest { kind: "stop_process", id: program }, [], 0)?)?
+}
+
+/// Reads a program's output from `offset` on. If there is none yet, waits for it.
+pub fn read_program(id: str, program: u32, offset: u64, wait_seconds: u32) -> ProgramOutput needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    if wait_seconds > 30 { fail invalid("invalid_timeout", "wait_seconds must be at most 30") }
+    let request = AgentRequest { kind: "read_process", id: program, offset, wait_ms: wait_seconds * 1000 }
+    let answer = ask(id, request, [], wait_seconds.to_u64() * 1000)?
+    expect(answer, "process_output")?
+    let found = answer.reply.process.clone()
+    // The rest of a character that was cut in half comes with the next answer.
+    let whole = if found.running { whole_characters(answer.body) } else { answer.body.len() }
+    ProgramOutput {
+        id: found.id,
+        command: found.command,
+        running: found.running,
+        exit_code: found.exit_code,
+        output: std.text.from_utf8_lossy(answer.body.view_of()[..whole]),
+        offset: answer.reply.offset,
+        next_offset: answer.reply.offset + whole,
+    }
+}
+
+/// How much of this is complete UTF-8, or not UTF-8 at all.
+fn whole_characters(bytes: Vec<u8>) -> u64 {
+    // A character has at most four bytes, so only the last three can be the start of a longer one.
+    let from: u64 = if bytes.len() > 3 { bytes.len() - 3 } else { 0 }
+    let at = bytes.len()
+    while at > from {
+        at -= 1
+        let b = bytes[at]
+        if b >= 0x80 && b < 0xc0 { continue }
+        let length: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+        return if at + length > bytes.len() { at } else { bytes.len() }
+    }
+    bytes.len()
+}
+
+/// Makes a secret link to a port. Sharing a port again gives the same link.
+pub fn share_port(id: str, port: u16) -> SharedPort needs { Records, std.sys.Random } fails { Problem, RecordError } {
+    if port == 0 { fail invalid("invalid_port", "port must be from 1 to 65535") }
+    let found = get_sandbox(id)?
+    if port == 3128 && (!found.allow_hosts.is_empty() || !found.secrets.is_empty()) {
+        fail invalid("invalid_port", "this port is the sandbox's own proxy, which can add secrets")
+    }
+    if found.state != "running" && found.state != "paused" { fail state_problem(found) }
+    Records.share_port(SharedPort { token: new_id()?, sandbox_id: id.clone(), port })? ?? fail missing("sandbox not found")
+}
+
+pub fn list_ports(id: str) -> Vec<SharedPort> needs { Records } fails { Problem, RecordError } {
+    let _ = get_sandbox(id)?
+    Records.ports(id)?
+}

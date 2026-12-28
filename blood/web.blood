@@ -1,0 +1,452 @@
+/// The website: a public landing page and a control panel for the admin.
+///
+/// Pages are made on the server, and are the same as those of the Rust version. Only the terminal needs
+/// JavaScript.
+namespace bloodbox
+
+const COOKIE: str = "bloodbox_session"
+const SESSION_SECONDS: u64 = 43_200
+const MAX_SESSIONS: u64 = 100
+/// Browsers send most special characters as three, so this is larger than the limit for JSON.
+const MAX_FORM_BYTES: u64 = 1_048_576
+const REPOSITORY: str = "https://github.com/tonychang04/bloodbox"
+/// Pages load nothing but their own stylesheet and can't be framed.
+const POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+/// Only the terminal page runs scripts. xterm.js sets styles from its script.
+const TERMINAL_POLICY: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// Signed-in browsers. Restarting the server signs everyone out.
+pub shareable service Sessions {
+    fn start(token: str)
+    fn contains(token: str) -> bool
+    fn end(token: str)
+}
+
+fn no_sessions() -> std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> { std.sync.Shared.new_mutex<std.Map<str, u64>>(std.Map.new<str, u64>()) }
+
+pub layer Sessions.Memory: Sessions needs { std.sys.Clock } {
+    let expiries: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = no_sessions()
+
+    fn start(token: str) {
+        let now = std.sys.Clock.now() / 1_000_000_000
+        std.sync.Shared.with_mutex(expiries, { mut all =>
+            // The oldest ones come first.
+            for old in all.keys() {
+                if (all.get_cloned(old) ?? 0) <= now || all.len() >= MAX_SESSIONS { let _ = all.shift_remove(old) }
+            }
+            all.insert(token.clone(), now + SESSION_SECONDS)
+        })
+    }
+    fn contains(token: str) -> bool {
+        let now = std.sys.Clock.now() / 1_000_000_000
+        std.sync.Shared.with_mutex(expiries, { mut all => (all.get_cloned(token) ?? 0) > now })
+    }
+    fn end(token: str) { std.sync.Shared.with_mutex(expiries, { mut all => let _ = all.shift_remove(token) }) }
+}
+
+/// Everything that comes from outside has to go through this before it's put into a page.
+pub fn esc(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn page(title: str, signed_in: bool, body: str) -> str {
+    let nav = if signed_in {
+        "<a href=\"/app\">Sandboxes</a><form method=\"post\" action=\"/logout\"><button class=\"link\">Sign out</button></form>"
+    } else { "<a href=\"/app\">Control panel</a>" }
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${esc(title)}</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body><header class=\"top\"><a class=\"logo\" href=\"/\">bloodbox</a><nav><a href=\"$REPOSITORY\">GitHub</a>$nav</nav></header><main>$body</main></body></html>"
+}
+
+fn html(status: u16, move content: str) -> http.Response { http.Response.text(status, move content).with_content_type("text/html; charset=utf-8") }
+
+fn error_page(status: u16, message: str) -> http.Response {
+    html(status, page("Error · bloodbox", false, "<h1>That didn't work</h1><p class=\"notice\" role=\"alert\">${esc(message)}</p><p><a href=\"/app\">Back to your sandboxes</a></p>"))
+}
+
+fn redirect(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to) }
+
+fn asset(kind: str, content: str) -> http.Response {
+    http.Response.text(200, content.clone()).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "public, max-age=300")
+}
+
+fn feature(title: str, text: str) -> str { "<div><h2>$title</h2><p>$text</p></div>" }
+
+fn landing() -> str {
+    let example = r#"curl -X POST https://your-server/v1/sandboxes \
+  -H "Authorization: Bearer $BLOODBOX_API_KEY" -d '{"name":"demo"}'
+
+curl -X POST https://your-server/v1/sandboxes/$ID/exec \
+  -H "Authorization: Bearer $BLOODBOX_API_KEY" \
+  -d '{"command":"python3 -c \"print(6 * 7)\""}'"#
+    let features: Vec<str> = [
+        feature("Its own kernel", "On a server with KVM, every sandbox is a Firecracker microVM, not a container on a shared kernel."),
+        feature("A closed network", "Sandboxes never reach your server, each other or your private network. You can limit them to a few websites, too."),
+        feature("See it running", "Open a terminal in your browser, or share a web server from a sandbox with a link."),
+        feature("Pause, save and fork", "On a server with KVM, save a sandbox with its running programs, continue it later, or start copies."),
+        feature("More from one server", "Idle sandboxes use little memory, so bloodbox can promise more than the server has."),
+    ]
+    let body = "<section class=\"hero\"><h1>Run code you don't trust on a server you own</h1><p class=\"lead\">bloodbox gives each AI agent its own Linux microVM. Start one, run commands in it, then throw it away.</p><p class=\"actions\"><a class=\"button\" href=\"$REPOSITORY\">Get it on GitHub</a><a href=\"/app\">Open the control panel</a></p></section><pre class=\"example\"><code>${esc(example)}</code></pre><section class=\"features\">${std.text.join(features, "")}</section><p class=\"small\">bloodbox is an experiment. Don't use it for anything that matters yet.</p>"
+    page("bloodbox: self-hosted sandboxes for AI agents", false, body)
+}
+
+fn login_form(problem: str) -> str {
+    let notice = if problem.is_empty() { "" } else { "<p class=\"notice\" role=\"alert\">${esc(problem)}</p>" }
+    page("Sign in · bloodbox", false, "<section class=\"narrow\"><h1>Sign in</h1>$notice<form class=\"stack\" method=\"post\" action=\"/login\"><label for=\"key\">API key</label><input id=\"key\" type=\"password\" name=\"key\" required autofocus autocomplete=\"current-password\"><p class=\"small\">The value of <code>BLOODBOX_API_KEY</code> on your server.</p><button>Sign in</button></form></section>")
+}
+
+fn badge(state: str) -> str { "<span class=\"badge $state\">$state</span>" }
+
+fn name_or_id(name: str, id: str) -> str { if name.is_empty() { if id.len() > 8 { id[..8].clone() } else { id.clone() } } else { name.clone() } }
+
+/// `2026-12-28T09:30:00Z` as `2026-12-28 09:30 UTC`.
+fn show_time(at: str) -> str {
+    if at.is_empty() { return "never" }
+    let short = if at.len() >= 16 { at[..16].clone() } else { at.clone() }
+    "<time datetime=\"$at\">${short.replace("T", " ")} UTC</time>"
+}
+
+fn size_text(cpus: u32, memory_mb: u32) -> str { "$cpus CPU, $memory_mb MB" }
+
+fn meter(label: str, used: u32, limit: u32, unit: str) -> str {
+    "<div><span>$label</span><strong>$used of $limit$unit</strong><progress max=\"$limit\" value=\"$used\" aria-label=\"$label\"></progress></div>"
+}
+
+fn usage_section(info: ServerInfo) -> str {
+    let (used, limits) = (info.used, info.limits)
+    let saved = if info.can_save { meter("Paused and saved", used.saved, limits.max_saved, "") } else { "" }
+    "<section class=\"usage\" aria-label=\"Server use\">${meter("Sandboxes", used.sandboxes, limits.max_sandboxes, "")}${meter("CPUs promised", used.cpus, limits.cpus, "")}${meter("Memory promised", used.memory_mb, limits.memory_mb, " MB")}$saved</section>"
+}
+
+fn sandbox_table(all: Vec<Sandbox>) -> str {
+    if all.is_empty() { return "<p class=\"empty\">No sandboxes yet. Create the first one below.</p>" }
+    let rows = ""
+    for found in all {
+        rows.push("<tr><td><a href=\"/app/sandboxes/${found.id}\">${esc(name_or_id(found.name, found.id))}</a></td><td>${badge(found.state)}</td><td>${size_text(found.cpus, found.memory_mb)}</td><td>${esc(found.image)}</td><td>${show_time(found.expires_at)}</td></tr>")
+    }
+    "<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th>Size</th><th>Image</th><th>Expires</th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+fn snapshot_table(all: Vec<Snapshot>) -> str {
+    if all.is_empty() { return "" }
+    let rows = ""
+    for found in all {
+        let name = esc(name_or_id(found.name, found.id))
+        let path = "/app/snapshots/${found.id}"
+        rows.push("<tr><td>$name</td><td>${size_text(found.cpus, found.memory_mb)}</td><td>${esc(found.image)}</td><td>${show_time(found.created_at)}</td><td class=\"buttons\"><form method=\"post\" action=\"$path/start\"><button class=\"quiet\" aria-label=\"Start a sandbox from $name\">Start</button></form><form method=\"post\" action=\"$path/delete\"><button class=\"danger\" aria-label=\"Delete snapshot $name\">Delete</button></form></td></tr>")
+    }
+    "<h2>Snapshots</h2><div class=\"scroll\"><table><thead><tr><th>Name</th><th>Size</th><th>Image</th><th>Saved</th><th></th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+fn overview() -> str needs { Records, Vm, Settings } fails { Problem, RecordError, VmError } {
+    let info = server_info()?
+    let images = ""
+    for image in info.images { images.push("<option${if image == "default" { " selected" } else { "" }}>${esc(image)}</option>") }
+    let some = if info.can_filter { "<option value=\"some\">Only the hosts below</option>" } else { "" }
+    let hosts = if info.can_filter { "<label>Hosts, one per line<textarea name=\"allow_hosts\" rows=\"2\" placeholder=\"*.pypi.org\" spellcheck=\"false\"></textarea></label>" } else { "" }
+    let form = "<section class=\"card\"><h2>New sandbox</h2><form class=\"grid\" method=\"post\" action=\"/app\"><label>Name (optional)<input name=\"name\" maxlength=\"40\" pattern=\"[a-z0-9\\-]*\" placeholder=\"my-agent\" title=\"Lowercase letters, digits and hyphens\"></label><label>Image<select name=\"image\">$images</select></label><label>CPUs<input type=\"number\" name=\"cpus\" value=\"1\" min=\"1\" max=\"8\" required></label><label>Memory in MB<input type=\"number\" name=\"memory_mb\" value=\"512\" min=\"128\" max=\"16384\" required></label><label>Minutes until it's deleted<input type=\"number\" name=\"timeout_minutes\" value=\"$DEFAULT_TIMEOUT_MINUTES\" min=\"1\" max=\"$MAX_TIMEOUT_MINUTES\" required></label><label>Internet access<select name=\"internet\"><option value=\"on\">Everything</option>$some<option value=\"off\">None</option></select></label>$hosts<button>Create sandbox</button></form></section>"
+    page("Sandboxes · bloodbox", true, "<h1>Sandboxes</h1>${usage_section(info)}${sandbox_table(Records.list()?)}${snapshot_table(Records.snapshots()?)}$form")
+}
+
+fn program_state(program: Program) -> str {
+    if program.running { return "<span class=\"badge running\">running</span>" }
+    match program.exit_code {
+        .Some(code) => "<span class=\"badge\">ended with exit code $code</span>",
+        .None => "<span class=\"badge\">killed</span>",
+    }
+}
+
+fn program_card(path: str, all: Vec<Program>) -> str {
+    let items = ""
+    for program in all { items.push("<li><a href=\"$path/processes/${program.id}\"><code>${esc(program.command)}</code></a> ${program_state(program)}</li>") }
+    let list = if all.is_empty() { "" } else { "<ul class=\"plain\">$items</ul>" }
+    "<section class=\"card\"><h2>Background programs</h2>$list<form class=\"row\" method=\"post\" action=\"$path/processes\"><label for=\"program\">Start one</label><input id=\"program\" name=\"command\" required placeholder=\"python3 -m http.server 8000\"><button class=\"quiet\">Start</button></form></section>"
+}
+
+fn port_card(path: str, all: Vec<SharedPort>) -> str needs { Settings } {
+    let items = ""
+    for shared in all {
+        let url = esc(Settings.preview_link(shared.token))
+        items.push("<li class=\"row\">Port ${shared.port}: <a href=\"$url\" target=\"_blank\" rel=\"noopener noreferrer\">$url</a><form method=\"post\" action=\"$path/ports/${shared.port}/delete\"><button class=\"quiet\" aria-label=\"Remove the link to port ${shared.port}\">Remove</button></form></li>")
+    }
+    let list = if all.is_empty() { "" } else { "<ul class=\"plain\">$items</ul>" }
+    "<section class=\"card\"><h2>Share a web server</h2><p class=\"small\">Anyone with the link can open it, until you remove it.</p>$list<form class=\"row\" method=\"post\" action=\"$path/ports\"><label for=\"port\">Port</label><input id=\"port\" type=\"number\" name=\"port\" min=\"1\" max=\"65535\" required placeholder=\"8000\"><button class=\"quiet\">Make a link</button></form></section>"
+}
+
+/// Pausing, saving and forking a running sandbox.
+fn save_card(path: str) -> str {
+    "<section class=\"card\"><h2>Pause, save or copy</h2><form class=\"row\" method=\"post\" action=\"$path/pause\"><button class=\"quiet\">Pause</button><span class=\"small\">Frees its CPUs and memory. Its programs continue when you resume it.</span></form><form class=\"row\" method=\"post\" action=\"$path/snapshot\"><label for=\"snapshot-name\">Snapshot name</label><input id=\"snapshot-name\" name=\"name\" maxlength=\"40\" pattern=\"[a-z0-9\\-]*\" placeholder=\"ready-to-work\" title=\"Lowercase letters, digits and hyphens\"><button class=\"quiet\">Save snapshot</button></form><form class=\"row\" method=\"post\" action=\"$path/fork\"><label for=\"count\">Copies</label><input id=\"count\" type=\"number\" name=\"count\" value=\"1\" min=\"1\" required><button class=\"quiet\">Fork</button></form></section>"
+}
+
+fn minutes_input() -> str { "<input id=\"minutes\" type=\"number\" name=\"timeout_minutes\" value=\"$DEFAULT_TIMEOUT_MINUTES\" min=\"1\" max=\"$MAX_TIMEOUT_MINUTES\" required>" }
+
+fn result_card(result: CommandResult) -> str {
+    let ended = if result.timed_out { "Stopped: it took too long." } else {
+        match result.exit_code { .Some(code) => "Exit code $code", .None => "The command was killed." }
+    }
+    let cut = if result.truncated { " Some output was cut off." } else { "" }
+    let stdout = if result.stdout.is_empty() { "" } else { "<pre>${esc(result.stdout)}</pre>" }
+    let stderr = if result.stderr.is_empty() { "" } else { "<h3>Errors</h3><pre>${esc(result.stderr)}</pre>" }
+    let nothing = if result.stdout.is_empty() && result.stderr.is_empty() { "<p class=\"small\">No output.</p>" } else { "" }
+    "<section class=\"card\"><h2>Result</h2><div class=\"output\" role=\"status\"><p>$ended$cut</p>$stdout$stderr$nothing</div></section>"
+}
+
+fn running_cards(found: Sandbox, path: str, command: str) -> str needs { Records, Vm, Settings } fails { RecordError } {
+    // The page should still open if the sandbox doesn't answer, so that it can be deleted.
+    let programs = list_programs(found.id) ?? []
+    let run = "<section class=\"card\"><h2>Run a command</h2><form class=\"stack\" method=\"post\" action=\"$path\"><label for=\"command\">Command</label><textarea id=\"command\" name=\"command\" rows=\"3\" required spellcheck=\"false\">${esc(command)}</textarea><button>Run</button></form><p><a href=\"$path/terminal\">Open a terminal</a></p></section>"
+    let file = "<section class=\"card\"><h2>Download a file</h2><form class=\"row\" method=\"get\" action=\"$path/file\"><label for=\"path\">Path</label><input id=\"path\" name=\"path\" required pattern=\"/.*\" placeholder=\"/work/result.txt\" title=\"Starts with /\"><button class=\"quiet\">Download</button></form></section>"
+    let extend = "<section class=\"card\"><h2>Keep it at least</h2><form class=\"row\" method=\"post\" action=\"$path/extend\"><label for=\"minutes\">Minutes from now</label>${minutes_input()}<button class=\"quiet\">Extend</button></form></section>"
+    "$run${program_card(path, programs)}${port_card(path, Records.ports(found.id)?)}$file$extend${if Vm.can_save() { save_card(path) } else { "" }}"
+}
+
+/// The result is shown even if the sandbox expired while the command finished.
+fn sandbox_page(found: Sandbox, command: str, result: str) -> str needs { Records, Vm, Settings } fails { RecordError } {
+    let path = "/app/sandboxes/${found.id}"
+    let name = name_or_id(found.name, found.id)
+    let reason = if found.reason.is_empty() { "" } else { "<p class=\"notice\">${esc(found.reason)}</p>" }
+    let internet = if found.internet { "Everything" } else if found.allow_hosts.is_empty() { "None" } else { "Only ${esc(std.text.join(found.allow_hosts, ", "))}" }
+    let secrets = ""
+    for secret in found.secrets { secrets.push("${esc(secret.host)} (${esc(secret.header)}) ") }
+    if !found.secrets.is_empty() { secrets = "<dt>Secrets for</dt><dd>$secrets</dd>" }
+    let facts = "<dl><dt>ID</dt><dd><code>${found.id}</code></dd><dt>Size</dt><dd>${size_text(found.cpus, found.memory_mb)}</dd><dt>Image</dt><dd>${esc(found.image)}</dd><dt>Internet</dt><dd>$internet</dd>$secrets<dt>Created</dt><dd>${show_time(found.created_at)}</dd><dt>Expires</dt><dd>${show_time(found.expires_at)}</dd></dl>"
+    let cards = match found.state {
+        "running" => running_cards(found, path, command)?,
+        "paused" => "<section class=\"card\"><h2>Paused</h2><p>Everything is saved, and its programs continue when you resume it.</p><form class=\"row\" method=\"post\" action=\"$path/resume\"><label for=\"minutes\">Minutes until it's deleted</label>${minutes_input()}<button>Resume</button></form></section>",
+        _ => "",
+    }
+    page("$name · bloodbox", true, "<p><a href=\"/app\">← All sandboxes</a></p><div class=\"title\"><h1>${esc(name)}</h1>${badge(found.state)}</div>$reason$facts$result$cards<form method=\"post\" action=\"$path/delete\"><button class=\"danger\">Delete sandbox</button><p class=\"small\">This deletes its files too, and can't be undone.</p></form>")
+}
+
+fn terminal_page(found: Sandbox) -> str {
+    let name = name_or_id(found.name, found.id)
+    page("Terminal of $name · bloodbox", true, "<p><a href=\"/app/sandboxes/${found.id}\">← ${esc(name)}</a></p><div id=\"terminal\"></div><noscript><p class=\"notice\">The terminal needs JavaScript.</p></noscript><link rel=\"stylesheet\" href=\"/xterm.css\"><script src=\"/xterm.js\"></script><script src=\"/addon-fit.js\"></script><script src=\"/terminal.js\"></script>")
+}
+
+/// The newest output matters most, so this reads on until there is no more. A program could print faster than
+/// this reads, so it stops at some point.
+fn program_page(id: str, program: u32) -> str needs { Records, Vm } fails { Problem, RecordError, VmError } {
+    let found = get_sandbox(id)?
+    let shown = read_program(id, program, 0, 0)?
+    let state = shown.running
+    let code = shown.exit_code
+    for _ in 0..16 {
+        let more = read_program(id, program, shown.next_offset, 0)?
+        state = more.running
+        code = more.exit_code
+        if more.output.is_empty() { break }
+        shown = more
+    }
+    let output = if shown.output.is_empty() { "<p class=\"small\">No output yet.</p>" } else { "<pre>${esc(shown.output)}</pre>" }
+    let stop = if state { "<form method=\"post\" action=\"/app/sandboxes/$id/processes/$program/stop\"><button class=\"danger\">Stop</button></form>" } else { "" }
+    let described = Program { id: program, command: "", running: state, exit_code: code }
+    page("Background program · bloodbox", true, "<p><a href=\"/app/sandboxes/$id\">← ${esc(name_or_id(found.name, found.id))}</a></p><h1><code>${esc(shown.command)}</code></h1><p>${program_state(described)}</p><div class=\"output\">$output</div><p class=\"row\"><a class=\"button quiet\" href=\"\">Show new output</a></p>$stop")
+}
+
+struct Form { fields: Vec<(str, str)> }
+
+fn parse_form(body: [u8]) -> Form fails { Problem } {
+    if body.len() > MAX_FORM_BYTES { fail Problem { status: 413, code: "invalid_form", message: "the form is too large" } }
+    let text = std.bytes.to_str(body) catch { _ => fail invalid("invalid_form", "the form isn't text") }
+    Form { fields: http.parse_query_pairs(text.replace("+", " ")) catch { _ => fail invalid("invalid_form", "the form isn't valid") } }
+}
+
+fn Form.text(form: Form, name: str) -> str fails { Problem } {
+    for (key, value) in form.fields { if key == name { return value.clone() } }
+    fail invalid("invalid_form", "the form has no $name")
+}
+
+fn Form.number(form: Form, name: str) -> u32 fails { Problem } {
+    let number = std.num.parse_u64(form.text(name)?) catch { _ => fail invalid("invalid_form", "$name must be a whole number") }
+    std.num.min(number, std.u32.MAX.to_u64()).to_u32()
+}
+
+fn create_from(form: Form) -> str
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Problem, RecordError, VmError }
+{
+    let internet = form.text("internet")?
+    let hosts: Vec<str> = []
+    for line in (form.text("allow_hosts") ?? "").replace("\r", "\n").replace(" ", "\n").split("\n") { if !line.is_empty() { hosts.push(line.clone()) } }
+    let made = create_sandbox(NewSandbox {
+        name: form.text("name")?,
+        image: .Some(form.text("image")?),
+        cpus: .Some(form.number("cpus")?),
+        memory_mb: .Some(form.number("memory_mb")?),
+        timeout_minutes: .Some(form.number("timeout_minutes")?),
+        internet: .Some(internet == "on"),
+        allow_hosts: if internet == "some" { .Some(hosts) } else { .None },
+    })?
+    "/app/sandboxes/${made.id}"
+}
+
+/// Only safe characters can go into the header.
+fn safe_name(path: str) -> str {
+    let parts = path.split("/")
+    let bytes = std.bytes.of_str(parts[parts.len() - 1])
+    for b in mut bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !plain { b = '_' }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The pages below `/app`, for someone who is signed in.
+fn route_panel(req: http.Request, is_get: bool, path: Vec<str>) -> http.Response
+    needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Problem, RecordError, VmError }
+{
+    let body = req.body_bytes()
+    let count = path.len()
+    if count == 1 { return if is_get { html(200, overview()?) } else { redirect(create_from(parse_form(body)?)?) } }
+    if count == 4 && path[1] == "snapshots" && !is_get {
+        if path[3] == "start" { return redirect("/app/sandboxes/${create_sandbox(NewSandbox { snapshot: .Some(path[2].clone()) })?.id}") }
+        if path[3] == "delete" { delete_snapshot(path[2])?; return redirect("/app") }
+    }
+    if count < 3 || path[1] != "sandboxes" { fail missing("page not found") }
+    let id = path[2].clone()
+    let own = "/app/sandboxes/$id"
+    if count == 3 {
+        if is_get { return html(200, sandbox_page(get_sandbox(id)?, "", "")?) }
+        // Browsers send line breaks as CR LF, which a shell doesn't understand.
+        let command = parse_form(body)?.text("command")?.replace("\r\n", "\n")
+        let result = run_command(id, NewCommand { command: command.clone() })?
+        return html(200, sandbox_page(get_sandbox(id)?, command, result_card(result))?)
+    }
+    let action = path[3].clone()
+    if count == 4 && is_get {
+        if action == "terminal" { return html(200, terminal_page(get_sandbox(id)?)).with_header("Content-Security-Policy", TERMINAL_POLICY) }
+        if action == "file" {
+            let file = path_query(req)?
+            return file_response(read_file(id, file)?).with_header("Content-Disposition", "attachment; filename=\"${safe_name(file)}\"")
+        }
+    }
+    if count == 4 && !is_get {
+        match action {
+            "extend" => { let _ = extend_sandbox(id, parse_form(body)?.number("timeout_minutes")?)?; return redirect(own) },
+            "pause" => { let _ = pause_sandbox(id)?; return redirect(own) },
+            "resume" => { let _ = resume_sandbox(id, .Some(parse_form(body)?.number("timeout_minutes")?))?; return redirect(own) },
+            "fork" => { let _ = fork_sandbox(id, Fork { count: .Some(parse_form(body)?.number("count")?) })?; return redirect("/app") },
+            "snapshot" => { let _ = snapshot_sandbox(id, NewSnapshot { name: parse_form(body)?.text("name")? })?; return redirect("/app") },
+            "delete" => { delete_sandbox(id)?; return redirect("/app") },
+            "processes" => {
+                let started = start_program(id, NewProgram { command: parse_form(body)?.text("command")? })?
+                return redirect("$own/processes/${started.id}")
+            },
+            "ports" => {
+                let port = parse_form(body)?.number("port")?
+                if port > 65535 { fail invalid("invalid_port", "port must be from 1 to 65535") }
+                let _ = share_port(id, port.to_u16())?
+                return redirect(own)
+            },
+            _ => {},
+        }
+    }
+    if count == 5 && action == "processes" && is_get { return html(200, program_page(id, number_in_path(path[4], std.u32.MAX.to_u64())?.to_u32())?) }
+    if count == 6 && !is_get {
+        if action == "processes" && path[5] == "stop" {
+            let program = number_in_path(path[4], std.u32.MAX.to_u64())?.to_u32()
+            let _ = stop_program(id, program)?
+            return redirect("$own/processes/$program")
+        }
+        if action == "ports" && path[5] == "delete" {
+            Records.unshare_port(id, number_in_path(path[4], 65535)?.to_u16())?
+            return redirect(own)
+        }
+    }
+    fail missing("page not found")
+}
+
+/// Any port is fine, because an SSH tunnel can use another one.
+fn is_this_machine_name(host: str) -> bool {
+    let name = std.text.ascii_lower_str(if host.starts_with("[") { "${host.split("]").get_cloned(0) ?? ""}]" } else { host.split(":").get_cloned(0) ?? "" })
+    name == "127.0.0.1" || name == "[::1]" || name == "localhost"
+}
+
+fn is_public_host(host: str) -> bool needs { Settings } {
+    let url = Settings.public_url()
+    !url.is_empty() && std.text.ascii_lower_str(host) == (url.split("://").get_cloned(1) ?? "")
+}
+
+/// Browsers send `Origin` with every form and WebSocket, and scripts can't change it.
+fn is_same_site(origin: str, host: str) -> bool {
+    std.text.ascii_lower_str(origin.split("://").get_cloned(1) ?? "") == std.text.ascii_lower_str(host) && !host.is_empty()
+}
+
+/// There can be several, because other websites on the same domain can add their own.
+fn session_tokens(cookies: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for cookie in cookies.split(";") {
+        let pair = cookie.trim()
+        if pair.starts_with("$COOKIE=") { tokens.push(pair[COOKIE.len() + 1..].clone()) }
+    }
+    tokens
+}
+
+fn is_signed_in(cookies: str) -> bool needs { Sessions } {
+    for token in session_tokens(cookies) { if Sessions.contains(token) { return true } }
+    false
+}
+
+fn login(req: http.Request, host: str) -> http.Response needs { Access, Sessions, Settings, std.sys.Random } fails { Problem } {
+    if !Access.is_admin(parse_form(req.body_bytes())?.text("key")?.trim()) { return html(401, login_form("That key isn't right.")) }
+    let token = "${new_id()?}${new_id()?}"
+    Sessions.start(token)
+    // Over plain HTTP on this machine, some browsers would refuse a Secure cookie.
+    let secure = if is_public_host(host) && Settings.public_url().starts_with("https") { "; Secure" } else { "" }
+    redirect("/app").with_header("Set-Cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_SECONDS$secure")
+}
+
+/// Answers everything outside `/v1`. Refuses unknown names and forms sent by other websites.
+pub fn answer_web(req: http.Request) -> http.Response
+    needs { Access, Sessions, Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    let host = req.header("host") ?? ""
+    let is_get = req.method() is .Get | .Head
+    let answer = if !is_public_host(host) && !is_this_machine_name(host) {
+        // Without this, another website could point its own name at this server and use the panel through the
+        // admin's browser.
+        error_page(421, "This server doesn't know this address. Set BLOODBOX_PUBLIC_URL to it.")
+    } else if !is_get && !is_same_site(req.header("origin") ?? "", host) {
+        error_page(403, "This form was sent from another website.")
+    } else {
+        try { route_web(req, is_get, host)? } catch {
+            Problem { status, code, message } => {
+                if code == "internal" { std.sys.Stdio.eprintln("bloodbox: $message") }
+                error_page(status, if code == "internal" { "something went wrong" } else { message })
+            },
+            RecordError { cause } => { std.sys.Stdio.eprintln("bloodbox: $cause"); error_page(500, "something went wrong") },
+            VmError { reason } => error_page(502, reason),
+        }
+    }
+    if answer.header("Content-Security-Policy").is_none() { answer = answer.with_header("Content-Security-Policy", POLICY) }
+    if answer.header("Cache-Control").is_none() { answer = answer.with_header("Cache-Control", "no-store") }
+    answer.with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
+}
+
+fn route_web(req: http.Request, is_get: bool, host: str) -> http.Response
+    needs { Access, Sessions, Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Problem, RecordError, VmError }
+{
+    let path = path_parts(req)?
+    let cookies = req.header("cookie") ?? ""
+    if path[0] == "app" {
+        if !is_signed_in(cookies) { return redirect("/login") }
+        return route_panel(req, is_get, path)?
+    }
+    if path.len() == 1 && is_get {
+        match path[0] {
+            "" => return html(200, landing()),
+            "login" => return html(200, login_form("")),
+            "style.css" => return asset("text/css", STYLE),
+            "xterm.css" => return asset("text/css", XTERM_STYLE),
+            "xterm.js" => return asset("text/javascript", XTERM_SCRIPT),
+            "addon-fit.js" => return asset("text/javascript", XTERM_FIT_SCRIPT),
+            "terminal.js" => return asset("text/javascript", TERMINAL_SCRIPT),
+            _ => {},
+        }
+    }
+    if path.len() == 1 && !is_get {
+        if path[0] == "login" { return login(req, host)? }
+        if path[0] == "logout" {
+            for token in session_tokens(cookies) { Sessions.end(token) }
+            return redirect("/").with_header("Set-Cookie", "$COOKIE=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        }
+    }
+    fail missing("route not found")
+}

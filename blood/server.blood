@@ -1,0 +1,221 @@
+/// Accepts connections and hands them to workers. Each worker answers one connection at a time, so a slow
+/// command only keeps one of them busy.
+namespace bloodbox
+
+/// Terminals, long commands and preview pages each need a worker for as long as they last.
+const WORKERS: u64 = 200
+const REQUEST_TIMEOUT_MS: u64 = 30_000
+const SEND_TIMEOUT_MS: u64 = 60_000
+const CLEAN_UP_SECONDS: i64 = 15
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn date() -> [u8; 37] needs { std.sys.Clock } { http.date_header(std.sys.Clock.wall()) }
+
+/// Reads one whole request, of which the client already sent `rx`. Returns `.None` if the client left or sent
+/// something that makes no sense.
+fn read_request(mut socket: http.Socket, move rx: std.bytes.Bytes) -> Option<http.Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let seen: u64 = 0
+    let deadline = std.sys.Clock.now() + REQUEST_TIMEOUT_MS * NS_PER_MS
+    loop {
+        match http.next_request_with_limits(rx.view_of(), mut seen, http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: MAX_FILE_BYTES }) {
+            .Whole { req } => return .Some(http.Request.from_wire(req, move rx)),
+            .Refused { status, .. } => {
+                let code = if status == 413 { "invalid_body" } else { "invalid_request" }
+                send(mut socket, http.Response.error_json(status, code, "the request couldn't be read"), true)
+                return .None
+            },
+            .More => {
+                let count = socket.read(mut rx, 65536, deadline) catch { _ => return .None }
+                if count == 0 { return .None }
+            },
+        }
+    }
+}
+
+fn send(mut socket: http.Socket, move response: http.Response, with_body: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, move response, date(), true, if with_body { .Full } else { .HeadOnly })
+    let deadline = std.sys.Clock.now() + SEND_TIMEOUT_MS * 1_000_000
+    // The client may have left. There's nobody to tell.
+    socket.write_all(tx, deadline) catch { _ => {} }
+}
+
+/// A connection that waits for a worker. Without a proxy, it's for this server itself.
+struct Job { fd: i32, proxy: Option<Proxy> }
+
+/// Some requests turn into a stream of bytes. The rest are ordinary HTTP.
+fn serve_connection(move fd: std.os.Fd)
+    needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+{
+    let rest = std.bytes.Bytes.new()
+    let .Some(head) = read_head(fd, mut rest, REQUEST_TIMEOUT_MS.to_i32()) else { std.sys.Net.close_quiet(move fd); return }
+    if preview_token(head.get("host") ?? "", Settings.preview_domain()) is .Some(token) {
+        serve_preview(fd, head, rest, token)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(head.to_text())
+    rx.push_bytes(rest)
+    if head.get("upgrade").is_some() && terminal_path(head) is .Some(id) {
+        let refused = if is_panel_terminal(head) { open_panel_terminal(fd, head, rest, id) } else { open_api_terminal(fd, head, rest, id) }
+        if refused is .Some(response) {
+            let tx = std.bytes.Bytes.new()
+            http.write_response(mut tx, response.clone(), date(), true, .Full)
+            let _ = send_all(fd, tx)
+        }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let socket = http.Socket.from_fd(move fd) catch { _ => return }
+    if read_request(mut socket, move rx) is .Some(req) {
+        let path = std.text.from_utf8_lossy(req.path())
+        let is_api = path == "/healthz" || path == "/v1" || path.starts_with("/v1/")
+        send(mut socket, if is_api { answer_api(req) } else { answer_site(req, path) }, !(req.method() is .Head))
+    }
+    http.Socket.close(move socket)
+}
+
+/// Pages for browsers. Addresses that don't exist answer in JSON, like in the API.
+fn answer_site(req: http.Request, path: str) -> http.Response
+    needs { Access, Sessions, Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    let first = path.split("/").get_cloned(1) ?? ""
+    let known: Vec<str> = ["", "app", "login", "logout", "style.css", "xterm.css", "xterm.js", "addon-fit.js", "terminal.js"]
+    if known.contains(first) { answer_web(req) } else { problem_response(missing("route not found")) }
+}
+
+/// The sandbox of `/v1/sandboxes/{id}/terminal`.
+fn terminal_path(head: Head) -> Option<str> {
+    let address = head.first.split(" ").get_cloned(1) ?? ""
+    let parts = (address.split("?").get_cloned(0) ?? "").split("/")
+    let is_api = parts.len() == 5 && parts[1] == "v1" && parts[4] == "terminal"
+    let is_panel = parts.len() == 6 && parts[1] == "app" && parts[4] == "terminal" && parts[5] == "socket"
+    if (is_api || is_panel) && parts[2] == "sandboxes" { .Some(parts[3].clone()) } else { .None }
+}
+
+fn is_panel_terminal(head: Head) -> bool { (head.first.split(" ").get_cloned(1) ?? "").starts_with("/app/") }
+
+/// Browsers don't stop other websites from opening a WebSocket, so this checks where it comes from.
+fn open_panel_terminal(fd: std.os.Fd, head: Head, rest: [u8], id: str) -> Option<http.Response>
+    needs { Sessions, Records, Vm, Settings, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+{
+    let host = head.get("host") ?? ""
+    if !is_public_host(host) && !is_this_machine_name(host) { return .Some(error_page(421, "This server doesn't know this address. Set BLOODBOX_PUBLIC_URL to it.")) }
+    if !is_signed_in(head.get("cookie") ?? "") { return .Some(redirect("/login")) }
+    if !is_same_site(head.get("origin") ?? "", host) { return .Some(error_page(403, "This connection comes from another website.")) }
+    try { serve_terminal(fd, head, rest, id, size_in(head)?)?; .None } catch {
+        Problem { status, message, .. } => .Some(error_page(status, message)),
+        RecordError { cause } => .Some(problem_response(internal(cause))),
+        VmError { reason } => .Some(error_page(502, reason)),
+    }
+}
+
+fn size_in(head: Head) -> TerminalSize fails { Problem } {
+    let query = (head.first.split(" ").get_cloned(1) ?? "").split("?").get_cloned(1) ?? ""
+    let (cols, rows): (u64, u64) = (0, 0)
+    for (name, value) in http.parse_query_pairs(query) ?? [] {
+        if name == "cols" { cols = std.num.parse_u64(value) ?? 0 }
+        if name == "rows" { rows = std.num.parse_u64(value) ?? 0 }
+    }
+    if cols < 1 || cols > 65535 || rows < 1 || rows > 65535 { fail invalid("invalid_request", "add ?cols=80&rows=24") }
+    TerminalSize { cols: cols.to_u16(), rows: rows.to_u16() }
+}
+
+/// Returns an answer only if there's no terminal.
+fn open_api_terminal(fd: std.os.Fd, head: Head, rest: [u8], id: str) -> Option<http.Response>
+    needs { Access, Records, Vm, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+{
+    let given = head.get("authorization") ?? ""
+    let words = given.split(" ")
+    let is_bearer = words.len() == 2 && std.text.ascii_lower_str(words[0]) == "bearer"
+    if !is_bearer || !Access.is_admin(words[1]) {
+        return .Some(http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer"))
+    }
+    try { serve_terminal(fd, head, rest, id, size_in(head)?)?; .None } catch {
+        Problem { status, code, message } => .Some(problem_response(Problem { status, code, message })),
+        RecordError { cause } => .Some(problem_response(internal(cause))),
+        VmError { reason } => .Some(problem_response(backend(reason))),
+    }
+}
+
+fn work(queue: std.sync.Channel<Job>)
+    needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+{
+    while (try queue.recv()).ok() is .Some(job) {
+        let fd = std.os.from_raw(job.fd)
+        if job.proxy is .Some(proxy) {
+            serve_outbound(fd, proxy)
+            std.sys.Net.close_quiet(move fd)
+        } else { serve_connection(move fd) }
+    }
+}
+
+fn hand_over(move fd: std.os.Fd, proxy: Option<Proxy>, queue: std.sync.Channel<Job>) needs { std.sys.Net } {
+    let raw = std.os.into_raw(move fd)
+    // The queue is only full or closed if something is very wrong. Then the client just loses its connection.
+    if queue.send(Job { fd: raw, proxy: proxy.clone() }).is_err() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => hand_over(move fd, .None, queue),
+            // Usually too many open files. Trying again at once would keep a CPU busy.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// Accepts connections from sandboxes to their proxies. New proxies are noticed within a moment.
+fn accept_proxies(queue: std.sync.Channel<Job>) needs { Proxies, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let all = Proxies.all()
+        if all.is_empty() { std.sys.Clock.sleep(std.time.millis(50)) }
+        for start in 0..(all.len() + 15) / 16 {
+            let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+            let count = std.num.min(all.len() - start * 16, 16)
+            for i in 0..count { batch.items[i] = std.os.PollFd { fd: all[start * 16 + i].listener, events: std.os.POLLIN, revents: 0 } }
+            if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), 50) ?? 0) <= 0 { continue }
+            for i in 0..count {
+                if batch.items[i].revents == 0 { continue }
+                let raw = Proxies.accept(all[start * 16 + i].id)
+                if raw >= 0 { hand_over(std.os.from_raw(raw), .Some(all[start * 16 + i].clone()), queue) }
+            }
+        }
+    }
+}
+
+fn clean_up_forever() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        std.sys.Clock.sleep(std.time.seconds(CLEAN_UP_SECONDS))
+        try { clean_up()? } catch {
+            RecordError { cause } => std.sys.Stdio.eprintln("bloodbox: clean-up: $cause"),
+            VmError { reason } => std.sys.Stdio.eprintln("bloodbox: clean-up: $reason"),
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+fn close_queue(move queue: std.sync.Channel<Job>) { std.sync.Channel.release(move queue) }
+
+/// Runs until the process ends.
+pub fn serve(listener: std.os.Fd)
+    needs { Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+{
+    let queue: std.sync.Channel<Job> = std.sync.Channel.new(256)
+    defer close_queue(move queue)
+    // `parallel_for` can give one worker several numbers in a row, so these need tasks of their own.
+    scope {
+        let accepting = fork { accept_all(listener, queue) }
+        let proxying = fork { accept_proxies(queue) }
+        let cleaning = fork { clean_up_forever() }
+        std.tasks.parallel_for(WORKERS) { _ => work(queue) }
+        std.tasks.Task.join_ok(move accepting)
+        std.tasks.Task.join_ok(move proxying)
+        std.tasks.Task.join_ok(move cleaning)
+    }
+}

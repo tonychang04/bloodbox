@@ -1,0 +1,193 @@
+/// Programs that keep running after the request that started them.
+namespace agent
+
+struct Kept {
+    command: str,
+    pid: u32 = 0,
+    /// The newest output, and how much older output was dropped.
+    output: std.bytes.Bytes,
+    dropped: u64 = 0,
+    ended: bool = false,
+    exit_code: Option<i32> = .None,
+    /// Why it couldn't start. It's removed again as soon as this was reported.
+    problem: Option<Failure> = .None,
+}
+
+struct Table { last_id: u32, all: std.Map<u32, Kept> }
+
+/// All programs of this sandbox, oldest first.
+shareable service Programs {
+    /// Reserves a number for a program that a runner starts next.
+    fn add(command: str) -> u32 fails { Failure }
+    fn started(id: u32, pid: u32)
+    fn failed(id: u32, problem: Failure)
+    fn push(id: u32, bytes: [u8])
+    fn ended(id: u32, exit_code: Option<i32>)
+    fn find(id: u32) -> bloodbox.Program fails { Failure }
+    fn problem(id: u32) -> Option<Failure>
+    fn pid(id: u32) -> u32
+    fn list() -> Vec<bloodbox.Program>
+    /// Returns where the output starts and the output.
+    fn read(id: u32, offset: u64) -> (u64, Vec<u8>) fails { Failure }
+}
+
+fn new_table() -> std.sync.Shared<std.sync.Mutex<Table>> { std.sync.Shared.new_mutex<Table>(Table { last_id: 0, all: std.Map.new<u32, Kept>() }) }
+
+fn describe(id: u32, kept: view Kept) -> bloodbox.Program {
+    bloodbox.Program { id, command: kept.command.clone(), running: !kept.ended, exit_code: kept.exit_code }
+}
+
+fn no_such_program() -> Failure { Failure { kind: "not_found", message: "no such process" } }
+
+/// Changes one program, if it's still there.
+fn change(table: std.sync.Shared<std.sync.Mutex<Table>>, id: u32, edit: (mut Kept) -> ()) {
+    std.sync.Shared.with_mutex(table, { mut t => t.all.for_each_mut { key, mut kept => if key == id { edit(mut kept) } } })
+}
+
+layer Programs.Live: Programs {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = new_table()
+
+    fn add(command: str) -> u32 fails { Failure } {
+        let id = std.sync.Shared.with_mutex(table, { mut t =>
+            let running: u64 = 0
+            let finished: Vec<u32> = []
+            for id in t.all.keys() {
+                if t.all.get_view(id) is .Some(kept) { if kept.ended { finished.push(id) } else { running += 1 } }
+            }
+            if running >= MAX_PROGRAMS { 0u32 } else {
+                for i in 0..finished.len() { if finished.len() - i >= MAX_PROGRAMS { let _ = t.all.shift_remove(finished[i]) } }
+                t.last_id += 1
+                t.all.insert(t.last_id, Kept { command: command.clone(), output: std.bytes.Bytes.new() })
+                t.last_id
+            }
+        })
+        if id == 0 { fail invalid("only $MAX_PROGRAMS background processes can run at once") }
+        id
+    }
+
+    fn started(id: u32, pid: u32) { change(table, id) { mut kept => kept.pid = pid } }
+    fn failed(id: u32, problem: Failure) { change(table, id) { mut kept => kept.problem = .Some(problem.clone()); kept.ended = true } }
+
+    /// Keeps the newest output, so a program can print forever.
+    fn push(id: u32, bytes: [u8]) {
+        change(table, id) { mut kept =>
+            kept.output.push_bytes(bytes)
+            // Dropping a lot at once is much faster than a little every time.
+            if kept.output.len() > 2 * MAX_OUTPUT {
+                let extra = kept.output.len() - MAX_OUTPUT
+                let left = std.bytes.Bytes.new()
+                left.push_bytes(kept.output.view_of()[extra..])
+                kept.output = left
+                kept.dropped += extra
+            }
+        }
+    }
+
+    fn ended(id: u32, exit_code: Option<i32>) { change(table, id) { mut kept => kept.exit_code = exit_code; kept.ended = true } }
+
+    fn find(id: u32) -> bloodbox.Program fails { Failure } {
+        let found = std.sync.Shared.with_mutex(table, { mut t => match t.all.get_view(id) { .Some(kept) => Option.Some(describe(id, kept)), .None => Option.None } })
+        found ?? fail no_such_program()
+    }
+
+    fn problem(id: u32) -> Option<Failure> {
+        let problem = std.sync.Shared.with_mutex(table, { mut t => match t.all.get_view(id) { .Some(kept) => kept.problem.clone(), .None => .None } })
+        if problem.is_some() { std.sync.Shared.with_mutex(table, { mut t => let _ = t.all.shift_remove(id) }) }
+        problem
+    }
+
+    fn pid(id: u32) -> u32 { std.sync.Shared.with_mutex(table, { mut t => match t.all.get_view(id) { .Some(kept) => kept.pid, .None => 0 } }) }
+
+    fn list() -> Vec<bloodbox.Program> {
+        std.sync.Shared.with_mutex(table, { mut t =>
+            let all: Vec<bloodbox.Program> = []
+            for id in t.all.keys() { if t.all.get_view(id) is .Some(kept) { all.push(describe(id, kept)) } }
+            all
+        })
+    }
+
+    fn read(id: u32, offset: u64) -> (u64, Vec<u8>) fails { Failure } {
+        let found = std.sync.Shared.with_mutex(table, { mut t =>
+            match t.all.get_view(id) {
+                .Some(kept) => {
+                    let from = std.num.max(offset, kept.dropped)
+                    let start = std.num.min(from - kept.dropped, kept.output.len())
+                    let end = std.num.min(start + MAX_READ, kept.output.len())
+                    Option.Some((from, std.slice.to_vec(kept.output.view_of()[start..end])))
+                },
+                .None => Option.None,
+            }
+        })
+        found ?? fail no_such_program()
+    }
+}
+
+/// A program that waits for a runner.
+struct NewProgram { id: u32, request: bloodbox.AgentRequest }
+
+/// Runs one program to its end. A program runs as long as anything in its process group does, because some only
+/// start a worker and exit.
+fn run_program(new: NewProgram) needs { Programs, Start, System, std.sys.Process, std.sys.Clock } {
+    // One pipe for both keeps the order in which they were written.
+    let child = std.sys.spawn_io(shell_command(new.request), piped(.MergeStdout)) catch { e => { Programs.failed(new.id, io_failure(e)); return } }
+    let pid = child.pid()
+    Programs.started(new.id, pid)
+    let status: Option<std.sys.Exit> = .None
+    let open = true
+    let group_ended: u64 = 0
+    loop {
+        if status.is_none() { status = child.try_wait() ?? .Some(.Unknown) }
+        let now = std.sys.Clock.now()
+        if status.is_some() && group_ended == 0 && !signal(-pid.to_i32(), 0) { group_ended = now }
+        // Something that left the group may hold the pipe open forever.
+        if group_ended != 0 && (!open || now > group_ended + OUTPUT_GRACE_NS) { break }
+        if open {
+            let new_output = std.bytes.Bytes.new()
+            match try child.read_stdout_within(mut new_output, 20 * NS_PER_MS) {
+                .Ok(0) => { open = false },
+                .Ok(_) => Programs.push(new.id, new_output),
+                .Err(e) => if !(e.kind is .TimedOut) { open = false },
+            }
+        } else { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    let_go(move child)
+    Programs.ended(new.id, match status { .Some(.Code(code)) => .Some(code.to_i32()), _ => .None })
+}
+
+fn program_answer(program: bloodbox.Program) -> bloodbox.AgentAnswer {
+    bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "process", id: program.id, command: program.command.clone(), running: program.running, exit_code: program.exit_code }, body: [] }
+}
+
+fn start_program(request: bloodbox.AgentRequest, runners: std.sync.Channel<NewProgram>) -> bloodbox.AgentAnswer needs { Programs, std.sys.Clock } fails { Failure } {
+    let id = Programs.add(request.command)?
+    if runners.send(NewProgram { id, request: request.clone() }).is_err() { fail Failure { kind: "other", message: "the agent is stopping" } }
+    while Programs.pid(id) == 0 {
+        if Programs.problem(id) is .Some(problem) { fail problem }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    program_answer(Programs.find(id)?)
+}
+
+/// Reads output from `offset` on. If there is none yet, waits for it.
+fn read_program(id: u32, offset: u64, wait_ms: u32) -> bloodbox.AgentAnswer needs { Programs, std.sys.Clock } fails { Failure } {
+    let deadline = std.sys.Clock.now() + wait_ms.to_u64() * NS_PER_MS
+    loop {
+        // Looking at the state first means that no output can come between the two.
+        let program = Programs.find(id)?
+        let (from, output) = Programs.read(id, offset)?
+        if !output.is_empty() || !program.running || std.sys.Clock.now() >= deadline {
+            return bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "process_output", process: program, offset: from }, body: output }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Returns when the program has ended.
+fn stop_program(id: u32) -> bloodbox.AgentAnswer needs { Programs, System, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    // An ended program's process ID may already belong to another one.
+    while Programs.find(id)?.running {
+        kill_all(Programs.pid(id))
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    program_answer(Programs.find(id)?)
+}

@@ -1,0 +1,472 @@
+/// Everything that has to survive a restart, in SQLite.
+namespace bloodbox
+
+@derive(std.Json, Eq, Show)
+pub struct Sandbox {
+    pub id: str,
+    pub name: str = "",
+    pub state: str = "starting",
+    /// Why it failed.
+    pub reason: str = "",
+    pub created_at: str = "",
+    /// When it's deleted. Empty means never.
+    pub expires_at: str = "",
+    pub image: str = "default",
+    pub cpus: u32 = 1,
+    pub memory_mb: u32 = 512,
+    /// Whether everything on the internet can be reached.
+    pub internet: bool = true,
+    /// The only hosts that can be reached, if `internet` is off.
+    pub allow_hosts: Vec<str> = [],
+    /// What clients can see of the secrets.
+    pub secrets: Vec<SecretName> = [],
+}
+
+/// A header that the proxy adds to requests for one host.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Secret {
+    pub host: str,
+    pub header: str,
+    pub value: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretName {
+    pub host: str,
+    pub header: str,
+}
+
+/// A saved copy of a sandbox. New sandboxes can start from it.
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+    pub image: str,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    pub internet: bool,
+    pub allow_hosts: Vec<str> = [],
+}
+
+/// A port of a sandbox that anyone with the token can open.
+@derive(Eq, Show)
+pub struct SharedPort {
+    pub token: str,
+    pub sandbox_id: str,
+    pub port: u16,
+}
+
+/// What the server may promise to all sandboxes together, after overselling.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Limits {
+    pub max_sandboxes: u32 = 5,
+    pub cpus: u32 = 4,
+    pub memory_mb: u32 = 8192,
+    /// New sandboxes are refused when the server really has less free memory than this.
+    pub min_free_memory_mb: u32 = 512,
+    /// Paused sandboxes and snapshots together. They only take disk space.
+    pub max_saved: u32 = 10,
+}
+
+/// What existing sandboxes were promised. Failed ones only use a place, and paused ones only disk space.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Usage {
+    pub sandboxes: u32,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    pub saved: u32,
+}
+
+/// The answer to a sandbox that asks for a place on the server.
+@derive(Copy, Eq, Show)
+pub enum Room { Free, TooMany, NoCpus, NoMemory, TooManySaved, WrongState }
+
+@derive(Eq, Show)
+pub struct RecordError { pub cause: str }
+
+fn Usage.room(used: Usage, cpus: u32, memory_mb: u32, limits: Limits) -> Room {
+    if used.sandboxes >= limits.max_sandboxes { return .TooMany }
+    if used.cpus.to_u64() + cpus.to_u64() > limits.cpus.to_u64() { return .NoCpus }
+    if used.memory_mb.to_u64() + memory_mb.to_u64() > limits.memory_mb.to_u64() { return .NoMemory }
+    .Free
+}
+
+/// Each operation is one transaction, and a lock lets only one run at a time.
+pub shareable service Records {
+    /// Records all of these sandboxes, or none if there isn't room for all.
+    fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError }
+    fn find(id: str) -> Option<Sandbox> fails { RecordError }
+    /// Oldest first.
+    fn list() -> Vec<Sandbox> fails { RecordError }
+    /// The only operation that returns secret values.
+    fn secrets(id: str) -> Vec<Secret> fails { RecordError }
+    fn usage() -> Usage fails { RecordError }
+    /// Moves a sandbox from one state to another. Returns false if it was in a different one.
+    fn change(id: str, from: str, to: str, reason: str) -> bool fails { RecordError }
+    /// Moves a sandbox to `stopping`, unless it's still starting. Returns false if it's starting or missing.
+    fn begin_stop(id: str) -> bool fails { RecordError }
+    fn record_stop_failure(id: str, reason: str) fails { RecordError }
+    fn begin_pause(id: str, limits: Limits) -> Room fails { RecordError }
+    fn begin_resume(id: str, expires_at: str, limits: Limits) -> Room fails { RecordError }
+    /// A paused sandbox doesn't expire.
+    fn finish_pause(id: str, from: str, reason: str) -> bool fails { RecordError }
+    /// Never makes a sandbox expire sooner. Returns false if it isn't running.
+    fn extend(id: str, expires_at: str) -> bool fails { RecordError }
+    fn stop_expired(now: str) fails { RecordError }
+    /// Removes the record of a stopped sandbox and its links. Does nothing in any other state.
+    fn remove(id: str) fails { RecordError }
+    fn insert_snapshot(snapshot: Snapshot, limits: Limits) -> bool fails { RecordError }
+    fn find_snapshot(id: str) -> Option<Snapshot> fails { RecordError }
+    fn snapshots() -> Vec<Snapshot> fails { RecordError }
+    fn remove_snapshot(id: str) fails { RecordError }
+    /// Returns the link to a port, and makes it if there is none. Returns `.None` if the sandbox is gone.
+    fn share_port(shared: SharedPort) -> Option<SharedPort> fails { RecordError }
+    fn find_port(token: str) -> Option<SharedPort> fails { RecordError }
+    /// Lowest first.
+    fn ports(sandbox_id: str) -> Vec<SharedPort> fails { RecordError }
+    fn unshare_port(sandbox_id: str, port: u16) fails { RecordError }
+}
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS sandboxes(id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"
+
+/// Each step runs once. `user_version` counts the steps a database already has. The Rust version has the
+/// same ones, so both can open the same database.
+fn migrations() -> Vec<Vec<str>> {
+    [
+        [
+            "ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default'",
+            "ALTER TABLE sandboxes ADD COLUMN cpus INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE sandboxes ADD COLUMN memory_mb INTEGER NOT NULL DEFAULT 512",
+            "ALTER TABLE sandboxes ADD COLUMN internet INTEGER NOT NULL DEFAULT 1",
+        ],
+        ["CREATE TABLE snapshots(id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, image TEXT NOT NULL, cpus INTEGER NOT NULL, memory_mb INTEGER NOT NULL, internet INTEGER NOT NULL)"],
+        ["CREATE TABLE ports(token TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, port INTEGER NOT NULL, UNIQUE(sandbox_id, port))"],
+        [
+            "ALTER TABLE sandboxes ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE sandboxes ADD COLUMN secrets TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshots ADD COLUMN allow_hosts TEXT NOT NULL DEFAULT '[]'",
+        ],
+    ]
+}
+
+const COLUMNS: str = "id, name, state, reason, created_at, expires_at, image, cpus, memory_mb, internet, allow_hosts, secrets"
+const SNAPSHOT_COLUMNS: str = "id, name, created_at, image, cpus, memory_mb, internet, allow_hosts"
+const USAGE: str = "SELECT coalesce(sum(state <> 'paused'), 0), coalesce(sum(CASE WHEN state IN ('failed', 'paused') THEN 0 ELSE cpus END), 0), coalesce(sum(CASE WHEN state IN ('failed', 'paused') THEN 0 ELSE memory_mb END), 0), coalesce(sum(state IN ('paused', 'pausing')), 0) + (SELECT count(*) FROM snapshots) FROM sandboxes"
+
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn number(n: u32) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n.to_i64()) }
+
+fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(cell) = rows.cell(row, column) else { return "" }
+    cell.as_str() ?? ""
+}
+
+fn number_at(rows: bsqlite.RowSet, row: u64, column: u64) -> u32 {
+    let .Some(cell) = rows.cell(row, column) else { return 0 }
+    (cell.as_i64() ?? 0).to_u32()
+}
+
+fn sandbox_at(rows: bsqlite.RowSet, row: u64) -> Sandbox {
+    Sandbox {
+        id: text_at(rows, row, 0),
+        name: text_at(rows, row, 1),
+        state: text_at(rows, row, 2),
+        reason: text_at(rows, row, 3),
+        created_at: text_at(rows, row, 4),
+        expires_at: text_at(rows, row, 5),
+        image: text_at(rows, row, 6),
+        cpus: number_at(rows, row, 7),
+        memory_mb: number_at(rows, row, 8),
+        internet: number_at(rows, row, 9) != 0,
+        allow_hosts: std.json.decode<Vec<str>>(text_at(rows, row, 10)) ?? [],
+        secrets: std.json.decode<Vec<SecretName>>(text_at(rows, row, 11)) ?? [],
+    }
+}
+
+fn snapshot_at(rows: bsqlite.RowSet, row: u64) -> Snapshot {
+    Snapshot {
+        id: text_at(rows, row, 0),
+        name: text_at(rows, row, 1),
+        created_at: text_at(rows, row, 2),
+        image: text_at(rows, row, 3),
+        cpus: number_at(rows, row, 4),
+        memory_mb: number_at(rows, row, 5),
+        internet: number_at(rows, row, 6) != 0,
+        allow_hosts: std.json.decode<Vec<str>>(text_at(rows, row, 7)) ?? [],
+    }
+}
+
+fn port_at(rows: bsqlite.RowSet, row: u64) -> SharedPort {
+    SharedPort { token: text_at(rows, row, 0), sandbox_id: text_at(rows, row, 1), port: number_at(rows, row, 2).to_u16() }
+}
+
+fn usage_of(mut db: bsqlite.Database) -> Usage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(USAGE)?
+    Usage { sandboxes: number_at(rows, 0, 0), cpus: number_at(rows, 0, 1), memory_mb: number_at(rows, 0, 2), saved: number_at(rows, 0, 3) }
+}
+
+fn open_records(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if path.is_empty() { bsqlite.Database.open_memory_rw()? } else { bsqlite.Database.open_rw(path)? }
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let done = number_at(db.query("PRAGMA user_version")?, 0, 0).to_u64()
+    let steps = migrations()
+    for step in done..steps.len() {
+        db.transaction_immediate({ mut tx =>
+            for statement in steps[step] { let _ = tx.exec(statement)? }
+            let _ = tx.exec("PRAGMA user_version = ${step + 1}")?
+        })?
+    }
+    db
+}
+
+fn lock_records(path: str) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.new_mutex<bsqlite.Database>(open_records(path)?)
+}
+
+fn broken(e: bsqlite.Error) -> RecordError { RecordError { cause: "database: ${std.text.show(e)}" } }
+
+fn insert_all(mut db: bsqlite.Database, all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        let used = usage_of(mut tx)?
+        let answer: Room = .Free
+        // Nothing is written before all of them are known to fit.
+        for new in all {
+            if answer is .Free { answer = used.room(new.cpus, new.memory_mb, limits) }
+            used.sandboxes += 1
+            used.cpus += new.cpus
+            used.memory_mb += new.memory_mb
+        }
+        if answer is .Free {
+            for new in all {
+                let _ = tx.exec_params("INSERT INTO sandboxes($COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                    text(new.id), text(new.name), text(new.state), text(new.reason), text(new.created_at),
+                    text(new.expires_at), text(new.image), number(new.cpus), number(new.memory_mb),
+                    bsqlite.OwnedVal.bool(new.internet), text(std.json.encode(new.allow_hosts)),
+                    text(std.json.encode(secrets)),
+                ])?
+            }
+        }
+        answer
+    })?
+}
+
+fn move_to_pausing(mut db: bsqlite.Database, id: str, limits: Limits) -> Room needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        let state = tx.query_params("SELECT state FROM sandboxes WHERE id = ?", [text(id)])?
+        if text_at(state, 0, 0) != "running" { Room.WrongState }
+        else if usage_of(mut tx)?.saved >= limits.max_saved { Room.TooManySaved }
+        else {
+            let _ = tx.exec_params("UPDATE sandboxes SET state = 'pausing' WHERE id = ?", [text(id)])?
+            Room.Free
+        }
+    })?
+}
+
+fn move_to_starting(mut db: bsqlite.Database, id: str, expires_at: str, limits: Limits) -> Room needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        let found = tx.query_params("SELECT state, cpus, memory_mb FROM sandboxes WHERE id = ?", [text(id)])?
+        if text_at(found, 0, 0) != "paused" { Room.WrongState }
+        else {
+            let answer = usage_of(mut tx)?.room(number_at(found, 0, 1), number_at(found, 0, 2), limits)
+            if answer is .Free {
+                let _ = tx.exec_params("UPDATE sandboxes SET state = 'starting', reason = '', expires_at = ? WHERE id = ?", [text(expires_at), text(id)])?
+            }
+            answer
+        }
+    })?
+}
+
+fn remove_with_links(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        if tx.exec_params("DELETE FROM sandboxes WHERE id = ? AND state = 'stopping'", [text(id)])? == 1 {
+            let _ = tx.exec_params("DELETE FROM ports WHERE sandbox_id = ?", [text(id)])?
+        }
+    })?
+}
+
+fn add_snapshot(mut db: bsqlite.Database, snapshot: Snapshot, limits: Limits) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        if usage_of(mut tx)?.saved >= limits.max_saved { false }
+        else {
+            tx.exec_params("INSERT INTO snapshots($SNAPSHOT_COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                text(snapshot.id), text(snapshot.name), text(snapshot.created_at), text(snapshot.image),
+                number(snapshot.cpus), number(snapshot.memory_mb), bsqlite.OwnedVal.bool(snapshot.internet),
+                text(std.json.encode(snapshot.allow_hosts)),
+            ])? == 1
+        }
+    })?
+}
+
+fn add_port(mut db: bsqlite.Database, shared: SharedPort) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        let _ = tx.exec_params("INSERT INTO ports(token, sandbox_id, port) SELECT ?, id, ? FROM sandboxes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM ports WHERE sandbox_id = ? AND port = ?)", [
+            text(shared.token), number(shared.port.to_u32()), text(shared.sandbox_id), text(shared.sandbox_id), number(shared.port.to_u32()),
+        ])?
+        tx.query_params("SELECT token, sandbox_id, port FROM ports WHERE sandbox_id = ? AND port = ?", [text(shared.sandbox_id), number(shared.port.to_u32())])?
+    })?
+}
+
+/// An empty path means a new database in memory.
+pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lock: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = lock_records(path)?
+    defer close_records(move lock)
+
+    fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db => insert_all(mut db, all, secrets, limits)? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn find(id: str) -> Option<Sandbox> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query_params("SELECT $COLUMNS FROM sandboxes WHERE id = ?", [text(id)])? })
+            if rows.is_empty() { .None } else { .Some(sandbox_at(rows, 0)) }
+        } catch { e => fail broken(e) }
+    }
+
+    fn list() -> Vec<Sandbox> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query("SELECT $COLUMNS FROM sandboxes ORDER BY rowid")? })
+            [sandbox_at(rows, row) for row in 0..rows.len()]
+        } catch { e => fail broken(e) }
+    }
+
+    fn secrets(id: str) -> Vec<Secret> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query_params("SELECT secrets FROM sandboxes WHERE id = ?", [text(id)])? })
+            std.json.decode<Vec<Secret>>(text_at(rows, 0, 0)) ?? []
+        } catch { e => fail broken(e) }
+    }
+
+    fn usage() -> Usage fails { RecordError } {
+        try { std.sync.Shared.with_mutex(lock, { mut db => usage_of(mut db)? }) } catch { e => fail broken(e) }
+    }
+
+    fn change(id: str, from: str, to: str, reason: str) -> bool fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET state = ?, reason = ? WHERE id = ? AND state = ?", [text(to), text(reason), text(id), text(from)])? == 1
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    fn begin_stop(id: str) -> bool fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE id = ? AND state <> 'starting'", [text(id)])? == 1
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    fn record_stop_failure(id: str, reason: str) fails { RecordError } {
+        try {
+            let _ = std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET reason = ? WHERE id = ? AND state = 'stopping'", [text(reason), text(id)])?
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    fn begin_pause(id: str, limits: Limits) -> Room fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db => move_to_pausing(mut db, id, limits)? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn begin_resume(id: str, expires_at: str, limits: Limits) -> Room fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db => move_to_starting(mut db, id, expires_at, limits)? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn finish_pause(id: str, from: str, reason: str) -> bool fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET state = 'paused', reason = ?, expires_at = '' WHERE id = ? AND state = ?", [text(reason), text(id), text(from)])? == 1
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    fn extend(id: str, expires_at: str) -> bool fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET expires_at = CASE WHEN expires_at = '' THEN '' ELSE max(expires_at, ?) END WHERE id = ? AND state = 'running'", [text(expires_at), text(id)])? == 1
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    /// One statement, so a sandbox that was just extended is never stopped.
+    fn stop_expired(now: str) fails { RecordError } {
+        try {
+            let _ = std.sync.Shared.with_mutex(lock, { mut db =>
+                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE state IN ('running', 'failed') AND expires_at <> '' AND expires_at <= ?", [text(now)])?
+            })
+        } catch { e => fail broken(e) }
+    }
+
+    fn remove(id: str) fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db => remove_with_links(mut db, id)? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn insert_snapshot(snapshot: Snapshot, limits: Limits) -> bool fails { RecordError } {
+        try {
+            std.sync.Shared.with_mutex(lock, { mut db => add_snapshot(mut db, snapshot, limits)? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn find_snapshot(id: str) -> Option<Snapshot> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query_params("SELECT $SNAPSHOT_COLUMNS FROM snapshots WHERE id = ?", [text(id)])? })
+            if rows.is_empty() { .None } else { .Some(snapshot_at(rows, 0)) }
+        } catch { e => fail broken(e) }
+    }
+
+    fn snapshots() -> Vec<Snapshot> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query("SELECT $SNAPSHOT_COLUMNS FROM snapshots ORDER BY rowid")? })
+            [snapshot_at(rows, row) for row in 0..rows.len()]
+        } catch { e => fail broken(e) }
+    }
+
+    fn remove_snapshot(id: str) fails { RecordError } {
+        try {
+            let _ = std.sync.Shared.with_mutex(lock, { mut db => db.exec_params("DELETE FROM snapshots WHERE id = ?", [text(id)])? })
+        } catch { e => fail broken(e) }
+    }
+
+    fn share_port(shared: SharedPort) -> Option<SharedPort> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => add_port(mut db, shared)? })
+            if rows.is_empty() { .None } else { .Some(port_at(rows, 0)) }
+        } catch { e => fail broken(e) }
+    }
+
+    fn find_port(token: str) -> Option<SharedPort> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query_params("SELECT token, sandbox_id, port FROM ports WHERE token = ?", [text(token)])? })
+            if rows.is_empty() { .None } else { .Some(port_at(rows, 0)) }
+        } catch { e => fail broken(e) }
+    }
+
+    fn ports(sandbox_id: str) -> Vec<SharedPort> fails { RecordError } {
+        try {
+            let rows = std.sync.Shared.with_mutex(lock, { mut db => db.query_params("SELECT token, sandbox_id, port FROM ports WHERE sandbox_id = ? ORDER BY port", [text(sandbox_id)])? })
+            [port_at(rows, row) for row in 0..rows.len()]
+        } catch { e => fail broken(e) }
+    }
+
+    fn unshare_port(sandbox_id: str, port: u16) fails { RecordError } {
+        try {
+            let _ = std.sync.Shared.with_mutex(lock, { mut db => db.exec_params("DELETE FROM ports WHERE sandbox_id = ? AND port = ?", [text(sandbox_id), number(port.to_u32())])? })
+        } catch { e => fail broken(e) }
+    }
+}
+
+fn close_records(move lock: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move lock) { move db => bsqlite.Database.close(move db) }
+}
