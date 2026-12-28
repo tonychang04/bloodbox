@@ -109,36 +109,12 @@ async fn listen() -> io::Result<()> {
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, VSOCK_PORT))?;
     let background = Background::default();
-    tokio::spawn(async {
-        if let Err(error) = forward_proxy().await {
-            eprintln!("bloodbox-agent: proxy: {error}");
-        }
-    });
     loop {
         let (stream, _) = listener.accept().await?;
         let background = background.clone();
         tokio::spawn(async move {
             if let Err(error) = bloodbox_agent::serve(stream, &background).await {
                 eprintln!("bloodbox-agent: {error}");
-            }
-        });
-    }
-}
-
-/// Connects programs to the server's proxy. If this sandbox has none, their connections just end.
-#[cfg(target_os = "linux")]
-async fn forward_proxy() -> io::Result<()> {
-    use bloodbox_agent::protocol::{PROXY_PORT, PROXY_VSOCK_PORT};
-    use tokio::net::TcpListener;
-    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
-
-    let listener = TcpListener::bind(("127.0.0.1", PROXY_PORT)).await?;
-    loop {
-        let (mut program, _) = listener.accept().await?;
-        tokio::spawn(async move {
-            let proxy = VsockAddr::new(VMADDR_CID_HOST, PROXY_VSOCK_PORT);
-            if let Ok(mut proxy) = VsockStream::connect(proxy).await {
-                let _ = tokio::io::copy_bidirectional(&mut program, &mut proxy).await;
             }
         });
     }

@@ -5,7 +5,7 @@ use std::future::ready;
 
 use axum::body::Bytes;
 use bloodbox_agent::protocol::{
-    Command, Process, Request, Response, Size, read_message, write_message,
+    Command, PROXY_PORT, Process, Request, Response, Size, read_message, write_message,
 };
 use futures_util::stream::{once, unfold};
 use futures_util::{Stream, StreamExt};
@@ -185,6 +185,10 @@ impl<O: Orchestrator> Sandboxes<O> {
     pub async fn share_port(&self, id: &str, port: u16) -> Result<Port, Error> {
         if port == 0 {
             return Err(invalid("invalid_port", "port must be from 1 to 65535"));
+        }
+        if port == PROXY_PORT {
+            let message = "this port is the sandbox's own proxy, which can add secrets";
+            return Err(invalid("invalid_port", message));
         }
         let found = self.get(id).await?;
         if !matches!(found.state, State::Running | State::Paused) {

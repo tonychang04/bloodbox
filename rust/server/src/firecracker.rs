@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bloodbox_agent::protocol::{
-    Address, PROXY_VSOCK_PORT, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message, write_message,
+    Address, PROXY_VSOCK_PORT, Request, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message,
+    write_message,
 };
 use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
@@ -175,7 +176,34 @@ impl Firecracker {
             .await
             .map_err(|error| failed("VM config", &error))?;
         let console = self.launch(spec, &["--config-file", "config.json"])?;
-        self.wait_for_agent(&spec.id, &console).await
+        self.wait_for_agent(&spec.id, &console).await?;
+        self.offer_proxy(spec).await
+    }
+
+    /// Without this, a program could think that it has the proxy and get no answer.
+    async fn offer_proxy(&self, spec: &VmSpec) -> Result<(), VmError> {
+        if spec.rules == Rules::default() {
+            return Ok(());
+        }
+        let asking = async {
+            let mut stream = self
+                .connect_to(&spec.id, VSOCK_PORT)
+                .await
+                .map_err(|error| io::Error::other(error.0))?;
+            write_message(&mut stream, &Request::StartProxy, &[]).await?;
+            read_message(&mut stream).await
+        };
+        match timeout(REQUEST_TIMEOUT, asking).await {
+            Ok(Ok((Response::Written, _))) => Ok(()),
+            Ok(Ok((Response::Error { message, .. }, _))) => {
+                Err(VmError(format!("proxy in the sandbox: {message}")))
+            }
+            _ => {
+                let message =
+                    "this sandbox's image or snapshot is too old for allow_hosts and secrets";
+                Err(VmError(message.into()))
+            }
+        }
     }
 
     /// Starts the Firecracker process. Paths are relative to the VM's folder, which keeps socket paths
@@ -279,7 +307,8 @@ impl Firecracker {
             Ok(Err(error)) => return Err(failed("setup after restoring", &error)),
             Err(_) => return Err(VmError("setup after restoring: no answer".into())),
         }
-        self.connect(&spec.id).await.map(drop)
+        self.connect(&spec.id).await?;
+        self.offer_proxy(spec).await
     }
 
     /// Pauses or continues the VM's CPUs.

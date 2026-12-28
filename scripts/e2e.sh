@@ -203,6 +203,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   api POST "/sandboxes/$base/pause" >/dev/null
 
   limited=$(create '{"memory_mb":256,"allow_hosts":["example.com","*.github.com"],"secrets":[{"host":"api.github.com","header":"Authorization","value":"Bearer e2e-secret"}]}')
+  check "other sandboxes can use the proxy's port" "exit 0" "$(run "$first" 'timeout 2 python3 -m http.server 3128 >/dev/null 2>&1; [ $? = 124 ]')"
   check "a limited sandbox reaches an allowed host" reached "$(reach "$limited" https://example.com)"
   check "but no other host" blocked "$(reach "$limited" "-f https://www.wikipedia.org")"
   check "not even without the proxy" blocked "$(reach "$limited" "--noproxy '*' https://1.1.1.1")"
@@ -213,6 +214,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "the proxy adds the secret" 401 "$(ask http://127.0.0.1:3128/api.github.com/zen)"
   check "the sandbox can't find it" "exit 1" "$(run "$limited" "env | grep e2e-secret")"
   check "the API doesn't show it" 0 "$(api GET "/sandboxes/$limited" | grep -c e2e-secret || true)"
+  check "its proxy can't be shared" invalid_port "$(api POST "/sandboxes/$limited/ports" -d '{"port":3128}' | jq -r .code)"
   api POST "/sandboxes/$limited/pause" >/dev/null
   api POST "/sandboxes/$limited/resume" >/dev/null
   check "the limits stay after a pause" "reached blocked" "$(reach "$limited" https://example.com) $(reach "$limited" "-f https://www.wikipedia.org")"

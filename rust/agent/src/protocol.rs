@@ -52,9 +52,14 @@ pub enum Request {
     },
     /// Opens a shell. After [`Response::Started`], both sides send [`TerminalFrame`]s.
     Terminal {
+        #[serde(flatten)]
         size: Size,
+        /// Agents in older snapshots don't know this.
+        #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    /// Offers the server's proxy on [`PROXY_PORT`]. Only microVMs have one.
+    StartProxy,
     /// Connects to a program that listens in the sandbox. After [`Response::Started`], the connection
     /// carries that program's bytes.
     Connect {

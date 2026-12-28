@@ -8,7 +8,9 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -22,11 +24,12 @@ use hyper::upgrade;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpSocket, TcpStream, UnixListener, lookup_host};
 use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, Sleep, sleep, timeout};
 use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
 
 use crate::http::remove_hop_by_hop;
 use crate::sandboxes::{Error, invalid};
@@ -36,6 +39,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// For each sandbox.
 const MAX_CONNECTIONS: usize = 128;
+/// Both ways together. The same as one direction of a network device.
+const BYTES_PER_SECOND: u64 = 50 * 1024 * 1024;
+const BURST: Duration = Duration::from_secs(1);
 const MAX_HOSTS: usize = 100;
 const MAX_SECRETS: usize = 20;
 const MAX_VALUE_LEN: usize = 8 * 1024;
@@ -145,9 +151,15 @@ fn check_name(host: &str) -> Result<(), Error> {
     }
 }
 
-/// Answers the connections of one sandbox until it's dropped.
+/// Answers the connections of one sandbox. Dropping this ends all of them.
 pub(crate) async fn serve(listener: UnixListener, rules: Rules) {
-    let rules = Arc::new(rules);
+    let ending = CancellationToken::new();
+    let _end_all = ending.clone().drop_guard();
+    let sandbox = Arc::new(Sandbox {
+        rules,
+        ending: ending.clone(),
+        budget: Arc::default(),
+    });
     let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let Ok(permit) = free.clone().acquire_owned().await else {
@@ -158,26 +170,104 @@ pub(crate) async fn serve(listener: UnixListener, rules: Rules) {
             sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let rules = rules.clone();
+        let (sandbox, ending) = (sandbox.clone(), ending.clone());
         tokio::spawn(async move {
             // Kept until a tunnel ends, too.
             let permit = Arc::new(permit);
             let answer = service_fn(|request| {
-                let (rules, permit) = (rules.clone(), permit.clone());
+                let (sandbox, permit) = (sandbox.clone(), permit.clone());
                 async move {
-                    let response = answer(&rules, request, permit).await;
+                    let response = answer(&sandbox, request, permit).await;
                     Ok::<_, std::convert::Infallible>(
                         response.unwrap_or_else(Refusal::into_response),
                     )
                 }
             });
-            let _ = server::Builder::new()
+            let serving = server::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), answer)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            let _ = ending.run_until_cancelled(serving).await;
         });
+    }
+}
+
+/// What all connections of one sandbox share.
+struct Sandbox {
+    rules: Rules,
+    ending: CancellationToken,
+    budget: Arc<Budget>,
+}
+
+/// Limits how much a sandbox can send and receive, like the network device of other sandboxes.
+#[derive(Default)]
+struct Budget(Mutex<Option<Instant>>);
+
+impl Budget {
+    /// Counts bytes that were moved, and returns when the next ones may follow.
+    fn spend(&self, bytes: usize) -> Instant {
+        let now = Instant::now();
+        let cost = Duration::from_nanos(bytes as u64 * 1_000_000_000 / BYTES_PER_SECOND);
+        let mut paid = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Unused time adds up to one second, so short bursts are fast.
+        let start = paid.map_or(now, |paid| paid.max(now));
+        *paid = Some(start + cost);
+        (start + cost).checked_sub(BURST).unwrap_or(now)
+    }
+}
+
+/// A connection to the outside that keeps to the budget.
+struct Limited<S> {
+    inner: S,
+    budget: Arc<Budget>,
+    wait: Pin<Box<Sleep>>,
+}
+
+impl<S> Limited<S> {
+    fn new(inner: S, budget: &Arc<Budget>) -> Self {
+        Self {
+            inner,
+            budget: Arc::clone(budget),
+            wait: Box::pin(sleep(Duration::ZERO)),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Limited<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.wait.as_mut().poll(context));
+        let before = buffer.filled().len();
+        ready!(Pin::new(&mut self.inner).poll_read(context, buffer))?;
+        let next = self.budget.spend(buffer.filled().len() - before);
+        self.wait.as_mut().reset(next);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Limited<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.wait.as_mut().poll(context));
+        let count = ready!(Pin::new(&mut self.inner).poll_write(context, bytes))?;
+        let next = self.budget.spend(count);
+        self.wait.as_mut().reset(next);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
     }
 }
 
@@ -213,10 +303,15 @@ fn bad_request() -> Refusal {
 }
 
 async fn answer(
-    rules: &Rules,
+    sandbox: &Sandbox,
     mut request: Request<Incoming>,
     permit: impl Send + 'static,
 ) -> Result<Response<Body>, Refusal> {
+    let Sandbox {
+        rules,
+        ending,
+        budget,
+    } = sandbox;
     let uri = request.uri().clone();
     // Refuses names with a password in front or a port that isn't a number.
     if let Some(authority) = uri.authority() {
@@ -233,11 +328,14 @@ async fn answer(
         if !rules.allows(&host) {
             return Err(not_allowed(&host));
         }
-        let mut outside = connect(&host, port).await?;
+        let mut outside = Limited::new(connect(&host, port).await?, budget);
+        let ending = ending.clone();
         let inside = upgrade::on(&mut request);
         tokio::spawn(async move {
             if let Ok(inside) = inside.await {
-                let _ = copy_bidirectional(&mut TokioIo::new(inside), &mut outside).await;
+                let mut inside = TokioIo::new(inside);
+                let tunnel = copy_bidirectional(&mut inside, &mut outside);
+                let _ = ending.run_until_cancelled(tunnel).await;
             }
             drop(permit);
         });
@@ -255,7 +353,7 @@ async fn answer(
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
         let authority = uri.authority().ok_or_else(bad_request)?.as_str();
         prepare(&mut request, path, authority)?;
-        let outside = connect(&host, port).await?;
+        let outside = Limited::new(connect(&host, port).await?, budget);
         return forward(outside, &host, request).await;
     }
 
@@ -286,11 +384,32 @@ async fn answer(
         value.set_sensitive(true);
         request.headers_mut().insert(name, value);
     }
-    let outside = connect(&host, 443).await?;
+    let outside = Limited::new(connect(&host, 443).await?, budget);
     let outside = encrypt(outside, &host)
         .await
         .map_err(|error| unreachable(&host, error))?;
-    forward(outside, &host, request).await
+    let mut response = forward(outside, &host, request).await?;
+    correct_location(response.headers_mut(), &host);
+    Ok(response)
+}
+
+/// Keeps redirects on the same host on the path that has the secret.
+fn correct_location(headers: &mut HeaderMap, host: &str) {
+    let Some(location) = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    let path = match location.strip_prefix(&format!("https://{host}")) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => rest,
+        // `//b.com` is another host.
+        None if location.starts_with('/') && !location.starts_with("//") => location,
+        _ => return,
+    };
+    if let Ok(corrected) = HeaderValue::from_str(&format!("/{host}{path}")) {
+        headers.insert(header::LOCATION, corrected);
+    }
 }
 
 /// Turns a request to the proxy into one for the host itself.
@@ -348,9 +467,9 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, Refusal> {
 }
 
 async fn encrypt(
-    stream: TcpStream,
+    stream: Limited<TcpStream>,
     host: &str,
-) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+) -> io::Result<tokio_rustls::client::TlsStream<Limited<TcpStream>>> {
     let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -579,6 +698,44 @@ mod tests {
             );
             assert!(answer.contains(reason), "{line}: {answer}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redirects_keep_the_secret() {
+        for (from, to) in [
+            ("/v1/items/", "/a.com/v1/items/"),
+            ("https://a.com/x?y", "/a.com/x?y"),
+            ("https://a.com.evil.com/", "https://a.com.evil.com/"),
+            ("//b.com/x", "//b.com/x"),
+            ("https://b.com/", "https://b.com/"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::LOCATION, HeaderValue::from_static(from));
+            correct_location(&mut headers, "a.com");
+            assert_eq!(headers[header::LOCATION], to);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sandbox_cant_use_all_of_the_bandwidth() -> io::Result<()> {
+        let budget = Arc::default();
+        let (mut far, near) = tokio::io::duplex(1024 * 1024);
+        let mut near = Limited::new(near, &budget);
+        let sending = tokio::spawn(async move {
+            let chunk = vec![0; 1024 * 1024];
+            for _ in 0..250 {
+                far.write_all(&chunk).await?;
+            }
+            io::Result::Ok(())
+        });
+        let started = Instant::now();
+        let count = tokio::io::copy(&mut near, &mut tokio::io::sink()).await?;
+        sending.await??;
+        assert_eq!(count, 250 * 1024 * 1024);
+        // The first 50 MB are a burst, and 200 MB take 4 seconds.
+        let took = started.elapsed().as_secs_f64();
+        assert!((3.5..4.5).contains(&took), "{took}");
         Ok(())
     }
 

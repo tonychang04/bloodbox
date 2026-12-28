@@ -35,6 +35,7 @@ where
         Request::WriteFile { path } => files::write(&path, &body).await,
         Request::ListFiles { path } => files::list(&path).await,
         Request::StartProcess(command) => background.start(&command),
+        Request::StartProxy => start_proxy().await,
         Request::ListProcesses => Ok(background.list()),
         Request::ReadProcess {
             id,
@@ -62,6 +63,46 @@ where
         .into()
     });
     write_message(&mut stream, &response, &body).await
+}
+
+#[cfg(target_os = "linux")]
+async fn start_proxy() -> io::Result<protocol::Reply> {
+    static STARTED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    // A restored copy may already have it.
+    STARTED
+        .get_or_try_init(|| async {
+            let listener =
+                tokio::net::TcpListener::bind(("127.0.0.1", protocol::PROXY_PORT)).await?;
+            tokio::spawn(forward_proxy(listener));
+            io::Result::Ok(())
+        })
+        .await?;
+    Ok(Response::Written.into())
+}
+
+/// Connects programs to the server's proxy.
+#[cfg(target_os = "linux")]
+async fn forward_proxy(listener: tokio::net::TcpListener) {
+    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+
+    loop {
+        let Ok((mut program, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        };
+        tokio::spawn(async move {
+            let proxy = VsockAddr::new(VMADDR_CID_HOST, protocol::PROXY_VSOCK_PORT);
+            if let Ok(mut proxy) = VsockStream::connect(proxy).await {
+                let _ = copy_bidirectional(&mut program, &mut proxy).await;
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unused_async)] // The Linux version awaits.
+async fn start_proxy() -> io::Result<protocol::Reply> {
+    Err(io::Error::other("vsock needs Linux"))
 }
 
 /// Many programs listen on only one of these addresses.
