@@ -66,7 +66,8 @@ fn connect_port(id: str, port: u16) -> std.os.Fd
 }
 
 /// Sends a request after which the connection carries something else.
-fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, VmError } {
+fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Records, Vm, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem, RecordError, VmError } {
+    let saves = Records.saves(id)
     let fd = Vm.connect(id)?
     errdefer std.sys.Net.close_quiet(move fd)
     let tx = std.bytes.Bytes.new()
@@ -74,8 +75,12 @@ fn open_stream(id: str, request: AgentRequest) -> std.os.Fd needs { Vm, std.sys.
     put_frame(mut tx, [])
     if !send_all(fd, tx) { fail backend("the sandbox stopped listening") }
     let deadline = std.sys.Clock.now() + CONNECT_MS * NS_PER_MS
-    let json = read_frame(fd, MAX_REPLY_JSON, deadline)?
-    let _ = read_frame(fd, MAX_REPLY_JSON, deadline)?
+    let answered: Result<Vec<u8>, Problem> = try {
+        let json = read_frame(fd, MAX_REPLY_JSON, deadline)?
+        let _ = read_frame(fd, MAX_REPLY_JSON, deadline)?
+        json
+    }
+    let json = match move answered { .Ok(json) => json, .Err(Problem { message, .. }) => fail why_lost(id, saves, message)? }
     let reply = std.json.decode<AgentReply>(std.text.from_utf8_lossy(json)) catch { _ => fail backend("the sandbox sent an unexpected answer") }
     if reply.kind == "error" {
         if reply.error_kind == "invalid" { fail invalid("invalid_request", reply.message) }
@@ -142,8 +147,9 @@ fn serve_preview(client: std.os.Fd, head: Head, rest: [u8], token: str)
 /// Makes the request look like it comes from inside the sandbox. Many development servers refuse other host
 /// names.
 fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest: [u8], shared: SharedPort)
-    needs { Records, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
+    needs { Records, Vm, Settings, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Problem }
 {
+    let cuts = Vm.cuts(shared.sandbox_id)
     let host = request.get("host") ?? ""
     let upgrade = request.get("upgrade")
     request.remove_hop_by_hop()
@@ -158,7 +164,7 @@ fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest:
     } else { request.set("Connection", "close") }
     let unreachable = backend("The program on port ${shared.port} didn't answer correctly.")
     let (sent, after) = (flow_of(request.to_text(), rest), std.bytes.Bytes.new())
-    let answer = match move wait_for_answer(client, socket_ends(program), mut sent, mut after, { => !link_exists(shared.token) }, { _ => {} }) {
+    let answer = match move wait_for_answer(client, socket_ends(program), mut sent, mut after, { => !link_exists(shared.token) || Vm.cuts(shared.sandbox_id) != cuts }, { _ => {} }) {
         .Whole(head) => head,
         .Broken => fail unreachable,
         .Silent => fail Problem { status: 504, code: "backend_failed", message: "The program on port ${shared.port} didn't answer in time." },
@@ -171,5 +177,5 @@ fn show_program(client: std.os.Fd, program: std.os.Fd, move request: Head, rest:
     // The address is a secret, so it shouldn't reach the websites that this page links to.
     if answer.get("referrer-policy").is_none() { answer.set("Referrer-Policy", "same-origin") }
     if !send_all(client, std.bytes.of_str(answer.to_text())) || !send_all(client, after) { return }
-    relay(socket_ends(client), socket_ends(program), move sent, { => !link_exists(shared.token) }, { _ => {} })
+    relay(socket_ends(client), socket_ends(program), move sent, { => !link_exists(shared.token) || Vm.cuts(shared.sandbox_id) != cuts }, { _ => {} })
 }

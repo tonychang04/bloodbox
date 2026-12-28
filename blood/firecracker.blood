@@ -27,7 +27,7 @@ const SAVE_MS: u64 = 300_000
 
 /// The process is 0 while the VM's disk is still being copied, and after the VM ended.
 @derive(Copy)
-struct RunningVm { slot: u32, memory_mb: u32, pid: u32, is_frozen: bool = false }
+struct RunningVm { slot: u32, memory_mb: u32, pid: u32, is_frozen: bool = false, cuts: u64 = 0 }
 
 @repr(C)
 @derive(Copy)
@@ -393,14 +393,14 @@ fn set_up(folder: str, spec: VmSpec, slot: u32, limit_ms: u64) -> AgentAnswer ne
     let network = slot_network(slot)
     let address = if spec.internet { "{\"guest\":\"${network.guest}\",\"prefix\":30,\"gateway\":\"${network.host}\"}" } else { "null" }
     let setup = "{\"now_ms\":${std.sys.Clock.wall().ns / 1_000_000},\"address\":$address}"
-    ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], limit_ms)?
+    ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], limit_ms, { => false })?
 }
 
 /// Without this, a program could think that it has the proxy and get no answer.
 fn offer_proxy(folder: str, spec: VmSpec) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError } {
     if spec.allow_hosts.is_empty() && spec.secrets.is_empty() { return }
     let too_old = VmError { reason: "this sandbox's image or snapshot is too old for allow_hosts and secrets" }
-    let answer = ask_over(connect_vm(folder, VSOCK_PORT)?, std.json.encode(AgentRequest { kind: "start_proxy" }), [], 10_000) catch { _ => fail too_old }
+    let answer = ask_over(connect_vm(folder, VSOCK_PORT)?, std.json.encode(AgentRequest { kind: "start_proxy" }), [], 10_000, { => false }) catch { _ => fail too_old }
     if answer.reply.kind != "written" { fail VmError { reason: "proxy in the sandbox: ${answer.reply.message}" } }
 }
 
@@ -439,18 +439,32 @@ fn set_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id:
     })
 }
 
+/// Saving makes the VM drop all its connections, but nobody closes them on this side.
+fn thaw(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) {
+    std.sync.Shared.with_mutex(vms, { mut all =>
+        if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { is_frozen: false, cuts: vm.cuts + 1, ..vm }) }
+    })
+}
+
+/// How often the connections of a VM were cut.
+fn cuts_of(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> u64 {
+    std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.cuts, .None => 0 } })
+}
+
 /// Not if the VM has ended, because nothing may wait for it then.
 fn is_frozen(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> bool needs { Children } {
     let is_marked = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.is_frozen, .None => false } })
     is_marked && is_alive(vms, id)
 }
 
-/// Connects to the agent. A VM that is being saved can't answer, so this waits until it goes on.
-fn connect_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str) -> std.os.Fd
+/// Connects to the agent. A VM that is being saved can't answer, so this waits until it goes on. `cuts` is from
+/// just before the connection was made.
+fn connect_agent(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folder: str, id: str, mut cuts: u64) -> std.os.Fd
     needs { Children, std.os.Libc, std.sys.Net, std.sys.Clock } fails { VmError }
 {
     loop {
         while is_frozen(vms, id) { std.sys.Clock.sleep(std.time.millis(50)) }
+        cuts = cuts_of(vms, id)
         match move (try connect_vm(folder, VSOCK_PORT)) {
             .Ok(fd) => return move fd,
             // Nothing was sent yet, so it can be tried again.
@@ -468,7 +482,7 @@ fn unfreeze(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, folde
     let refused: u64 = 0
     while refused < MAX_REFUSED && std.sys.Clock.now() < deadline && is_alive(vms, id) {
         let asked = std.sys.Clock.now()
-        if (try set_running(folder, true)).is_ok() { set_frozen(vms, id, false); return }
+        if (try set_running(folder, true)).is_ok() { thaw(vms, id); return }
         if std.sys.Clock.now() - asked < 1000 * NS_PER_MS { refused += 1 }
         std.sys.Clock.sleep(std.time.millis(100))
     }
@@ -586,9 +600,12 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
     }
 
     fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } {
-        ask_over(connect_agent(vms, "$data/vms/$id", id)?, std.json.encode(request), body, wait_ms)?
+        let cuts: u64 = 0
+        let fd = connect_agent(vms, "$data/vms/$id", id, mut cuts)?
+        ask_over(move fd, std.json.encode(request), body, wait_ms, { => cuts_of(vms, id) != cuts })?
     }
-    fn connect(id: str) -> std.os.Fd fails { VmError } { connect_agent(vms, "$data/vms/$id", id)? }
+    fn connect(id: str) -> std.os.Fd fails { VmError } { let cuts: u64 = 0; connect_agent(vms, "$data/vms/$id", id, mut cuts)? }
+    fn cuts(id: str) -> u64 { cuts_of(vms, id) }
     fn can_filter() -> bool { true }
     fn can_save() -> bool { true }
 

@@ -92,6 +92,8 @@ pub shareable service Vm {
     fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError }
     /// Connects to the agent, for requests after which the connection carries something else.
     fn connect(id: str) -> std.os.Fd from {} fails { VmError }
+    /// How often the connections of a sandbox were cut, because it was saved. Nobody closes them then.
+    fn cuts(id: str) -> u64
     /// Whether sandboxes can use the proxy to the outside.
     fn can_filter() -> bool
     /// Whether the operations below work.
@@ -218,6 +220,7 @@ pub layer Vm.Fake: Vm {
 
     fn list() -> Vec<str> { std.sync.Shared.with_mutex(state, { mut s => s.running.keys() }) }
     fn images() -> Vec<str> { ["default"] }
+    fn cuts(id: str) -> u64 { let _ = id; 0 }
     fn can_filter() -> bool { true }
     fn can_save() -> bool { true }
 
