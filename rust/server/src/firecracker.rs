@@ -282,8 +282,12 @@ impl Firecracker {
         // The VM closes its old connections when it goes on, and a new one can get lost at that moment. A busy
         // disk can also make its first steps slow. Doing this twice does no harm, so ask until it answers.
         let deadline = Instant::now() + RESTORE_TIMEOUT;
+        // A lost request is never answered, so the first tries are short. A slow VM gets more time later.
+        let mut patience = Duration::from_millis(250);
         let answer = loop {
-            match self.set_up(spec, slot).await {
+            let answer = self.set_up(spec, slot, patience).await;
+            patience = (patience * 2).min(REQUEST_TIMEOUT);
+            match answer {
                 Ok(answer) => break answer,
                 Err(error) if Instant::now() > deadline || !self.is_alive(&spec.id) => {
                     return Err(failed("setup after restoring", &error));
@@ -308,7 +312,7 @@ impl Firecracker {
     }
 
     /// Gives a restored VM the right time and address. Fails if the VM doesn't answer.
-    async fn set_up(&self, spec: &VmSpec, slot: u32) -> io::Result<Response> {
+    async fn set_up(&self, spec: &VmSpec, slot: u32, limit: Duration) -> io::Result<Response> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -329,7 +333,7 @@ impl Firecracker {
             write_message(&mut stream, &setup, &[]).await?;
             read_message(&mut stream).await
         };
-        let (answer, _) = timeout(REQUEST_TIMEOUT, asking).await??;
+        let (answer, _) = timeout(limit, asking).await??;
         Ok(answer)
     }
 

@@ -167,6 +167,16 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   started=$(date +%s%N)
   check "and resumed" running "$(api POST "/sandboxes/$base/resume" | jq -r '.state // .message')"
   echo "      resuming took $((($(date +%s%N) - started) / 1000000)) ms"
+  slowest=0 resumed=0
+  for _ in $(seq 10); do
+    api POST "/sandboxes/$base/pause" >/dev/null
+    started=$(date +%s%N)
+    [ "$(api POST "/sandboxes/$base/resume" | jq -r .state)" = running ] && resumed=$((resumed + 1))
+    took=$((($(date +%s%N) - started) / 1000000))
+    if [ "$took" -gt "$slowest" ]; then slowest=$took; fi
+  done
+  check "ten more pauses all resume" 10 "$resumed"
+  check "none of them is slow ($slowest ms)" yes "$([ "$slowest" -lt 4000 ] && echo yes || echo no)"
   check "its program goes on" 2 "$(count "$base")"
   at=$(api GET "/sandboxes/$base/processes/$loop" | jq .next_offset)
   check "a background program goes on too" tick "$(api GET "/sandboxes/$base/processes/$loop?wait_seconds=10&offset=$at" | jq -r .output | head -1)"

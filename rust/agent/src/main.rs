@@ -101,12 +101,24 @@ async fn listen_for_setup() -> io::Result<()> {
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, SETUP_PORT))?;
     loop {
-        let (stream, from) = listener.accept().await?;
-        if from.cid() == VMADDR_CID_HOST
-            && let Err(error) = bloodbox_agent::serve_setup(stream).await
-        {
-            eprintln!("bloodbox-agent: {error}");
+        // Without this helper, the sandbox could never be restored again, so it goes on after a problem.
+        let (stream, from) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                eprintln!("bloodbox-agent: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if from.cid() != VMADDR_CID_HOST {
+            continue;
         }
+        // A connection from before a pause can look open forever, so it must not hold up the next one.
+        tokio::spawn(async move {
+            if let Err(error) = bloodbox_agent::serve_setup(stream).await {
+                eprintln!("bloodbox-agent: {error}");
+            }
+        });
     }
 }
 

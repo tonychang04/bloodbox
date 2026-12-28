@@ -2,19 +2,27 @@
 
 use std::io;
 use std::process::Stdio;
+use std::time::Duration;
 
 use rustix::time::{ClockId, Timespec, clock_settime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 use crate::protocol::{Response, Setup, read_message, write_message};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+static APPLYING: Mutex<()> = Mutex::const_new(());
 
 /// Answers one [`Setup`] request.
 ///
 /// # Errors
-/// Fails if the connection breaks or the request can't be understood.
+/// Fails if the connection breaks or stays silent, or the request can't be understood.
 pub async fn serve_setup<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<()> {
-    let (setup, _): (Setup, _) = read_message(&mut stream).await?;
+    let (setup, _): (Setup, _) = timeout(READ_TIMEOUT, read_message(&mut stream)).await??;
+    // The server asks again if an answer takes long. Two at once would undo each other's steps.
+    let _one_at_a_time = APPLYING.lock().await;
     let response = match apply(&setup).await {
         Ok(()) => Response::Written,
         Err(error) => Response::Error {
