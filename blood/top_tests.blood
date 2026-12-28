@@ -45,6 +45,11 @@ test "top shows the sandboxes and does what the keys say" {
         let _ = update_top(mut s, .Output { id: s.selected_id(), title: "serve (running)", text: "late" }, work)
         assert s.title == ""
 
+        // Only problems that were never shown are told at the end.
+        for problem in ["shown", "missed"] { Watching.begin(); Watching.finish(problem) }
+        let _ = update_top(mut s, .Notice { text: "shown", bad: true }, work)
+        assert Watching.unseen() == ["missed"]
+
         // Deleting needs a second step.
         let _ = press_top(mut s, key('d'), work)
         assert work.try_recv().is_err()

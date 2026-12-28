@@ -161,8 +161,10 @@ shareable service Watching {
     /// The problem is empty if it worked.
     fn finish(problem: str)
     fn unfinished() -> u64
-    /// The problems since the last call.
-    fn take_problems() -> Vec<str>
+    /// The screen shows this problem now.
+    fn seen(problem: str)
+    /// The problems that the screen never showed.
+    fn unseen() -> Vec<str>
 }
 
 fn no_problems() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
@@ -182,13 +184,8 @@ layer Watching.Memory: Watching {
         if !problem.is_empty() { std.sync.Shared.with_mutex(problems, { mut all => all.push(problem.clone()) }) }
         std.sync.Shared.with_mutex(count, { mut n => n -= 1 })
     }
-    fn take_problems() -> Vec<str> {
-        std.sync.Shared.with_mutex(problems, { mut all =>
-            let taken = all.clone()
-            all = []
-            taken
-        })
-    }
+    fn seen(problem: str) { std.sync.Shared.with_mutex(problems, { mut all => all = [one.clone() for one in all if one != problem] }) }
+    fn unseen() -> Vec<str> { std.sync.Shared.with_mutex(problems, { mut all => all.clone() }) }
     fn unfinished() -> u64 { std.sync.Shared.with_mutex(count, { mut n => n }) }
 }
 
@@ -213,7 +210,7 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
             let is_running = match s.selected() { .Some(found) => found.state == "running", .None => false }
             if is_running && s.selected_id() == id { s.title = title; s.output = text }
         },
-        .Notice { text, bad } => { s.notice = text; s.is_bad = bad },
+        .Notice { text, bad } => { Watching.seen(text); s.notice = text; s.is_bad = bad },
         .Confirmed => {
             let doomed = match s.deleting { .Some(found) => found.id.clone(), .None => return .None }
             if ask_for(mut s, .Delete { id: doomed }, "Deleting...", work) { s.deleting = .None }
@@ -363,14 +360,13 @@ fn run_top(c: Client) -> u8
         )
         // What was asked for still happens, but a server that doesn't answer can't keep this open. Once it has a
         // request, it finishes it even if nobody waits.
-        let _seen = Watching.take_problems()
         if Watching.unfinished() > 0 { std.sys.Stdio.eprintln("bloodbox: finishing what you asked for...") }
         for _ in 0..QUIT_SECONDS * 20 {
             if Watching.unfinished() == 0 { break }
             std.sys.Clock.sleep(std.time.millis(50))
         }
         // The screen is gone, so problems have to be told here.
-        for problem in Watching.take_problems() {
+        for problem in Watching.unseen() {
             std.sys.Stdio.eprintln("bloodbox: ${terminal.sanitize(problem)}")
             status = 1
         }
