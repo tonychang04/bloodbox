@@ -10,6 +10,7 @@ pub mod live;
 pub mod orchestrator;
 pub mod outbound;
 pub mod preview;
+pub mod public_url;
 pub mod sandboxes;
 mod shell;
 pub mod store;

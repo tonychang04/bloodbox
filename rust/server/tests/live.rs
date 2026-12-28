@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use bloodbox::api::{ApiKey, router};
 use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::public_url::PublicUrl;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Sandbox, State, Store};
 use bloodbox::{preview, web};
@@ -86,7 +87,7 @@ impl Server {
         let store = Store::in_memory().unwrap();
         let sandboxes = Sandboxes::new(store.clone(), backend, LIMITS);
         let key = ApiKey::new(KEY).unwrap();
-        let previews: web::PublicUrl = "http://preview.test".parse().unwrap();
+        let previews: PublicUrl = "http://preview.test".parse().unwrap();
         let site = web::router(sandboxes.clone(), key.clone(), None, previews.clone());
         let app = router(sandboxes.clone(), key, previews.clone()).merge(site);
         let app = preview::attach(app, sandboxes, previews);

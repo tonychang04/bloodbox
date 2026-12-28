@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::http::remove_hop_by_hop;
 use crate::orchestrator::Orchestrator;
+use crate::public_url::PublicUrl;
 use crate::sandboxes::{Error, Sandboxes};
-use crate::web::PublicUrl;
 
 /// Each link can be used by this many connections at once, so one visitor can't use up the server.
 const MAX_CONNECTIONS: usize = 64;
