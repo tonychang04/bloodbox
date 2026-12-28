@@ -137,6 +137,9 @@ pub shareable service Records {
     fn unshare_port(sandbox_id: str, port: u16) fails { RecordError }
 }
 
+/// The reason of a sandbox that may be completely saved, which the next start of the server finds out.
+const STOPPED_WHILE_PAUSING: str = "the sandbox stopped while it was being paused"
+
 const SCHEMA: str = "CREATE TABLE IF NOT EXISTS sandboxes(id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"
 
 /// Each step runs once. `user_version` counts the steps a database already has. The Rust version has the
@@ -420,7 +423,7 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     fn stop_expired(now: str) fails { RecordError } {
         try {
             let _ = std.sync.Shared.with_mutex(lock, { mut db =>
-                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE state IN ('running', 'failed') AND NOT pause_on_timeout AND expires_at <> '' AND expires_at <= ?", [text(now)])?
+                db.exec_params("UPDATE sandboxes SET state = 'stopping', reason = '' WHERE (state = 'running' AND NOT pause_on_timeout OR state = 'failed' AND NOT (pause_on_timeout AND reason = ?)) AND expires_at <> '' AND expires_at <= ?", [text(STOPPED_WHILE_PAUSING), text(now)])?
             })
         } catch { e => fail broken(e) }
     }

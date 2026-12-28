@@ -59,7 +59,7 @@ Only the Firecracker backend can do these. All three save the sandbox's memory, 
 | Action | What happens |
 |---|---|
 | Pause | The VM is saved and ends. Its CPUs, memory and network device are free for others. It doesn't expire. |
-| Pause when its time is up | With `pause_on_timeout`, a sandbox is paused then instead of deleted. If that fails, for example because the disk is full, it goes on for 5 minutes and it's tried again. Such a sandbox is never deleted because of its time, not even if it failed. |
+| Pause when its time is up | With `pause_on_timeout`, a sandbox is paused then instead of deleted. If that fails, for example because the disk is full, it goes on for 5 minutes and it's tried again. |
 | Resume | The saved VM continues in a new process, possibly on another network device. |
 | Snapshot | A copy is saved. The sandbox stops for a moment while its memory is written. |
 | Fork | A temporary snapshot, and new sandboxes that start from it. Makes all copies or none. |

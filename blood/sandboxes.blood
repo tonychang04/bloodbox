@@ -410,7 +410,7 @@ fn pause_if_over(id: str, over_at: str) -> Sandbox needs { Records, Vm, Busy, Se
             if Vm.list()?.contains(id) {
                 let _ = Records.change(id, "pausing", "running", "")?
             } else {
-                let _ = Records.change(id, "pausing", "failed", "the sandbox stopped while it was being paused")?
+                let _ = Records.change(id, "pausing", "failed", STOPPED_WHILE_PAUSING)?
             }
             fail backend("could not pause: $reason")
         }
@@ -599,7 +599,8 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
             // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
             // delete what was saved.
             let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
-            if state == "" || state == "starting" || state == "failed" {
+            // Only if it still runs: stopping one that just ended while it was being paused would delete its save.
+            if (state == "" || state == "starting" || state == "failed") && Vm.list()?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
             }

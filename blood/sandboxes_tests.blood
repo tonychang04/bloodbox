@@ -181,6 +181,17 @@ test "a lost answer is explained" {
     }
 }
 
+test "only a sandbox that may be saved outlives its time" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        for (id, reason) in [("crashed", "the VM stopped"), ("saved", STOPPED_WHILE_PAUSING)] {
+            let _ = Records.insert([Sandbox { id: id.clone(), state: "failed", reason: reason.clone(), expires_at: "2026-01-01T00:00:00Z", pause_on_timeout: true }], [], SMALL)?
+        }
+        clean_up()?
+        assert state_of("crashed")? == "gone"
+        assert state_of("saved")? == "failed"
+    }
+}
+
 test "a sandbox goes on for a while if nothing more can be saved" {
     provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(Limits { max_saved: 0, ..SMALL }, "http://preview.localhost:8080", "") } {
         let _ = Records.insert([Sandbox { id: "over", state: "running", expires_at: "2026-01-01T00:00:00Z", pause_on_timeout: true }], [], SMALL)?
