@@ -48,6 +48,7 @@ impl Browser {
                 sandboxes,
                 ApiKey::new(KEY).unwrap(),
                 Some("https://box.test".parse().unwrap()),
+                "https://preview.test".parse().unwrap(),
             ),
             host: "box.test",
             cookie: String::new(),

@@ -1,20 +1,30 @@
+use std::fs;
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
+
+use bloodbox_agent::Background;
+use tokio::io::{copy_bidirectional, join, stdin, stdout};
+use tokio::net::{UnixListener, UnixStream};
+
+/// Where the agent of a container listens. Any user of the container may use it, because they are all
+/// the same person.
+const SOCKET: &str = "/tmp/.bloodbox-agent.sock";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
-        // One request over stdin and stdout, for `docker exec`.
-        Some("--stdio") => {
-            bloodbox_agent::serve(tokio::io::join(tokio::io::stdin(), tokio::io::stdout())).await
-        }
+        // The main program of a container.
+        Some("--unix") => listen_unix().await,
+        // Connects stdin and stdout to the agent of this container, for `docker exec`.
+        Some("--stdio") => bridge().await,
         Some("--vsock") => listen().await,
         // Runs as root in a microVM, next to `--vsock`.
         Some("--setup") => listen_for_setup().await,
-        // Shows that the agent can run here.
-        Some("--check") => Ok(()),
+        // Waits until the agent of this container answers.
+        Some("--check") => check().await,
         _ => Err(io::Error::other(
-            "usage: bloodbox-agent --stdio | --vsock | --setup | --check",
+            "usage: bloodbox-agent --vsock | --setup | --unix | --stdio | --check",
         )),
     };
     match result {
@@ -24,6 +34,40 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn listen_unix() -> io::Result<()> {
+    // A container that was stopped and started again still has the old one.
+    let _ = fs::remove_file(SOCKET);
+    let listener = UnixListener::bind(SOCKET)?;
+    let background = Background::default();
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let background = background.clone();
+        tokio::spawn(async move {
+            if let Err(error) = bloodbox_agent::serve(stream, &background).await {
+                eprintln!("bloodbox-agent: {error}");
+            }
+        });
+    }
+}
+
+async fn bridge() -> io::Result<()> {
+    let mut agent = UnixStream::connect(SOCKET).await?;
+    copy_bidirectional(&mut join(stdin(), stdout()), &mut agent).await?;
+    Ok(())
+}
+
+async fn check() -> io::Result<()> {
+    let mut tries = 0;
+    while let Err(error) = UnixStream::connect(SOCKET).await {
+        tries += 1;
+        if tries == 100 {
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 /// Only the server may change the clock and the address, not programs in the sandbox.
@@ -49,10 +93,12 @@ async fn listen() -> io::Result<()> {
     use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, VSOCK_PORT))?;
+    let background = Background::default();
     loop {
         let (stream, _) = listener.accept().await?;
+        let background = background.clone();
         tokio::spawn(async move {
-            if let Err(error) = bloodbox_agent::serve(stream).await {
+            if let Err(error) = bloodbox_agent::serve(stream, &background).await {
                 eprintln!("bloodbox-agent: {error}");
             }
         });

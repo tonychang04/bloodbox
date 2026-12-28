@@ -7,28 +7,17 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
 use crate::protocol::{Command, MAX_OUTPUT_BYTES, Reply, Response};
 
 /// How long to wait for more output after the command exits. A background process it started may
 /// hold the pipes open forever.
-const OUTPUT_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const OUTPUT_GRACE: Duration = Duration::from_millis(250);
 
 pub async fn run(command: Command) -> io::Result<Reply> {
-    let mut process = tokio::process::Command::new("/bin/sh");
-    process
-        .arg("-c")
-        .arg(&command.command)
-        .envs(&command.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    if let Some(cwd) = &command.cwd {
-        process.current_dir(cwd);
-    }
-    let mut child = process.spawn()?;
+    let mut child = spawn(&command)?;
     let id = child.id();
     let stdout = Output::default();
     let stderr = Output::default();
@@ -79,9 +68,26 @@ pub async fn run(command: Command) -> io::Result<Reply> {
     })
 }
 
+/// Starts a command in its own process group.
+pub(crate) fn spawn(command: &Command) -> io::Result<Child> {
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process
+        .arg("-c")
+        .arg(&command.command)
+        .envs(&command.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if let Some(cwd) = &command.cwd {
+        process.current_dir(cwd);
+    }
+    process.spawn()
+}
+
 /// Kills the command, its process group and everything it started. Some programs, like `timeout`,
 /// put their children in a group of their own.
-fn kill_all(id: u32) {
+pub(crate) fn kill_all(id: u32) {
     let pid = |id: u32| i32::try_from(id).ok().and_then(Pid::from_raw);
     let started = descendants(id);
     // Processes may have exited just now, so failing is fine.

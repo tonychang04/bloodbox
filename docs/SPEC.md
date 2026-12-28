@@ -18,7 +18,7 @@ code reviewers catch, miss or get wrong on the same pull requests.
 | Host | One Linux server with KVM |
 | Isolation | One Firecracker microVM per sandbox. Docker containers are for development only. |
 | Users | One admin with one API key |
-| Website | A public landing page and a private control panel, made on the server with no JavaScript |
+| Website | A public landing page and a private control panel, made on the server. Only the terminal page needs JavaScript. |
 | Internet in sandboxes | On by default, with limits |
 | Languages | Everything we write is Rust, except the Blood version. Firecracker and Linux are used as they are. |
 
@@ -35,7 +35,8 @@ code reviewers catch, miss or get wrong on the same pull requests.
 VMs. Setting up the network once at boot made that unnecessary, so nothing that faces the web has root.
 
 **One agent for all backends.** The server sends the agent one request per connection: over vsock to a
-microVM, or through `docker exec` to a container. The agent's answers aren't trusted, and their size is
+microVM, or through `docker exec` to a container. After some requests, the connection then carries a
+terminal, or the bytes of a program in the sandbox. The agent's answers aren't trusted, and their size is
 limited.
 
 ## States
@@ -75,6 +76,18 @@ Only the Firecracker backend can do these. All three save the sandbox's memory, 
   the same state in all copies, so start such programs after forking.
 - A save only works with the same Firecracker version and the same kind of CPU.
 
+### Background programs, terminals and shared ports
+
+- **Background programs** belong to the agent, so they go on when a client leaves. The agent keeps at least
+  the newest 1 MB of output of each. A client asks for output from an offset, so it can miss nothing and ask
+  again.
+- **Terminals** are WebSockets. Each one is a new shell, which ends when the client leaves.
+- **Shared ports** get an address with a secret random token, such as
+  `https://3f9c….preview.example.com`. The server passes requests on through the agent, so this also works
+  for sandboxes without internet, and nothing can connect to a sandbox directly.
+- **Preview pages are not trusted.** They have their own addresses, so a browser keeps them apart from the
+  control panel. The API and the panel never answer on a preview address.
+
 **Only one server** can use a database or a data folder at a time.
 
 **Clean-up** runs at startup and every 15 seconds. It compares the records with the VMs that are really
@@ -93,6 +106,7 @@ Restarting the server stops all microVMs, but paused sandboxes and snapshots sta
 | Paused sandboxes and snapshots | 10 | Set by the admin |
 | Command time | 60 seconds | 10 minutes |
 | Command output | 1 MB each for stdout and stderr | Same |
+| Background programs per sandbox | 32 at once | Same |
 | File size | 5 MB | 5 MB |
 
 ### Overselling
@@ -113,7 +127,7 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 - Private address ranges and cloud metadata addresses are blocked.
 - Email ports (25, 465 and 587) are blocked.
 - Bandwidth and new connections are limited per sandbox.
-- Nothing can connect in to a sandbox.
+- Nothing can connect in to a sandbox, except through a link that the admin makes for one port.
 
 ## Security
 
@@ -122,7 +136,7 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 - The server listens on `127.0.0.1` only. Caddy or nginx handles TLS in front of it.
 - Commands run as a normal user inside the microVM.
 - Signing in to the control panel sets a random session cookie that scripts can't read. Forms from other
-  websites are refused.
+  websites are refused, and so are terminal connections from them.
 
 **Known gaps**
 
@@ -131,9 +145,10 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 - Docker sandboxes share the server's kernel and can reach its network, and their disk use isn't limited.
 - A program that detaches itself completely from its command can outlive the time limit. It still ends
   with its sandbox.
+- Preview pages of different sandboxes can set cookies for each other, unless the preview domain is on the
+  [public suffix list](https://publicsuffix.org).
 - There's one key for everything, and no limit on sign-in attempts. The key is too long to guess.
 
 ## Not in v0.1
 
-Billing, user accounts, more than one server, GPUs, a live terminal and incoming connections
-to sandboxes.
+Billing, user accounts, more than one server, GPUs.

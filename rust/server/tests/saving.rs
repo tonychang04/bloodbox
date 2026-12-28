@@ -114,7 +114,11 @@ impl Server {
     fn new() -> Self {
         let (store, backend) = (Store::in_memory().unwrap(), Backend::default());
         let sandboxes = Sandboxes::new(store.clone(), backend.clone(), LIMITS);
-        let api = router(sandboxes.clone(), ApiKey::new(KEY).unwrap());
+        let api = router(
+            sandboxes.clone(),
+            ApiKey::new(KEY).unwrap(),
+            "http://preview.test".parse().unwrap(),
+        );
         Self {
             api,
             sandboxes,

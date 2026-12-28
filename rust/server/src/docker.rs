@@ -86,9 +86,10 @@ impl Orchestrator for Docker {
             network,
             "--mount",
             &agent,
+            "--entrypoint",
+            AGENT,
             &image,
-            "sleep",
-            "infinity",
+            "--unix",
         ])
         .await;
         let ready = match started {

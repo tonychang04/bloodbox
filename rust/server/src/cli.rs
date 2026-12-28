@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox_agent::protocol::MAX_FILE_BYTES;
+use bloodbox_agent::protocol::{MAX_FILE_BYTES, Process};
 use clap::{Args, Subcommand};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use ureq::http::{Request, Response};
 use ureq::{Agent, Body};
 
+use crate::live::Output;
 use crate::sandboxes::CommandResult;
+use crate::shell;
 use crate::store::{Sandbox, Snapshot};
 
 /// Longer than the longest command a server runs.
@@ -32,6 +34,30 @@ pub enum Command {
     Ls,
     /// Run a command in a sandbox and exit with its exit code
     Exec(Exec),
+    /// Open a shell in a sandbox. It ends when you type `exit`
+    Shell { id: String },
+    /// Start a program in the background and print its number
+    Start(Start),
+    /// List background programs
+    Ps { id: String },
+    /// Print the output of a background program
+    Logs {
+        id: String,
+        process: u32,
+        /// Wait for more until the program ends
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Stop a background program and everything it started
+    Stop { id: String, process: u32 },
+    /// Print a secret link to a web server in a sandbox. Anyone with the link can open it
+    Share {
+        id: String,
+        port: u16,
+        /// Remove the link
+        #[arg(long)]
+        remove: bool,
+    },
     /// Copy a file. One side is a path in a sandbox, like `ID:/work/file`
     Cp { from: String, to: String },
     /// Keep a sandbox for at least this many minutes from now
@@ -119,6 +145,20 @@ pub struct Exec {
     #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=600))]
     timeout: u32,
     /// The command. Several words are run as they are; a single one can be a whole shell script
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct Start {
+    id: String,
+    /// Set an environment variable, like NAME=value
+    #[arg(short, long, value_parser = parse_env)]
+    env: Vec<(String, String)>,
+    /// The folder to run in
+    #[arg(short, long)]
+    cwd: Option<String>,
+    /// The command. One argument is run as a shell script, and several are passed on unchanged
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
@@ -263,6 +303,20 @@ fn try_run(command: Command) -> Result<ExitCode> {
             }
         }
         Command::Exec(exec) => return run_command(&client, exec),
+        Command::Shell { id } => return shell::run(&client.url, &client.key, &sandbox(&id)),
+        command @ (Command::Start(_)
+        | Command::Ps { .. }
+        | Command::Logs { .. }
+        | Command::Stop { .. }) => programs(&client, command)?,
+        Command::Share { id, port, remove } => {
+            let path = format!("{}/ports", sandbox(&id));
+            if remove {
+                client.send("DELETE", &format!("{path}/{port}"), &[])?;
+            } else {
+                let shared: Value = client.json("POST", &path, &json!({ "port": port }))?;
+                println!("{}", shared["url"].as_str().unwrap_or_default());
+            }
+        }
         Command::Cp { from, to } => copy(&client, &from, &to)?,
         Command::Extend { id, minutes } => {
             let body = json!({ "timeout_minutes": minutes });
@@ -331,14 +385,7 @@ fn sandbox(id: &str) -> String {
 }
 
 fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
-    let command = match exec.command.as_slice() {
-        [script] => script.clone(),
-        words => words
-            .iter()
-            .map(|word| quote(word))
-            .collect::<Vec<_>>()
-            .join(" "),
-    };
+    let command = shell_command(&exec.command);
     let body = json!({
         "command": command,
         "env": exec.env.into_iter().collect::<BTreeMap<_, _>>(),
@@ -361,6 +408,67 @@ fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
     }
     let code = result.exit_code.and_then(|code| u8::try_from(code).ok());
     Ok(code.map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// The commands for background programs.
+fn programs(client: &Client, command: Command) -> Result<()> {
+    match command {
+        Command::Start(new) => {
+            let body = json!({
+                "command": shell_command(&new.command),
+                "env": new.env.into_iter().collect::<BTreeMap<_, _>>(),
+                "cwd": new.cwd,
+            });
+            let path = format!("{}/processes", sandbox(&new.id));
+            println!("{}", client.json::<Process>("POST", &path, &body)?.id);
+        }
+        Command::Ps { id } => {
+            let path = format!("{}/processes", sandbox(&id));
+            println!("{:>4}  {:<10}  COMMAND", "ID", "STATE");
+            for found in client.json::<Vec<Process>>("GET", &path, &Value::Null)? {
+                let state = match (found.running, found.exit_code) {
+                    (true, _) => "running".to_owned(),
+                    (false, Some(code)) => format!("exit {code}"),
+                    (false, None) => "killed".to_owned(),
+                };
+                println!("{:>4}  {state:<10}  {}", found.id, found.command);
+            }
+        }
+        Command::Logs {
+            id,
+            process,
+            follow,
+        } => logs(
+            client,
+            &format!("{}/processes/{process}", sandbox(&id)),
+            follow,
+        )?,
+        Command::Stop { id, process } => {
+            let path = format!("{}/processes/{process}", sandbox(&id));
+            client.send("DELETE", &path, &[])?;
+        }
+        _ => return Err("this isn't about a program".into()),
+    }
+    Ok(())
+}
+
+/// Asks for the next part of the output again and again.
+fn logs(client: &Client, path: &str, follow: bool) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    let mut offset = 0;
+    let wait = if follow { 20 } else { 0 };
+    loop {
+        let path = format!("{path}?offset={offset}&wait_seconds={wait}");
+        let next: Output = client.json("GET", &path, &Value::Null)?;
+        stdout
+            .write_all(next.output.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| error.to_string())?;
+        if next.output.is_empty() && !(follow && next.process.running) {
+            return Ok(());
+        }
+        offset = next.next_offset;
+    }
 }
 
 fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
@@ -418,6 +526,17 @@ fn encode(text: &str) -> String {
             _ => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+/// One argument is a script. Several are a program and its arguments.
+fn shell_command(words: &[String]) -> String {
+    match words {
+        [script] => script.clone(),
+        words => {
+            let quoted: Vec<_> = words.iter().map(|word| quote(word)).collect();
+            quoted.join(" ")
+        }
+    }
 }
 
 /// Quotes a word for `/bin/sh`.

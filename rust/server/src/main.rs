@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fs::{File, TryLockError};
+use std::future::IntoFuture;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,13 +13,16 @@ use bloodbox::firecracker::Firecracker;
 use bloodbox::orchestrator::{FakeOrchestrator, Orchestrator};
 use bloodbox::sandboxes::Sandboxes;
 use bloodbox::store::Store;
-use bloodbox::{api, web};
+use bloodbox::{api, preview, web};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio_util::sync::CancellationToken;
 
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(15);
+/// How long running requests may take after the server is asked to stop.
+const LAST_ANSWERS: Duration = Duration::from_secs(10);
 
 /// Self-hosted sandboxes for AI agents
 ///
@@ -146,16 +150,31 @@ async fn serve(
         "bloodbox: http://127.0.0.1:{} ({backend} backend)",
         config.port
     );
-    let site = web::router(sandboxes.clone(), config.key.clone(), config.public_url);
-    let app = api::router(sandboxes.clone(), config.key).merge(site);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
-        })
-        .await?;
+    let previews = config.preview_url;
+    let site = web::router(
+        sandboxes.clone(),
+        config.key.clone(),
+        config.public_url,
+        previews.clone(),
+    );
+    let app = api::router(sandboxes.clone(), config.key, previews.clone()).merge(site);
+    let app = preview::attach(app, sandboxes.clone(), previews);
+    let stopping = CancellationToken::new();
+    let stop = stopping.clone().cancelled_owned();
+    let serving = axum::serve(listener, app).with_graceful_shutdown(stop);
+    let signals = async {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        stopping.cancel();
+        // Some answers never end, such as the output of a program that keeps running.
+        sleep(LAST_ANSWERS).await;
+    };
+    tokio::select! {
+        result = serving.into_future() => result?,
+        () = signals => {}
+    }
     cleaner.abort();
     sandboxes.finish_work().await;
     Ok(())

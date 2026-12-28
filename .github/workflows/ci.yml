@@ -91,7 +91,7 @@ jobs:
           key=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
           echo "::add-mask::$key"
           echo "BLOODBOX_API_KEY=$key" >> "$GITHUB_ENV"
-      - run: sudo --preserve-env=BLOODBOX_API_KEY BLOODBOX_CLI="$PWD/rust/target/release/bloodbox" scripts/e2e.sh ${{ matrix.backend }}
+      - run: sudo --preserve-env=BLOODBOX_API_KEY BLOODBOX_CLI="$PWD/rust/target/release/bloodbox" timeout 600 scripts/e2e.sh ${{ matrix.backend }}
       - name: Logs
         if: failure()
         run: |

@@ -107,7 +107,8 @@ fn sandboxes<O: Orchestrator>(orchestrator: O) -> (Sandboxes<O>, Store) {
 }
 
 fn serve<O: Orchestrator>(sandboxes: &Sandboxes<O>) -> Router {
-    router(sandboxes.clone(), ApiKey::new(KEY).unwrap())
+    let previews = "http://preview.test".parse().unwrap();
+    router(sandboxes.clone(), ApiKey::new(KEY).unwrap(), previews)
 }
 
 fn api(orchestrator: impl Orchestrator) -> (Router, Store) {

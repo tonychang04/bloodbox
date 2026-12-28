@@ -19,7 +19,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
 )";
 
 /// Each step runs once. `user_version` counts the steps a database already has.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
     ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
     ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default';
@@ -36,6 +36,14 @@ const MIGRATIONS: [&str; 2] = [
         cpus INTEGER NOT NULL,
         memory_mb INTEGER NOT NULL,
         internet INTEGER NOT NULL
+    );
+    ",
+    "
+    CREATE TABLE ports(
+        token TEXT PRIMARY KEY,
+        sandbox_id TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        UNIQUE(sandbox_id, port)
     );
     ",
 ];
@@ -141,6 +149,24 @@ impl Snapshot {
             cpus: row.get("cpus")?,
             memory_mb: row.get("memory_mb")?,
             internet: row.get("internet")?,
+        })
+    }
+}
+
+/// A port of a sandbox that anyone with the token can open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Port {
+    pub token: String,
+    pub sandbox_id: String,
+    pub port: u16,
+}
+
+impl Port {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            token: row.get("token")?,
+            sandbox_id: row.get("sandbox_id")?,
+            port: row.get("port")?,
         })
     }
 }
@@ -652,17 +678,87 @@ impl Store {
         .await
     }
 
-    /// Removes the record of a stopped sandbox. Does nothing in any other state.
+    /// Records a link to a port and returns it, or the one that already exists. Returns `None` if the
+    /// sandbox is gone.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn share_port(&self, new: Port) -> Result<Option<Port>, StoreError> {
+        self.run(move |db| {
+            let transaction = db.transaction()?;
+            transaction.execute(
+                "INSERT INTO ports(token, sandbox_id, port) SELECT ?1, id, ?3 FROM sandboxes
+                 WHERE id = ?2 ON CONFLICT(sandbox_id, port) DO NOTHING",
+                params![new.token, new.sandbox_id, new.port],
+            )?;
+            let shared = transaction
+                .query_row(
+                    "SELECT * FROM ports WHERE sandbox_id = ?1 AND port = ?2",
+                    params![new.sandbox_id, new.port],
+                    Port::from_row,
+                )
+                .optional()?;
+            transaction.commit()?;
+            Ok(shared)
+        })
+        .await
+    }
+
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn find_port(&self, token: String) -> Result<Option<Port>, StoreError> {
+        self.run(move |db| {
+            db.query_row(
+                "SELECT * FROM ports WHERE token = ?1",
+                [token],
+                Port::from_row,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Lists the shared ports of a sandbox, lowest first.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn ports(&self, sandbox_id: String) -> Result<Vec<Port>, StoreError> {
+        self.run(move |db| {
+            db.prepare("SELECT * FROM ports WHERE sandbox_id = ?1 ORDER BY port")?
+                .query_map([sandbox_id], Port::from_row)?
+                .collect()
+        })
+        .await
+    }
+
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn unshare_port(&self, sandbox_id: String, port: u16) -> Result<(), StoreError> {
+        self.run(move |db| {
+            db.execute(
+                "DELETE FROM ports WHERE sandbox_id = ?1 AND port = ?2",
+                params![sandbox_id, port],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes the record of a stopped sandbox and its links. Does nothing in any other state.
     ///
     /// # Errors
     /// Fails if the database does.
     pub async fn remove(&self, id: String) -> Result<(), StoreError> {
         self.run(move |db| {
-            db.execute(
+            let transaction = db.transaction()?;
+            let removed = transaction.execute(
                 "DELETE FROM sandboxes WHERE id = ?1 AND state = ?2",
                 params![id, State::Stopping],
             )?;
-            Ok(())
+            if removed == 1 {
+                transaction.execute("DELETE FROM ports WHERE sandbox_id = ?1", [&id])?;
+            }
+            transaction.commit()
         })
         .await
     }

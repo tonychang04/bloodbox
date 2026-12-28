@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,11 +13,12 @@ use bloodbox_agent::protocol::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 
 use crate::config::memory_mb;
-use crate::orchestrator::{Orchestrator, VmError, VmSpec};
+use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use crate::store::{BeginStop, Insert, Move, Sandbox, Snapshot, State, Store, StoreError, Usage};
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30;
@@ -31,7 +33,7 @@ const MAX_CPUS: u32 = 8;
 const MIN_MEMORY_MB: u32 = 128;
 const MAX_MEMORY_MB: u32 = 16 * 1024;
 /// How long the agent may take on top of the command's own time limit.
-const AGENT_GRACE: Duration = Duration::from_secs(10);
+pub(crate) const AGENT_GRACE: Duration = Duration::from_secs(10);
 
 /// What the server may promise to all sandboxes together, after overselling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -730,24 +732,13 @@ impl<O: Orchestrator> Sandboxes<O> {
             let message = format!("timeout_seconds must be from 1 to {MAX_COMMAND_SECONDS}");
             return Err(invalid("invalid_timeout", message));
         }
-        let has_nul = |text: &String| text.contains('\0');
-        let bad_env = |(name, value): (&String, &String)| {
-            name.is_empty() || name.contains('=') || has_nul(name) || has_nul(value)
-        };
-        if new.command.trim().is_empty()
-            || has_nul(&new.command)
-            || new.cwd.as_ref().is_some_and(has_nul)
-            || new.env.iter().any(bad_env)
-        {
-            let message = "command, cwd or env is empty or has characters that aren't allowed";
-            return Err(invalid("invalid_command", message));
-        }
         let command = Command {
             command: new.command,
             env: new.env,
             cwd: new.cwd,
             timeout_seconds,
         };
+        validate_command(&command)?;
         let limit = Duration::from_secs(timeout_seconds.into());
         let (response, body) = self.ask(id, Request::Exec(command), &[], limit).await?;
         let Response::Exec {
@@ -808,42 +799,33 @@ impl<O: Orchestrator> Sandboxes<O> {
         }
     }
 
-    async fn ask(
+    pub(crate) fn store(&self) -> &Store {
+        &self.0.store
+    }
+
+    /// Connects to the agent of a running sandbox.
+    pub(crate) async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, Error> {
+        self.running(id).await?;
+        Ok(self.0.orchestrator.connect(id).await?)
+    }
+
+    pub(crate) async fn ask(
         &self,
         id: &str,
         request: Request,
         body: &[u8],
         limit: Duration,
     ) -> Result<(Response, Vec<u8>), Error> {
-        self.running(id).await?;
-        let mut stream = self.0.orchestrator.connect(id).await?;
+        let mut stream = self.connect(id).await?;
         let asking = async {
             write_message(&mut stream, &request, body).await?;
             read_message(&mut stream).await
         };
-        let (response, body) = timeout(limit + AGENT_GRACE, asking)
-            .await
-            .map_err(|_| Error::Backend("the sandbox did not answer in time".into()))?
-            .map_err(|error| Error::Backend(format!("the sandbox did not answer: {error}")))?;
-        match response {
-            Response::Error {
-                kind: ErrorKind::NotFound,
-                message,
-            } => Err(Error::NotFound(message)),
-            Response::Error {
-                kind: ErrorKind::Invalid,
-                message,
-            } => Err(invalid("invalid_request", message)),
-            Response::Error {
-                kind: ErrorKind::Other,
-                message,
-            } => Err(Error::Backend(message)),
-            response => Ok((response, body)),
-        }
+        answer(timeout(limit + AGENT_GRACE, asking).await)
     }
 
     /// Why something can't be done with this sandbox now.
-    async fn why_not(&self, id: &str) -> Error {
+    pub(crate) async fn why_not(&self, id: &str) -> Error {
         match self.get(id).await {
             Ok(found) => Error::Conflict {
                 code: match found.state {
@@ -1013,6 +995,39 @@ fn no_room(answer: Insert, limits: Limits) -> Result<(), Error> {
     }
 }
 
+pub(crate) fn validate_command(command: &Command) -> Result<(), Error> {
+    let has_nul = |text: &String| text.contains('\0');
+    let bad_env = |(name, value): (&String, &String)| {
+        name.is_empty() || name.contains('=') || has_nul(name) || has_nul(value)
+    };
+    if command.command.trim().is_empty()
+        || has_nul(&command.command)
+        || command.cwd.as_ref().is_some_and(has_nul)
+        || command.env.iter().any(bad_env)
+    {
+        let message = "command, cwd or env is empty or has characters that aren't allowed";
+        return Err(invalid("invalid_command", message));
+    }
+    Ok(())
+}
+
+/// Turns what came back from the agent into an answer or an error.
+pub(crate) fn answer(
+    result: Result<io::Result<(Response, Vec<u8>)>, Elapsed>,
+) -> Result<(Response, Vec<u8>), Error> {
+    let (response, body) = result
+        .map_err(|_| Error::Backend("the sandbox did not answer in time".into()))?
+        .map_err(|error| Error::Backend(format!("the sandbox did not answer: {error}")))?;
+    match response {
+        Response::Error { kind, message } => Err(match kind {
+            ErrorKind::NotFound => Error::NotFound(message),
+            ErrorKind::Invalid => invalid("invalid_request", message),
+            ErrorKind::Other => Error::Backend(message),
+        }),
+        response => Ok((response, body)),
+    }
+}
+
 fn validate_name(name: &str) -> Result<(), Error> {
     let allowed = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
     if name.len() > MAX_NAME_LEN || !name.bytes().all(allowed) {
@@ -1053,7 +1068,7 @@ fn absolute(path: &str) -> Result<String, Error> {
     }
 }
 
-fn invalid(code: &'static str, message: impl Into<String>) -> Error {
+pub(crate) fn invalid(code: &'static str, message: impl Into<String>) -> Error {
     Error::Invalid {
         code,
         message: message.into(),
@@ -1082,7 +1097,7 @@ fn busy(found: &Sandbox) -> Error {
     }
 }
 
-fn unexpected() -> Error {
+pub(crate) fn unexpected() -> Error {
     Error::Backend("the sandbox sent an unexpected answer".into())
 }
 

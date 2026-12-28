@@ -4,22 +4,27 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use bloodbox_agent::protocol::{FileEntry, MAX_FILE_BYTES};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use bloodbox_agent::protocol::{FileEntry, MAX_FILE_BYTES, Process, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use crate::live::{NewProcess, Output};
 use crate::orchestrator::Orchestrator;
+use crate::preview;
 use crate::sandboxes::{
     CommandResult, Error, Fork, NewCommand, NewSandbox, NewSnapshot, Sandboxes, ServerInfo,
 };
-use crate::store::{Sandbox, Snapshot};
+use crate::store::{Port, Sandbox, Snapshot};
+use crate::web::PublicUrl;
 
 const MIN_KEY_LEN: usize = 32;
 const MAX_JSON_BYTES: usize = 256 * 1024;
@@ -89,14 +94,18 @@ impl Error {
 }
 
 /// Builds the API. Only `/healthz` works without the key.
-pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
+pub fn router<O: Orchestrator>(
+    sandboxes: Sandboxes<O>,
+    key: ApiKey,
+    previews: PublicUrl,
+) -> Router {
     let files = get(read_file::<O>)
         .put(write_file::<O>)
         .layer(DefaultBodyLimit::max(MAX_FILE_BYTES));
     Router::new()
         .route("/v1/server", get(info::<O>))
         .route("/v1/sandboxes", get(list::<O>).post(create::<O>))
-        .route("/v1/sandboxes/{id}", get(show::<O>).delete(delete::<O>))
+        .route("/v1/sandboxes/{id}", get(show::<O>).delete(remove::<O>))
         .route("/v1/sandboxes/{id}/extend", post(extend::<O>))
         .route("/v1/sandboxes/{id}/pause", post(pause::<O>))
         .route("/v1/sandboxes/{id}/resume", post(resume::<O>))
@@ -107,6 +116,24 @@ pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
             "/v1/snapshots/{id}",
             get(show_snapshot::<O>).delete(delete_snapshot::<O>),
         )
+        .route(
+            "/v1/sandboxes/{id}/processes",
+            get(list_processes::<O>).post(start_process::<O>),
+        )
+        .route(
+            "/v1/sandboxes/{id}/processes/{process}",
+            get(read_process::<O>).delete(stop_process::<O>),
+        )
+        .route(
+            "/v1/sandboxes/{id}/processes/{process}/follow",
+            get(follow_process::<O>),
+        )
+        .route("/v1/sandboxes/{id}/terminal", get(terminal::<O>))
+        .route(
+            "/v1/sandboxes/{id}/ports",
+            get(list_ports::<O>).post(share_port::<O>),
+        )
+        .route("/v1/sandboxes/{id}/ports/{port}", delete(unshare_port::<O>))
         .route("/v1/sandboxes/{id}/exec", post(exec::<O>))
         .route("/v1/sandboxes/{id}/files", files)
         .route("/v1/sandboxes/{id}/files/list", get(list_files::<O>))
@@ -115,6 +142,7 @@ pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .fallback(|| async { ApiError::from(Error::NotFound("route not found".into())) })
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+        .layer(Extension(previews))
         .with_state(sandboxes)
 }
 
@@ -177,7 +205,7 @@ async fn create<O: Orchestrator>(
     Ok((StatusCode::CREATED, Json(api.create(new).await?)))
 }
 
-async fn delete<O: Orchestrator>(State(api): Service<O>, id: Id) -> Result<StatusCode, ApiError> {
+async fn remove<O: Orchestrator>(State(api): Service<O>, id: Id) -> Result<StatusCode, ApiError> {
     let Path(id) = id?;
     api.delete(&id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -273,6 +301,146 @@ async fn exec<O: Orchestrator>(
     Ok(Json(api.exec(&id, command).await?))
 }
 
+type ProcessPath = Result<Path<(String, u32)>, PathRejection>;
+
+async fn start_process<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+    body: Body,
+) -> Result<(StatusCode, Json<Process>), ApiError> {
+    let Path(id) = id?;
+    let new: NewProcess = parse(&body?)?;
+    let started = api.start_process(&id, new).await?;
+    Ok((StatusCode::CREATED, Json(started)))
+}
+
+async fn list_processes<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+) -> Result<Json<Vec<Process>>, ApiError> {
+    let Path(id) = id?;
+    Ok(Json(api.processes(&id).await?))
+}
+
+#[derive(Deserialize)]
+struct OutputQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    wait_seconds: u32,
+}
+
+async fn read_process<O: Orchestrator>(
+    State(api): Service<O>,
+    path: ProcessPath,
+    query: Result<Query<OutputQuery>, QueryRejection>,
+) -> Result<Json<Output>, ApiError> {
+    let Path((id, process)) = path?;
+    let Query(OutputQuery {
+        offset,
+        wait_seconds,
+    }) = query.map_err(|_| bad_query("offset and wait_seconds must be whole numbers"))?;
+    let output = api.read_process(&id, process, offset, wait_seconds).await?;
+    Ok(Json(output))
+}
+
+async fn follow_process<O: Orchestrator>(
+    State(api): Service<O>,
+    path: ProcessPath,
+) -> Result<Response, ApiError> {
+    let Path((id, process)) = path?;
+    let output = api.follow_process(&id, process).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    Ok((headers, axum::body::Body::from_stream(output)).into_response())
+}
+
+async fn stop_process<O: Orchestrator>(
+    State(api): Service<O>,
+    path: ProcessPath,
+) -> Result<Json<Process>, ApiError> {
+    let Path((id, process)) = path?;
+    Ok(Json(api.stop_process(&id, process).await?))
+}
+
+async fn terminal<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+    size: Result<Query<Size>, QueryRejection>,
+    socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = id?;
+    let Query(size) = size.map_err(|_| bad_query("add ?cols=80&rows=24"))?;
+    let socket = socket.map_err(|_| bad_query("this route needs a WebSocket"))?;
+    Ok(crate::terminal::upgrade(socket, &api, &id, size).await?)
+}
+
+#[derive(Serialize)]
+struct SharedPort {
+    port: u16,
+    url: String,
+}
+
+impl SharedPort {
+    fn new(shared: &Port, previews: &PublicUrl) -> Self {
+        Self {
+            port: shared.port,
+            url: preview::link(previews, &shared.token),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareRequest {
+    port: u16,
+}
+
+async fn share_port<O: Orchestrator>(
+    State(api): Service<O>,
+    Extension(previews): Extension<PublicUrl>,
+    id: Id,
+    body: Body,
+) -> Result<(StatusCode, Json<SharedPort>), ApiError> {
+    let Path(id) = id?;
+    let ShareRequest { port } = parse(&body?)?;
+    let shared = api.share_port(&id, port).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SharedPort::new(&shared, &previews)),
+    ))
+}
+
+async fn list_ports<O: Orchestrator>(
+    State(api): Service<O>,
+    Extension(previews): Extension<PublicUrl>,
+    id: Id,
+) -> Result<Json<Vec<SharedPort>>, ApiError> {
+    let Path(id) = id?;
+    let shared = api.ports(&id).await?;
+    let ports = shared.iter().map(|port| SharedPort::new(port, &previews));
+    Ok(Json(ports.collect()))
+}
+
+async fn unshare_port<O: Orchestrator>(
+    State(api): Service<O>,
+    path: Result<Path<(String, u16)>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Path((id, port)) = path?;
+    api.unshare_port(&id, port).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn bad_query(message: &str) -> ApiError {
+    let message = message.to_owned();
+    ApiError::Sandbox(Error::Invalid {
+        code: "invalid_request",
+        message,
+    })
+}
+
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
@@ -335,7 +503,7 @@ impl From<BytesRejection> for ApiError {
 
 impl From<PathRejection> for ApiError {
     fn from(_: PathRejection) -> Self {
-        let message = "the sandbox ID isn't valid".into();
+        let message = "an ID or number in the address isn't valid".into();
         Self::Sandbox(Error::Invalid {
             code: "invalid_id",
             message,

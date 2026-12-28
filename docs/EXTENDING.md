@@ -26,7 +26,8 @@ sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
 Then use it with `bloodbox create --image data`. No restart is needed. For bigger Firecracker
 disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
 
-To start from another image, it needs `/bin/sh` and a user with ID 1000. Docker also needs `sleep`.
+To start from another image, it needs `/bin/sh` and a user with ID 1000. Terminals need `setsid` from
+`util-linux`.
 Firecracker also needs `tini`, `iproute2`, `mount`, `util-linux`, `hostname` and the usual core tools,
 and its build tells you if one is missing.
 
@@ -84,6 +85,14 @@ server is up, works without it.
 | Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. |
 | List, get, delete | `GET /v1/sandboxes`, `GET` or `DELETE /v1/sandboxes/{id}` | |
 | Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
+| Start a background program | `POST /v1/sandboxes/{id}/processes` | `command`, and optionally `env`, `cwd` |
+| List background programs | `GET /v1/sandboxes/{id}/processes` | |
+| Read its output | `GET /v1/sandboxes/{id}/processes/{n}?offset=0&wait_seconds=20` | Ask again with `next_offset` |
+| Follow its output until it ends | `GET /v1/sandboxes/{id}/processes/{n}/follow` | |
+| Stop it | `DELETE /v1/sandboxes/{id}/processes/{n}` | |
+| Open a terminal | `GET /v1/sandboxes/{id}/terminal?cols=80&rows=24` | [A WebSocket](#terminals) |
+| Share a port | `POST /v1/sandboxes/{id}/ports` | `port`. Answers with a secret `url`. |
+| List or remove links | `GET /v1/sandboxes/{id}/ports`, `DELETE /v1/sandboxes/{id}/ports/{port}` | |
 | Read or write a file | `GET` or `PUT /v1/sandboxes/{id}/files?path=/...` | The file, up to 5 MB |
 | List a folder | `GET /v1/sandboxes/{id}/files/list?path=/...` | |
 | Keep it for at least this long from now | `POST /v1/sandboxes/{id}/extend` | `timeout_minutes` |
@@ -97,5 +106,8 @@ server is up, works without it.
 Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can
 change.
 
-To start something that keeps running, such as a web server, put it in the background:
-`nohup python3 -m http.server > log.txt 2>&1 &`.
+### Terminals
+
+Binary messages carry what is typed and shown. Send the size as text when it changes:
+`{"cols":100,"rows":30}`. When the shell ends, the server closes the connection with a reason like
+`exit code 0`.

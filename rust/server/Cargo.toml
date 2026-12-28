@@ -8,10 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio", "ws"] }
 bloodbox-agent.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 maud = { version = "0.28.0", features = ["axum"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix.workspace = true
@@ -20,6 +23,7 @@ serde_json.workspace = true
 subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio.workspace = true
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 ureq = "3.6.1"
 

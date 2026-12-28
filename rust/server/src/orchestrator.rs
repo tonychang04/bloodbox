@@ -10,7 +10,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bloodbox_agent::protocol::{
-    ErrorKind, FileEntry, Request, Response, read_message, write_message,
+    ErrorKind, FileEntry, Process, Request, Response, TerminalFrame, read_message, write_message,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -104,6 +104,7 @@ type FakeFiles = HashMap<String, BTreeMap<String, Vec<u8>>>;
 pub struct FakeOrchestrator {
     files: Arc<Mutex<FakeFiles>>,
     saved: Arc<Mutex<FakeFiles>>,
+    programs: Arc<Mutex<HashMap<String, Vec<Process>>>>,
 }
 
 impl FakeOrchestrator {
@@ -182,7 +183,47 @@ impl FakeOrchestrator {
                 let entries = entries.into_values().collect();
                 (Response::Files { entries }, Vec::new())
             }
+            Request::Terminal(_) => (Response::Started, Vec::new()),
+            Request::Connect { port } => {
+                let message = format!("nothing listens on port {port} of a fake sandbox");
+                let kind = ErrorKind::Invalid;
+                (Response::Error { kind, message }, Vec::new())
+            }
+            request => self
+                .answer_programs(id, request)
+                .unwrap_or_else(|| missing("no such process")),
         }
+    }
+}
+
+impl FakeOrchestrator {
+    /// Every fake program prints its command and ends.
+    fn answer_programs(&self, id: &str, request: Request) -> Option<(Response, Vec<u8>)> {
+        let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = programs.entry(id.to_owned()).or_default();
+        let find = |id: u32| all.iter().find(|program| program.id == id).cloned();
+        Some(match request {
+            Request::StartProcess(command) => {
+                let program = Process {
+                    id: u32::try_from(all.len()).ok()? + 1,
+                    command: command.command,
+                    running: false,
+                    exit_code: Some(0),
+                };
+                all.push(program.clone());
+                (Response::Process(program), Vec::new())
+            }
+            Request::ListProcesses => (Response::Processes { all: all.clone() }, Vec::new()),
+            Request::StopProcess { id } => (Response::Process(find(id)?), Vec::new()),
+            Request::ReadProcess { id, offset, .. } => {
+                let process = find(id)?;
+                let output = format!("fake: {}\n", process.command).into_bytes();
+                let skip = usize::try_from(offset).ok()?.min(output.len());
+                let new = output[skip..].to_vec();
+                (Response::ProcessOutput { process, offset }, new)
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -251,8 +292,17 @@ impl Orchestrator for FakeOrchestrator {
         let id = id.to_owned();
         tokio::spawn(async move {
             let (request, body) = read_message(&mut there).await?;
+            let is_terminal = matches!(request, Request::Terminal(_));
             let (response, body) = fake.answer(&id, request, body);
             write_message(&mut there, &response, &body).await?;
+            // A fake terminal only repeats what is typed.
+            if is_terminal {
+                loop {
+                    if let typed @ TerminalFrame::Data(_) = TerminalFrame::read(&mut there).await? {
+                        typed.write(&mut there).await?;
+                    }
+                }
+            }
             io::Result::Ok(())
         });
         Ok(Box::new(here))

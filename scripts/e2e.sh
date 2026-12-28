@@ -85,6 +85,33 @@ if [ -n "${BLOODBOX_CLI:-}" ]; then
   check "and deletes" 404 "$(status GET "/sandboxes/$cli")"
 fi
 
+# Background programs, shared ports and terminals work the same with every backend.
+server=$(api POST "/sandboxes/$first/processes" -d '{"command":"echo started; exec python3 -um http.server 8000"}' | jq .id)
+output() { api GET "/sandboxes/$first/processes/$1?wait_seconds=10&offset=${2:-0}" | jq -r .output; }
+check "a background program starts" started "$(output "$server" | head -1)"
+link=$(api POST "/sandboxes/$first/ports" -d '{"port":8000}' | jq -r .url)
+page() { curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: ${link#http://}" "$url/"; }
+for _ in $(seq 20); do [ "$(page)" = 200 ] && break; sleep 0.5; done
+check "its web page opens with the link" 200 "$(page)"
+check "and not with another one" 404 "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Host: 0${link#http://?}" "$url/")"
+check "its output goes on" 1 "$(output "$server" 8 | grep -c 'GET / HTTP')"
+api DELETE "/sandboxes/$first/processes/$server" >/dev/null
+check "it can be stopped" 502 "$(page)"
+check "and is listed as ended" false "$(api GET "/sandboxes/$first/processes" | jq '.[0].running')"
+api DELETE "/sandboxes/$first/ports/8000"
+check "a removed link doesn't work" 404 "$(page)"
+if [ -n "${BLOODBOX_CLI:-}" ]; then
+  # `script` gives the command a terminal. Ctrl-C has to reach the program in the sandbox.
+  code=0
+  { sleep 3; printf 'tty; sleep 60\r'; sleep 2; printf '\003'; sleep 1; printf 'stty size; exit 9\r'; sleep 3; } |
+    timeout 30 script -qec "stty cols 101 rows 31; '$BLOODBOX_CLI' shell $first" /dev/null >"$work/shell" || code=$?
+  check "the shell passes on its exit code" 9 "$code"
+  check "it is a real terminal" 1 "$(grep -c '^/dev/pts/' "$work/shell")"
+  check "it knows its size" 1 "$(grep -c '^31 101' "$work/shell")"
+  id=$("$BLOODBOX_CLI" start "$first" 'echo one; sleep 1; echo two')
+  check "the command line follows a program" "one two" "$("$BLOODBOX_CLI" logs -f "$first" "$id" | xargs)"
+fi
+
 reach() { run "$1" "curl -s -m 5 -o /dev/null $2 && echo reached || echo blocked" | head -1; }
 check "a sandbox can reach the internet" reached "$(reach "$first" https://example.com)"
 offline=$(create '{"name":"offline","internet":false}')
@@ -126,6 +153,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   count() { run "$1" 'curl -s -m 5 http://127.0.0.1:9125/; echo' | head -1; }
   clock() { local ahead; ahead=$(($(run "$1" 'date +%s' | head -1) - $(date +%s))); [ "${ahead#-}" -le 2 ] && echo right || echo "$ahead s off"; }
   vms() { pgrep -xc firecracker || true; }
+  loop=$(api POST "/sandboxes/$base/processes" -d '{"command":"while sleep 1; do echo tick; done"}' | jq .id)
   check "a program counts in memory" 1 "$(count "$base")"
   before=$(vms)
   started=$(date +%s%N)
@@ -140,6 +168,8 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "and resumed" running "$(api POST "/sandboxes/$base/resume" | jq -r '.state // .message')"
   echo "      resuming took $((($(date +%s%N) - started) / 1000000)) ms"
   check "its program goes on" 2 "$(count "$base")"
+  at=$(api GET "/sandboxes/$base/processes/$loop" | jq .next_offset)
+  check "a background program goes on too" tick "$(api GET "/sandboxes/$base/processes/$loop?wait_seconds=10&offset=$at" | jq -r .output | head -1)"
   check "its clock is right" right "$(clock "$base")"
   check "it can reach the internet" reached "$(reach "$base" https://example.com)"
   check "it has a new address" different "$([ "$(address "$base")" = "$(address "$other")" ] && echo same || echo different)"

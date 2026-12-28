@@ -16,6 +16,8 @@ $ bloodbox rm "$id"
 
 - **Sandboxes:** create one in about a second, choose its size and image, and give it a time limit.
 - **Commands and files:** run anything, with a time limit, and read or write files.
+- **A live terminal:** open a shell in your browser or with `bloodbox shell`.
+- **Background programs and links:** start a web server, follow its output, and share it with a secret link.
 - **Pause, save and fork:** freeze a sandbox with its running programs, continue it later, or start
   copies of it. Needs the Firecracker backend.
 - **A closed network:** microVMs reach the internet, but not your server, each other or your private
@@ -24,8 +26,7 @@ $ bloodbox rm "$id"
 - **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
 - **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
 
-It doesn't have GPUs, user accounts, several servers or incoming connections to
-sandboxes.
+It doesn't have GPUs, user accounts or several servers.
 
 ## Try it
 

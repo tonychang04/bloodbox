@@ -24,6 +24,8 @@ pub struct Config {
     pub limits: Limits,
     /// Where the website is opened from other machines.
     pub public_url: Option<PublicUrl>,
+    /// Shared ports get addresses below this one.
+    pub preview_url: PublicUrl,
 }
 
 impl Config {
@@ -36,21 +38,30 @@ impl Config {
             .ok_or("set BLOODBOX_API_KEY to at least 32 visible ASCII characters, with no spaces or line breaks")?;
         let host_cpus =
             available_parallelism().map_or(1, |count| u32::try_from(count.get()).unwrap_or(1));
-        let public_url = match env::var("BLOODBOX_PUBLIC_URL") {
-            Ok(url) if url.is_empty() => None,
-            Ok(url) => Some(
-                url.parse()
-                    .map_err(|error| format!("BLOODBOX_PUBLIC_URL: {error}"))?,
-            ),
-            Err(env::VarError::NotPresent) => None,
-            Err(error) => return Err(format!("BLOODBOX_PUBLIC_URL: {error}")),
+        let port = setting("BLOODBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get();
+        let public_url = url("BLOODBOX_PUBLIC_URL")?;
+        let preview_url = match url("BLOODBOX_PREVIEW_URL")? {
+            Some(url) => url,
+            // Browsers send all names below `localhost` to this machine.
+            None => format!("http://preview.localhost:{port}").parse()?,
         };
+        if public_url
+            .as_ref()
+            .is_some_and(|panel| panel.is_below(&preview_url))
+        {
+            return Err(
+                "BLOODBOX_PREVIEW_URL: must not contain BLOODBOX_PUBLIC_URL, because sandboxes \
+                        could then pretend to be the control panel"
+                    .into(),
+            );
+        }
         let cpus = setting("BLOODBOX_CPUS", host_cpus)?;
         let memory_mb = setting("BLOODBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;
         Ok(Self {
             key,
             public_url,
-            port: setting("BLOODBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get(),
+            preview_url,
+            port,
             db_path: env::var_os("BLOODBOX_DB").map_or_else(|| "bloodbox.db".into(), PathBuf::from),
             backend: setting("BLOODBOX_BACKEND", "fake".to_owned())?,
             agent_path: setting(
@@ -66,6 +77,18 @@ impl Config {
                 max_saved: setting("BLOODBOX_MAX_SAVED", 10)?,
             },
         })
+    }
+}
+
+fn url(name: &str) -> Result<Option<PublicUrl>, String> {
+    match env::var(name) {
+        Ok(url) if url.is_empty() => Ok(None),
+        Ok(url) => {
+            let parsed = url.parse().map_err(|error| format!("{name}: {error}"))?;
+            Ok(Some(parsed))
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("{name}: {error}")),
     }
 }
 

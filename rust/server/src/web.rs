@@ -1,6 +1,6 @@
 //! The website: a public landing page and a control panel for the admin.
 //!
-//! Pages are made on the server and need no JavaScript.
+//! Pages are made on the server. Only the terminal needs JavaScript.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -9,21 +9,26 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::rejection::{FormRejection, PathRejection, QueryRejection};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use bloodbox_agent::protocol::{Process, Size};
 use maud::{DOCTYPE, Html, html};
 use serde::Deserialize;
 
 use crate::api::ApiKey;
+use crate::live::NewProcess;
 use crate::orchestrator::Orchestrator;
+use crate::preview;
 use crate::sandboxes::{
     CommandResult, DEFAULT_TIMEOUT_MINUTES, Error, Fork, MAX_TIMEOUT_MINUTES, NewCommand,
     NewSandbox, NewSnapshot, Sandboxes, ServerInfo, random_hex,
 };
-use crate::store::{Sandbox, Snapshot, State as SandboxState};
+use crate::store::{Port, Sandbox, Snapshot, State as SandboxState};
 
 const COOKIE: &str = "bloodbox_session";
 const SESSION: Duration = Duration::from_hours(12);
@@ -32,15 +37,32 @@ const MAX_SESSIONS: usize = 100;
 const MAX_FORM_BYTES: usize = 1024 * 1024;
 const REPOSITORY: &str = "https://github.com/tonychang04/bloodbox";
 const STYLE: &str = include_str!("style.css");
+const TERMINAL: &str = include_str!("assets/terminal.js");
+const XTERM: &str = include_str!("assets/xterm.js");
+const XTERM_FIT: &str = include_str!("assets/addon-fit.js");
+const XTERM_STYLE: &str = include_str!("assets/xterm.css");
 /// Pages load nothing but their own stylesheet and can't be framed.
 const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; \
                       base-uri 'none'; frame-ancestors 'none'";
 
+/// Only the terminal page runs scripts. xterm.js sets styles from its script.
+const TERMINAL_POLICY: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
+                               style-src 'self' 'unsafe-inline'; img-src 'self'; \
+                               form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
 /// The address people use to open the website, such as `https://sandboxes.example.com`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicUrl {
-    https: bool,
-    host: String,
+    pub(crate) https: bool,
+    pub(crate) host: String,
+}
+
+impl PublicUrl {
+    /// Whether this is `other` or one of its subdomains.
+    pub(crate) fn is_below(&self, other: &Self) -> bool {
+        let name = |url: &Self| url.host.split(':').next().unwrap_or_default().to_owned();
+        format!(".{}", name(self)).ends_with(&format!(".{}", name(other)))
+    }
 }
 
 impl FromStr for PublicUrl {
@@ -147,6 +169,7 @@ struct Web<O> {
     key: ApiKey,
     sessions: Sessions,
     hosts: Hosts,
+    previews: PublicUrl,
 }
 
 impl<O> Clone for Web<O> {
@@ -156,6 +179,7 @@ impl<O> Clone for Web<O> {
             key: self.key.clone(),
             sessions: self.sessions.clone(),
             hosts: self.hosts.clone(),
+            previews: self.previews.clone(),
         }
     }
 }
@@ -168,17 +192,35 @@ pub fn router<O: Orchestrator>(
     sandboxes: Sandboxes<O>,
     key: ApiKey,
     public_url: Option<PublicUrl>,
+    previews: PublicUrl,
 ) -> Router {
     let web = Web {
         sandboxes,
         key,
         sessions: Sessions::default(),
         hosts: Hosts(public_url),
+        previews,
     };
     Router::new()
         .route("/app", get(overview::<O>).post(create::<O>))
         .route("/app/sandboxes/{id}", get(sandbox::<O>).post(run::<O>))
         .route("/app/sandboxes/{id}/extend", post(extend::<O>))
+        .route("/app/sandboxes/{id}/terminal", get(terminal_page::<O>))
+        .route(
+            "/app/sandboxes/{id}/terminal/socket",
+            get(terminal_socket::<O>),
+        )
+        .route("/app/sandboxes/{id}/processes", post(start_process::<O>))
+        .route("/app/sandboxes/{id}/processes/{process}", get(process::<O>))
+        .route(
+            "/app/sandboxes/{id}/processes/{process}/stop",
+            post(stop_process::<O>),
+        )
+        .route("/app/sandboxes/{id}/ports", post(share_port::<O>))
+        .route(
+            "/app/sandboxes/{id}/ports/{port}/delete",
+            post(unshare_port::<O>),
+        )
         .route("/app/sandboxes/{id}/pause", post(pause::<O>))
         .route("/app/sandboxes/{id}/resume", post(resume::<O>))
         .route("/app/sandboxes/{id}/fork", post(fork::<O>))
@@ -194,7 +236,23 @@ pub fn router<O: Orchestrator>(
         .route("/", get(landing))
         .route("/login", get(login_page).post(login::<O>))
         .route("/logout", post(logout::<O>))
-        .route("/style.css", get(style))
+        .route("/style.css", get(|| async { asset("text/css", STYLE) }))
+        .route(
+            "/xterm.css",
+            get(|| async { asset("text/css", XTERM_STYLE) }),
+        )
+        .route(
+            "/xterm.js",
+            get(|| async { asset("text/javascript", XTERM) }),
+        )
+        .route(
+            "/addon-fit.js",
+            get(|| async { asset("text/javascript", XTERM_FIT) }),
+        )
+        .route(
+            "/terminal.js",
+            get(|| async { asset("text/javascript", TERMINAL) }),
+        )
         .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
         .layer(middleware::from_fn_with_state(web.hosts.clone(), protect))
         .with_state(web)
@@ -213,8 +271,10 @@ async fn protect(State(hosts): State<Hosts>, request: Request, next: Next) -> Re
         error_page(StatusCode::FORBIDDEN, message)
     };
     let headers = response.headers_mut();
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(POLICY));
     for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "same-origin"),
     ] {
@@ -255,12 +315,12 @@ async fn require_session(
     }
 }
 
-async fn style() -> impl IntoResponse {
+fn asset(kind: &str, content: &'static str) -> impl IntoResponse {
     let headers = [
-        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-        (header::CACHE_CONTROL, "public, max-age=300"),
+        (header::CONTENT_TYPE, format!("{kind}; charset=utf-8")),
+        (header::CACHE_CONTROL, "public, max-age=300".to_owned()),
     ];
-    (headers, STYLE)
+    (headers, content)
 }
 
 fn page(title: &str, signed_in: bool, body: &Html) -> Html {
@@ -320,7 +380,12 @@ macro_rules! bad_request {
         }
     )*};
 }
-bad_request!(FormRejection, PathRejection, QueryRejection);
+bad_request!(
+    FormRejection,
+    PathRejection,
+    QueryRejection,
+    WebSocketUpgradeRejection
+);
 
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
@@ -359,6 +424,10 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
             div {
                 h2 { "A closed network" }
                 p { "Sandboxes reach the internet, but not your server, each other or your private network." }
+            }
+            div {
+                h2 { "See it running" }
+                p { "Open a terminal in your browser, or share a web server from a sandbox with a link." }
             }
             div {
                 h2 { "Pause, save and fork" }
@@ -613,8 +682,95 @@ fn save_card(path: &str) -> Html {
     }
 }
 
+/// What the page of a running sandbox shows about its inside.
+#[derive(Default)]
+struct Inside {
+    processes: Vec<Process>,
+    /// Port numbers and their links.
+    ports: Vec<(u16, String)>,
+}
+
+impl<O: Orchestrator> Web<O> {
+    async fn inside(&self, found: &Sandbox) -> Result<Inside, Error> {
+        let processes = if found.state == SandboxState::Running {
+            // The page should still open if the sandbox doesn't answer, so that it can be deleted.
+            self.sandboxes
+                .processes(&found.id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let ports = self.sandboxes.ports(&found.id).await?;
+        let link = |port: Port| (port.port, preview::link(&self.previews, &port.token));
+        Ok(Inside {
+            processes,
+            ports: ports.into_iter().map(link).collect(),
+        })
+    }
+}
+
+fn process_card(path: &str, all: &[Process]) -> Html {
+    html! {
+        section.card {
+            h2 { "Background programs" }
+            @if !all.is_empty() {
+                ul.plain {
+                    @for program in all {
+                        li {
+                            a href={ (path) "/processes/" (program.id) } { code { (program.command) } }
+                            " " (process_state(program))
+                        }
+                    }
+                }
+            }
+            form.row method="post" action={ (path) "/processes" } {
+                label for="program" { "Start one" }
+                input #program name="command" required placeholder="python3 -m http.server 8000";
+                button.quiet { "Start" }
+            }
+        }
+    }
+}
+
+fn process_state(program: &Process) -> Html {
+    html! {
+        @if program.running { span.badge.running { "running" } }
+        @else if let Some(code) = program.exit_code { span.badge { "ended with exit code " (code) } }
+        @else { span.badge { "killed" } }
+    }
+}
+
+fn port_card(path: &str, ports: &[(u16, String)]) -> Html {
+    html! {
+        section.card {
+            h2 { "Share a web server" }
+            p.small { "Anyone with the link can open it, until you remove it." }
+            @if !ports.is_empty() {
+                ul.plain {
+                    @for (port, url) in ports {
+                        li.row {
+                            "Port " (port) ": "
+                            a href=(url) target="_blank" rel="noopener noreferrer" { (url) }
+                            form method="post" action={ (path) "/ports/" (port) "/delete" } {
+                                button.quiet aria-label={ "Remove the link to port " (port) } { "Remove" }
+                            }
+                        }
+                    }
+                }
+            }
+            form.row method="post" action={ (path) "/ports" } {
+                label for="port" { "Port" }
+                input #port type="number" name="port" min="1" max="65535" required placeholder="8000";
+                button.quiet { "Make a link" }
+            }
+        }
+    }
+}
+
 fn sandbox_page(
     found: &Sandbox,
+    inside: &Inside,
     can_save: bool,
     command: &str,
     result: Option<&CommandResult>,
@@ -644,7 +800,10 @@ fn sandbox_page(
                     textarea #command name="command" rows="3" required spellcheck="false" { (command) }
                     button { "Run" }
                 }
+                p { a href={ (path) "/terminal" } { "Open a terminal" } }
             }
+            (process_card(&path, &inside.processes))
+            (port_card(&path, &inside.ports))
             section.card {
                 h2 { "Download a file" }
                 form.row method="get" action={ (path) "/file" } {
@@ -704,7 +863,9 @@ fn output(result: &CommandResult) -> Html {
 async fn sandbox<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Html, WebError> {
     let Path(id) = id?;
     let found = web.sandboxes.get(&id).await?;
-    Ok(sandbox_page(&found, web.sandboxes.can_save(), "", None))
+    let inside = web.inside(&found).await?;
+    let can_save = web.sandboxes.can_save();
+    Ok(sandbox_page(&found, &inside, can_save, "", None))
 }
 
 #[derive(Deserialize)]
@@ -727,8 +888,15 @@ async fn run<O: Orchestrator>(
     };
     let result = web.sandboxes.exec(&id, new).await?;
     let found = web.sandboxes.get(&id).await?;
+    let inside = web.inside(&found).await?;
     let can_save = web.sandboxes.can_save();
-    Ok(sandbox_page(&found, can_save, &command, Some(&result)))
+    Ok(sandbox_page(
+        &found,
+        &inside,
+        can_save,
+        &command,
+        Some(&result),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -744,6 +912,127 @@ async fn extend<O: Orchestrator>(
     let (Path(id), Form(ExtendForm { timeout_minutes })) = (id?, form?);
     let found = web.sandboxes.extend(&id, timeout_minutes).await?;
     Ok(Redirect::to(&format!("/app/sandboxes/{}", found.id)))
+}
+
+async fn terminal_page<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Response, WebError> {
+    let Path(id) = id?;
+    let found = web.sandboxes.get(&id).await?;
+    let body = html! {
+        p { a href={ "/app/sandboxes/" (id) } { "← " (display_name(&found)) } }
+        div #terminal {}
+        noscript { p.notice { "The terminal needs JavaScript." } }
+        link rel="stylesheet" href="/xterm.css";
+        script src="/xterm.js" {}
+        script src="/addon-fit.js" {}
+        script src="/terminal.js" {}
+    };
+    let title = format!("Terminal of {} · bloodbox", display_name(&found));
+    let policy = [(header::CONTENT_SECURITY_POLICY, TERMINAL_POLICY)];
+    Ok((policy, page(&title, true, &body)).into_response())
+}
+
+/// Browsers don't stop other websites from opening a WebSocket, so this checks where it comes from.
+async fn terminal_socket<O: Orchestrator>(
+    State(web): Site<O>,
+    headers: HeaderMap,
+    id: Id,
+    size: Result<Query<Size>, QueryRejection>,
+    socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, WebError> {
+    let (Path(id), Query(size), socket) = (id?, size?, socket?);
+    if !is_same_site(&headers) {
+        let message = "This connection comes from another website.";
+        return Ok(error_page(StatusCode::FORBIDDEN, message));
+    }
+    Ok(crate::terminal::upgrade(socket, &web.sandboxes, &id, size).await?)
+}
+
+async fn start_process<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<CommandForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(CommandForm { command })) = (id?, form?);
+    let new = NewProcess {
+        command,
+        env: std::collections::BTreeMap::new(),
+        cwd: None,
+    };
+    let started = web.sandboxes.start_process(&id, new).await?;
+    let path = format!("/app/sandboxes/{id}/processes/{}", started.id);
+    Ok(Redirect::to(&path))
+}
+
+type ProcessPath = Result<Path<(String, u32)>, PathRejection>;
+
+async fn process<O: Orchestrator>(
+    State(web): Site<O>,
+    path: ProcessPath,
+) -> Result<Html, WebError> {
+    let Path((id, process)) = path?;
+    let found = web.sandboxes.get(&id).await?;
+    // The newest output matters most, so read on until there is no more.
+    let mut shown = web.sandboxes.read_process(&id, process, 0, 0).await?;
+    // A program could print faster than this reads.
+    for _ in 0..16 {
+        let next = shown.next_offset;
+        let more = web.sandboxes.read_process(&id, process, next, 0).await?;
+        if more.output.is_empty() {
+            shown.process = more.process;
+            break;
+        }
+        shown = more;
+    }
+    let body = html! {
+        p { a href={ "/app/sandboxes/" (id) } { "← " (display_name(&found)) } }
+        h1 { code { (shown.process.command) } }
+        p { (process_state(&shown.process)) }
+        div.output { @if shown.output.is_empty() { p.small { "No output yet." } } @else { pre { (shown.output) } } }
+        p.row {
+            a.button.quiet href="" { "Show new output" }
+        }
+        @if shown.process.running {
+            form method="post" action={ "/app/sandboxes/" (id) "/processes/" (process) "/stop" } {
+                button.danger { "Stop" }
+            }
+        }
+    };
+    Ok(page("Background program · bloodbox", true, &body))
+}
+
+async fn stop_process<O: Orchestrator>(
+    State(web): Site<O>,
+    path: ProcessPath,
+) -> Result<Redirect, WebError> {
+    let Path((id, process)) = path?;
+    web.sandboxes.stop_process(&id, process).await?;
+    Ok(Redirect::to(&format!(
+        "/app/sandboxes/{id}/processes/{process}"
+    )))
+}
+
+#[derive(Deserialize)]
+struct PortForm {
+    port: u16,
+}
+
+async fn share_port<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<PortForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(PortForm { port })) = (id?, form?);
+    web.sandboxes.share_port(&id, port).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{id}")))
+}
+
+async fn unshare_port<O: Orchestrator>(
+    State(web): Site<O>,
+    path: Result<Path<(String, u16)>, PathRejection>,
+) -> Result<Redirect, WebError> {
+    let Path((id, port)) = path?;
+    web.sandboxes.unshare_port(&id, port).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{id}")))
 }
 
 async fn pause<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Redirect, WebError> {

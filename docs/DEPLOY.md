@@ -63,6 +63,37 @@ bloodbox only listens on `127.0.0.1`, so nothing outside can reach it yet.
 
   From other machines, set `BLOODBOX_URL=https://sandboxes.example.com` for the command line.
 
+### Links to web servers in sandboxes
+
+Links work on the server itself without any setup, because browsers send `*.localhost` to their own
+machine. This also works through an SSH tunnel to the same port.
+
+To open links from anywhere, give them **a domain of their own**, such as `example-previews.com`. Sandbox
+pages aren't trusted, so don't use a domain that has your other websites on it.
+
+1. Point `*.example-previews.com` at the server.
+2. Get one wildcard certificate for all links. Caddy does this through your DNS provider, with
+   [a plugin](https://caddyserver.com/docs/automatic-https#dns-challenge) for it. With Cloudflare, run
+   `sudo caddy add-package github.com/caddy-dns/cloudflare`, and add this to the Caddyfile:
+
+   ```
+   *.example-previews.com {
+     tls {
+       dns cloudflare YOUR_API_TOKEN
+     }
+     reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   **Don't get a certificate per link.** Every certificate is listed publicly, so anyone could find your
+   secret links.
+3. Tell bloodbox, and restart it:
+
+   ```sh
+   echo 'BLOODBOX_PREVIEW_URL=https://example-previews.com' | sudo tee -a /etc/bloodbox/bloodbox.env
+   sudo systemctl restart bloodbox
+   ```
+
 Never forward port 8080 directly. The API key would cross the internet unencrypted.
 
 ## Settings
@@ -81,6 +112,7 @@ Change `/etc/bloodbox/bloodbox.env`, then run
 | `BLOODBOX_MIN_FREE_MEMORY_MB` | 512 | New sandboxes are refused below this much free memory |
 | `BLOODBOX_MAX_SAVED` | 10 | Paused sandboxes and snapshots together |
 | `BLOODBOX_PUBLIC_URL` | none | The address of the website for other machines |
+| `BLOODBOX_PREVIEW_URL` | `http://preview.localhost:8080` | [Links to web servers](#links-to-web-servers-in-sandboxes) get addresses below this one |
 | `BLOODBOX_PORT` | 8080 | The port on `127.0.0.1` |
 | `BLOODBOX_BACKEND` | `fake` | `firecracker`, `docker` or `fake`. The installer sets `firecracker`. |
 | `BLOODBOX_DATA` | `/var/lib/bloodbox` | The kernel, images and disks |

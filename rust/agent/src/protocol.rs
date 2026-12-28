@@ -24,9 +24,52 @@ const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Exec(Command),
-    ReadFile { path: String },
-    WriteFile { path: String },
-    ListFiles { path: String },
+    ReadFile {
+        path: String,
+    },
+    WriteFile {
+        path: String,
+    },
+    ListFiles {
+        path: String,
+    },
+    /// Starts a program that keeps running after this request. Its `timeout_seconds` is ignored.
+    StartProcess(Command),
+    ListProcesses,
+    /// Reads a program's output from `offset` on. If there is none yet, waits for it up to `wait_ms`.
+    ReadProcess {
+        id: u32,
+        offset: u64,
+        wait_ms: u32,
+    },
+    /// Kills a program and everything it started.
+    StopProcess {
+        id: u32,
+    },
+    /// Opens a shell. After [`Response::Started`], both sides send [`TerminalFrame`]s.
+    Terminal(Size),
+    /// Connects to a program that listens in the sandbox. After [`Response::Started`], the connection
+    /// carries that program's bytes.
+    Connect {
+        port: u16,
+    },
+}
+
+/// The size of a terminal, in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// A program that runs in the background.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub id: u32,
+    pub command: String,
+    pub running: bool,
+    /// `None` while it runs, or if it was killed.
+    pub exit_code: Option<i32>,
 }
 
 /// What a microVM has to change after it was restored: its clock stood still, and it may have moved to
@@ -72,6 +115,18 @@ pub enum Response {
     Files {
         entries: Vec<FileEntry>,
     },
+    Process(Process),
+    Processes {
+        all: Vec<Process>,
+    },
+    /// The body is stdout and stderr together, in the order they were written.
+    ProcessOutput {
+        process: Process,
+        /// Where the body starts. Later than what was asked for if older output is gone.
+        offset: u64,
+    },
+    /// From here on, the connection carries something else.
+    Started,
     Error {
         kind: ErrorKind,
         message: String,
@@ -98,6 +153,7 @@ impl From<io::ErrorKind> for ErrorKind {
         match kind {
             io::ErrorKind::NotFound => Self::NotFound,
             io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::IsADirectory
             | io::ErrorKind::NotADirectory
             | io::ErrorKind::InvalidInput
@@ -110,6 +166,74 @@ impl From<io::ErrorKind> for ErrorKind {
 pub(crate) struct Reply {
     pub response: Response,
     pub body: Vec<u8>,
+}
+
+impl From<Response> for Reply {
+    fn from(response: Response) -> Self {
+        Self {
+            response,
+            body: Vec::new(),
+        }
+    }
+}
+
+/// What the two sides of a terminal send each other: a kind, a big-endian `u32` length and the content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalFrame {
+    /// What was typed, or what the terminal shows.
+    Data(Vec<u8>),
+    /// Only sent to the agent.
+    Resize(Size),
+    /// The last frame from the agent. `None` if the shell was killed.
+    Exit(Option<i32>),
+}
+
+impl TerminalFrame {
+    const LONGEST: usize = 64 * 1024;
+
+    /// # Errors
+    /// Fails if the connection breaks.
+    pub async fn write(&self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let (kind, content) = match self {
+            Self::Data(bytes) => (0, bytes.clone()),
+            Self::Resize(size) => (
+                1,
+                [size.cols.to_be_bytes(), size.rows.to_be_bytes()].concat(),
+            ),
+            Self::Exit(code) => (
+                2,
+                code.map_or(Vec::new(), |code| code.to_be_bytes().to_vec()),
+            ),
+        };
+        if kind == 0 && content.len() > Self::LONGEST {
+            return Err(too_large());
+        }
+        let length = u32::try_from(content.len()).map_err(|_| too_large())?;
+        stream.write_u8(kind).await?;
+        stream.write_u32(length).await?;
+        stream.write_all(&content).await?;
+        stream.flush().await
+    }
+
+    /// Not safe to cancel: a frame could be read halfway.
+    ///
+    /// # Errors
+    /// Fails if the connection breaks or the frame makes no sense.
+    pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
+        let kind = stream.read_u8().await?;
+        let content = read_frame(stream, Self::LONGEST).await?;
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        match (kind, content.as_slice()) {
+            (0, _) => Ok(Self::Data(content)),
+            (1, &[a, b, c, d]) => Ok(Self::Resize(Size {
+                cols: u16::from_be_bytes([a, b]),
+                rows: u16::from_be_bytes([c, d]),
+            })),
+            (2, []) => Ok(Self::Exit(None)),
+            (2, &[a, b, c, d]) => Ok(Self::Exit(Some(i32::from_be_bytes([a, b, c, d])))),
+            _ => Err(invalid()),
+        }
+    }
 }
 
 /// # Errors
