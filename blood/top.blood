@@ -158,9 +158,14 @@ shareable service Watching {
     fn watched() -> str
     /// Counts the requests that change something, until they are answered.
     fn begin()
-    fn finish()
+    /// The problem is empty if it worked.
+    fn finish(problem: str)
     fn unfinished() -> u64
+    /// The problems since the last call.
+    fn take_problems() -> Vec<str>
 }
+
+fn no_problems() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
 
 fn nothing_unfinished() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0) }
 
@@ -169,10 +174,21 @@ fn nothing_watched() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.n
 layer Watching.Memory: Watching {
     let wanted: std.sync.Shared<std.sync.Mutex<str>> = nothing_watched()
     let count: std.sync.Shared<std.sync.Mutex<u64>> = nothing_unfinished()
+    let problems: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_problems()
     fn watch(id: str) { std.sync.Shared.with_mutex(wanted, { mut w => w = id.clone() }) }
     fn watched() -> str { std.sync.Shared.with_mutex(wanted, { mut w => w.clone() }) }
     fn begin() { std.sync.Shared.with_mutex(count, { mut n => n += 1 }) }
-    fn finish() { std.sync.Shared.with_mutex(count, { mut n => n -= 1 }) }
+    fn finish(problem: str) {
+        if !problem.is_empty() { std.sync.Shared.with_mutex(problems, { mut all => all.push(problem.clone()) }) }
+        std.sync.Shared.with_mutex(count, { mut n => n -= 1 })
+    }
+    fn take_problems() -> Vec<str> {
+        std.sync.Shared.with_mutex(problems, { mut all =>
+            let taken = all.clone()
+            all = []
+            taken
+        })
+    }
     fn unfinished() -> u64 { std.sync.Shared.with_mutex(count, { mut n => n }) }
 }
 
@@ -211,7 +227,7 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
 fn ask_for(mut s: TopState, move wanted: TopWork, notice: str, work: std.sync.Channel<TopWork>) -> bool needs { Watching } {
     Watching.begin()
     let is_accepted = work.try_send(move wanted).is_ok()
-    if !is_accepted { Watching.finish() }
+    if !is_accepted { Watching.finish("") }
     s.notice = if is_accepted { notice.clone() } else { "Still busy with the last request" }
     s.is_bad = !is_accepted
     is_accepted
@@ -303,13 +319,13 @@ fn keep_working(c: Client, work: std.sync.Channel<TopWork>, inbox: std.sync.Chan
     needs { Watching, std.sys.Process, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
 {
     while (try work.recv()).ok() is .Some(wanted) {
+        let problem = ""
         let done: TopMsg = match move (try do_work(c, wanted)) {
             .Ok(text) => .Notice { text, bad: false },
-            .Err(CliError { message, .. }) => .Notice { text: message, bad: true },
+            .Err(CliError { message, .. }) => { problem = message.clone(); .Notice { text: message, bad: true } },
         }
-        let is_sent = inbox.send(done).is_ok()
-        Watching.finish()
-        if !is_sent { return }
+        Watching.finish(problem)
+        if inbox.send(done).is_err() { return }
         // Show the result now, not in a second.
         if (try load(c)).ok() is .Some(loaded) { if inbox.send(loaded).is_err() { return } }
         let _ = waker.wake()
@@ -347,17 +363,16 @@ fn run_top(c: Client) -> u8
         )
         // What was asked for still happens, but a server that doesn't answer can't keep this open. Once it has a
         // request, it finishes it even if nobody waits.
+        let _seen = Watching.take_problems()
         if Watching.unfinished() > 0 { std.sys.Stdio.eprintln("bloodbox: finishing what you asked for...") }
         for _ in 0..QUIT_SECONDS * 20 {
             if Watching.unfinished() == 0 { break }
             std.sys.Clock.sleep(std.time.millis(50))
         }
         // The screen is gone, so problems have to be told here.
-        while inbox.try_recv().ok() is .Some(news) {
-            match move news {
-                .Notice { text, bad } => if bad { std.sys.Stdio.eprintln("bloodbox: $text"); status = 1 },
-                _ => {},
-            }
+        for problem in Watching.take_problems() {
+            std.sys.Stdio.eprintln("bloodbox: ${terminal.sanitize(problem)}")
+            status = 1
         }
         std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         std.tasks.Task.join_ok(move loading)
