@@ -100,7 +100,8 @@ pub shareable service Records {
     fn find(id: str) -> Option<Sandbox> fails { RecordError }
     /// Saving a sandbox cuts its connections. The number is odd while it's being saved, and changes with each save.
     fn begin_save(id: str)
-    fn end_save(id: str, is_saved: bool)
+    /// A save that failed can have cut them too.
+    fn end_save(id: str)
     fn saves(id: str) -> u64
     /// Oldest first.
     fn list() -> Vec<Sandbox> fails { RecordError }
@@ -322,12 +323,7 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     let counts: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = no_counts()
 
     fn begin_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 0) + 1) }) }
-    fn end_save(id: str, is_saved: bool) {
-        std.sync.Shared.with_mutex(counts, { mut all =>
-            let count = all.get_cloned(id) ?? 1
-            all.insert(id.clone(), if is_saved { count + 1 } else { count - 1 })
-        })
-    }
+    fn end_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 1) + 1) }) }
     fn saves(id: str) -> u64 { std.sync.Shared.with_mutex(counts, { mut all => all.get_cloned(id) ?? 0 }) }
 
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError } {
