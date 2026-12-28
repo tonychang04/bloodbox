@@ -108,7 +108,7 @@ Start with the defaults, watch `free -m` while your real work runs, and raise th
 | Task | Command |
 |---|---|
 | See what's happening | `journalctl -u bloodbox -f` |
-| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh`. [Rebuild your own images](EXTENDING.md#add-an-image) too, because they contain the agent. If Firecracker's version changed, resume paused sandboxes first: old saves may not load. |
+| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh`. [Rebuild your own images](EXTENDING.md#add-an-image) too, because they contain the agent. Paused sandboxes and snapshots may not load anymore if Firecracker's version changed, so copy important files out first. |
 | Change the API key | Edit `/etc/bloodbox/bloodbox.env`, then restart |
 | Back up | Copy `/etc/bloodbox/bloodbox.env`. Sandboxes are temporary and aren't backed up. |
 

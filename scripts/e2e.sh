@@ -4,7 +4,7 @@
 #   BLOODBOX_API_KEY=... scripts/e2e.sh docker
 #   sudo BLOODBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes
 #
-# The server must allow 3 sandboxes and must have none. Needs curl and jq. Set BLOODBOX_CLI to the
+# The server must allow 5 sandboxes and must have none. Needs curl and jq. Set BLOODBOX_CLI to the
 # bloodbox binary to test the command line too.
 set -euo pipefail
 

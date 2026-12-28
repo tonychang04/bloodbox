@@ -237,6 +237,8 @@ impl Firecracker {
 
     /// Lets a restored VM run, then corrects its clock and its address.
     async fn run_restored(&self, spec: &VmSpec, slot: u32) -> Result<(), VmError> {
+        // This has to come first. If the VM ran while the mark was still there, a crash could combine a
+        // changed disk with the old memory.
         remove_file(&self.vms.join(&spec.id).join(UNTOUCHED))?;
         self.set_running(&spec.id, true).await?;
         let now = SystemTime::now()
@@ -430,8 +432,12 @@ impl Firecracker {
         }
         .await;
         // Whatever happened, the sandbox has to go on.
-        self.unfreeze(id).await?;
+        let goes_on = self.unfreeze(id).await;
         saved?;
+        // Then the copy is all that's left of the sandbox, so keep it.
+        if let Err(error) = goes_on {
+            eprintln!("bloodbox: sandbox {id} was saved, but then stopped: {error}");
+        }
         self.dig_holes(part).await;
         fs::rename(part.join(COPY), part.join(DISK)).map_err(|error| failed("disk", &error))
     }

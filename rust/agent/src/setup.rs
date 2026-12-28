@@ -46,9 +46,12 @@ async fn apply(setup: &Setup) -> io::Result<()> {
 async fn ip(args: &[&str]) -> io::Result<()> {
     let output = Command::new("ip")
         .args(args)
-        // This is root, so it must never run a program from a folder of the sandbox user.
+        // This is root, so it only looks in folders that the sandbox user can't change.
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
         .stdin(Stdio::null())
         .output()
         .await?;

@@ -44,13 +44,14 @@ A backend starts and stops sandboxes. Implement `Orchestrator` from
 | `connect` | Open a connection to the agent |
 
 Pausing, snapshots and forks are optional. To offer them, also implement `can_save`, `pause`, `resume`,
-`snapshot`, `saved` and `delete_saved`. Without them, the API answers `not_supported`.
+`snapshot`, `saved` and `delete_saved`. Without them, those requests are answered with
+`not_supported`.
 
 Then add its name to the `match` in [`main.rs`](../rust/server/src/main.rs). Limits, overselling,
 expiry, clean-up, commands, files, the API and the website work without changes.
 [`docker.rs`](../rust/server/src/docker.rs) is a short example.
 
-`scripts/e2e.sh` tests a running server that has room for three sandboxes and none yet:
+`scripts/e2e.sh` tests a running server that has room for five sandboxes and none yet:
 
 ```sh
 BLOODBOX_API_KEY=... scripts/e2e.sh docker

@@ -362,7 +362,7 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
             }
             div {
                 h2 { "Pause, save and fork" }
-                p { "Save a sandbox with its running programs, continue it later, or start copies of it." }
+                p { "On a server with KVM, save a sandbox with its running programs, continue it later, or start copies." }
             }
             div {
                 h2 { "More from one server" }
