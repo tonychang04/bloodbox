@@ -884,6 +884,7 @@ fn spec(id: &str) -> VmSpec {
         memory_mb: 512,
         internet: false,
         snapshot: None,
+        last_use: false,
         rules: Rules::default(),
     }
 }
