@@ -65,8 +65,22 @@ pub struct Firecracker {
     saved: PathBuf,
     slots: u32,
     running: Mutex<HashMap<String, Vm>>,
-    /// Held while saving, so two saves can't both count on the same free disk space.
+    /// Held while saving, because each save keeps the disk busy.
     saving: tokio::sync::Mutex<()>,
+    /// How many MB the copies and saves that are running now may still write.
+    reserved: Mutex<u64>,
+}
+
+/// Disk space for one copy or save, until it's dropped.
+struct Reserved<'a> {
+    all: &'a Mutex<u64>,
+    mb: u64,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        *self.all.lock().unwrap_or_else(PoisonError::into_inner) -= self.mb;
+    }
 }
 
 struct Vm {
@@ -100,6 +114,7 @@ impl Firecracker {
             slots,
             running: Mutex::default(),
             saving: tokio::sync::Mutex::default(),
+            reserved: Mutex::default(),
         };
         fs::metadata(&found.kernel).map_err(|error| failed("kernel", &error))?;
         for folder in [&found.vms, &found.saved] {
@@ -171,15 +186,16 @@ impl Firecracker {
                 fs::rename(saved.join(DISK), folder.join(DISK))
                     .map_err(|error| failed("disk", &error))?;
             } else {
-                self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
+                let _space = self.reserve_space(disk_mb(&saved.join(DISK))?)?;
                 copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
             }
             self.restore(spec, slot).await?;
             return self.run_restored(spec, slot).await;
         }
         let image = self.images.join(format!("{}.ext4", spec.image));
-        self.check_disk_space(disk_mb(&image)?)?;
+        let space = self.reserve_space(disk_mb(&image)?)?;
         copy_disk(&image, &folder.join(DISK)).await?;
+        drop(space);
         let config = vm_config(&self.kernel, spec, slot).to_string();
         tokio::fs::write(folder.join("config.json"), config)
             .await
@@ -414,16 +430,22 @@ impl Firecracker {
         self.running().get(id).map_or(0, |vm| vm.memory_mb.into())
     }
 
-    /// Refuses if the disk could fill up, because running sandboxes write to it too.
-    fn check_disk_space(&self, needed_mb: u64) -> Result<(), VmError> {
+    /// Refuses if the disk could fill up, because running sandboxes write to it too. What a running copy has
+    /// already written counts twice, so this can only refuse too early.
+    fn reserve_space(&self, needed_mb: u64) -> Result<Reserved<'_>, VmError> {
+        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         let space = statvfs(&self.saved).map_err(|error| failed("free space", &error.into()))?;
         let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
-        if free_mb < needed_mb + KEEP_FREE_DISK_MB {
+        if free_mb < *reserved + needed_mb + KEEP_FREE_DISK_MB {
             return Err(VmError(format!(
                 "not enough free disk space: this needs {needed_mb} MB"
             )));
         }
-        Ok(())
+        *reserved += needed_mb;
+        Ok(Reserved {
+            all: &self.reserved,
+            mb: needed_mb,
+        })
     }
 
     /// Makes the folder that a save is written to. [`Self::finish_save`] gives it its real name.
@@ -468,7 +490,7 @@ impl Firecracker {
 
     async fn save_and_end(&self, id: &str) -> Result<(), VmError> {
         let _saving = self.saving.lock().await;
-        self.check_disk_space(self.memory_mb(id))?;
+        let _space = self.reserve_space(self.memory_mb(id))?;
         let part = self.begin_save(id)?;
         let paused = self.pause_into(id, &part).await;
         if paused.is_err() {
@@ -645,7 +667,7 @@ impl Orchestrator for Firecracker {
         let _saving = self.saving.lock().await;
         self.check_setup(id).await?;
         let disk = disk_mb(&self.vms.join(id).join(DISK))?;
-        self.check_disk_space(self.memory_mb(id) + disk)?;
+        let _space = self.reserve_space(self.memory_mb(id) + disk)?;
         let part = self.begin_save(snapshot)?;
         let saved = match self.snapshot_into(id, &part).await {
             Ok(()) => self.finish_save(&part, snapshot),
@@ -980,6 +1002,7 @@ mod tests {
             slots: 1,
             running: Mutex::default(),
             saving: tokio::sync::Mutex::default(),
+            reserved: Mutex::default(),
         }
     }
 
@@ -1054,6 +1077,23 @@ mod tests {
         };
         assert!(firecracker.boot(&spec, 0).await.is_err());
         assert!(firecracker.vms.join("abc").join(MEMORY).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn two_copies_never_count_on_the_same_space() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        fs::create_dir(&firecracker.saved)?;
+        let space = statvfs(&firecracker.saved)?;
+        let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
+        // One fits, but two don't.
+        let most = free_mb.saturating_sub(KEEP_FREE_DISK_MB) * 2 / 3;
+        let first = firecracker.reserve_space(most);
+        assert!(first.is_ok());
+        assert!(firecracker.reserve_space(most).is_err());
+        drop(first);
+        assert!(firecracker.reserve_space(most).is_ok());
         Ok(())
     }
 
