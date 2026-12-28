@@ -525,11 +525,11 @@ async fn a_large_paste_does_not_freeze_a_terminal() {
     let (answer, _): (Response, _) = read_message(&mut here).await.unwrap();
     assert_eq!(answer, Response::Started);
     let (mut from_agent, mut to_agent) = tokio::io::split(here);
-    let start = TerminalFrame::Data(b"stty raw -echo; echo ready; cat\n".to_vec());
+    let start = TerminalFrame::Data(b"stty raw -echo; echo ready; sleep 1; cat\n".to_vec());
     start.write(&mut to_agent).await.unwrap();
     let mut pasting = None;
     let mut to_agent = Some(to_agent);
-    let mut count = 0;
+    let (mut count, mut shown) = (0, String::new());
     let reading = async {
         while count < PASTED {
             let TerminalFrame::Data(bytes) = TerminalFrame::read(&mut from_agent).await.unwrap()
@@ -538,8 +538,11 @@ async fn a_large_paste_does_not_freeze_a_terminal() {
             };
             let text = String::from_utf8_lossy(&bytes);
             count += text.matches('x').count();
+            if pasting.is_none() {
+                shown.push_str(&text);
+            }
             // The echo of the command has this word too, but not on a line of its own.
-            if pasting.is_none() && text.contains("ready\n") {
+            if pasting.is_none() && shown.contains("ready\n") {
                 let mut to_agent = to_agent.take().unwrap();
                 pasting = Some(tokio::spawn(async move {
                     for part in vec![b'x'; PASTED].chunks(10_000) {

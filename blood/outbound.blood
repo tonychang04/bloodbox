@@ -180,7 +180,7 @@ fn relay_encrypted(program: std.os.Fd, ip: std.sys.Ipv4Addr, host: str, move req
     defer std.sys.Fs.close_quiet(move from_it)
     let ends = Ends { input: from_it.borrow().raw_fd(), output: to_it.borrow().raw_fd(), is_socket: false }
     let after = std.bytes.Bytes.new()
-    let head = match move wait_for_answer(program, ends, mut request, mut after, { => !Proxies.is_open(id) }, { bytes => slow_down(id, bytes) }) {
+    let head = match move wait_for_answer(program, ends, true, mut request, mut after, { => !Proxies.is_open(id) }, { bytes => slow_down(id, bytes) }) {
         .Whole(head) => head,
         .Broken => fail unreachable(host, "no secure connection"),
         .Silent => fail unreachable(host, "it took too long"),

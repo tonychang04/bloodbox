@@ -135,7 +135,7 @@ fn run_terminal(fd: std.os.Fd, request: bloodbox.AgentRequest)
     let options = pty.SpawnOptions { env: .Clear(variables), size: pty.WinSize { rows: std.num.max(request.rows, 1), cols: std.num.max(request.cols, 1) } }
     let terminal = pty.Pty.spawn(shell, ["-i"], options) catch { e => fail io_failure(e) }
     send_answer(fd, started())
-    let code = follow_terminal(fd, mut terminal)
+    let code = follow_terminal(fd, master_of(terminal), mut terminal)
     let _ = pty.Pty.kill_and_close(move terminal)
     if code is .Some(ended) {
         let content = std.bytes.Bytes.new()
@@ -145,7 +145,31 @@ fn run_terminal(fd: std.os.Fd, request: bloodbox.AgentRequest)
 }
 
 /// Returns how the shell ended, or `.None` if the client left or sent something that makes no sense.
-fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Net, std.sys.Clock, std.os.Libc } {
+/// The package keeps the number of its connection to itself, but writing without waiting needs it. Both ends of a
+/// terminal have the same index. Returns -1 if it isn't found, for example on macOS.
+fn master_of(terminal: pty.Pty) -> i32 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let pid = terminal.process_id().raw()
+    // The program may still be starting.
+    for _ in 0..20 {
+        let other_end = std.sys.Fs.read_link("/proc/$pid/fd/0") ?? ""
+        if other_end.starts_with("/dev/pts/") {
+            for entry in std.sys.Fs.list("/proc/self/fd") ?? [] {
+                if !(std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? "").ends_with("ptmx") { continue }
+                let about = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/fdinfo/${entry.name}") ?? [])
+                if !about.lines().contains("tty-index:\t${other_end[9..]}") { continue }
+                let raw = (std.num.parse_u64(entry.name) ?? 0).to_i32()
+                let master = std.os.from_raw(raw)
+                std.sys.Net.set_nonblocking(master, true) catch { _ => {} }
+                let _ = std.os.into_raw(move master)
+                return raw
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    -1
+}
+
+fn follow_terminal(fd: std.os.Fd, master: i32, mut terminal: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let (typed, waiting) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let ended: Option<pty.ExitStatus> = .None
     let last_words: u64 = 0
@@ -160,12 +184,15 @@ fn follow_terminal(fd: std.os.Fd, mut terminal: pty.Pty) -> Option<pty.ExitStatu
             if (std.sys.Net.recv_upto(fd, mut typed, 65536) ?? 0) == 0 { return .None }
             if !take_frames(mut terminal, mut typed, mut waiting) { return .None }
         }
-        // Writing blocks when the program doesn't read. It may only wait for its own output to be read, so this
-        // writes a little and then reads again. The system's own buffer is much larger than one step.
+        // A program that doesn't read can only wait for its own output to be read, so this never waits here.
         if !waiting.is_empty() {
             let step = std.num.min(waiting.len(), TYPED_AT_ONCE)
-            terminal.write_all(waiting.view_of()[..step]) catch { _ => return .None }
-            waiting = bloodbox.tail_of(waiting, step)
+            let count = if master < 0 { terminal.write_some(waiting.view_of()[..step]) catch { _ => return .None } } else {
+                (std.os.Libc.write(master, waiting.view_of()[..step]) catch {
+                    std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { return .None },
+                }).to_u64()
+            }
+            waiting = bloodbox.tail_of(waiting, count)
         }
         let shown = std.bytes.Bytes.new()
         match try terminal.read_within(mut shown, std.time.millis(if waiting.is_empty() { 10 } else { 1 })) {

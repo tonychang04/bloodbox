@@ -214,8 +214,8 @@ fn Flow.step(mut f: Flow, from: Ends, to: Ends) -> i64 needs { std.sys.Net, std.
 enum Answer { Whole(Head), Broken, Silent }
 
 /// Sends a request, which is in `request` as far as it has arrived, and waits for the head of the answer. What
-/// comes after the head stays in `after`.
-fn wait_for_answer(client: std.os.Fd, program: Ends, mut request: Flow, mut after: std.bytes.Bytes, stop: () -> bool, slow_down: u64 -> ()) -> Answer
+/// comes after the head stays in `after`. With `needs_client`, a client that closes its side has given up.
+fn wait_for_answer(client: std.os.Fd, program: Ends, needs_client: bool, mut request: Flow, mut after: std.bytes.Bytes, stop: () -> bool, slow_down: u64 -> ()) -> Answer
     needs { std.sys.Net, std.sys.Clock, std.os.Libc }
 {
     let from = socket_ends(client)
@@ -246,11 +246,7 @@ fn wait_for_answer(client: std.os.Fd, program: Ends, mut request: Flow, mut afte
             continue
         }
         last = std.sys.Clock.now()
-        if batch.items[1].revents != 0 {
-            let count = request.step(from, program)
-            if count < 0 { return .Broken }
-            slow_down(count.to_u64())
-        }
+        // The answer first: a program can refuse an upload before all of it has arrived.
         if batch.items[0].revents != 0 {
             let room: Vec<u8> = Vec.filled(16384, 0u8)
             let count = std.os.Libc.read(program.input, mut room.slice_mut(0, 16384)) catch {
@@ -258,6 +254,15 @@ fn wait_for_answer(client: std.os.Fd, program: Ends, mut request: Flow, mut afte
             }
             if count <= 0 { return .Broken }
             after.push_bytes(room.view_of()[..count.to_u64()])
+            slow_down(count.to_u64())
+            continue
+        }
+        if batch.items[1].revents != 0 {
+            let count = request.step(from, program)
+            // It doesn't take the rest. It may still say why.
+            if count < 0 { request = Flow { is_open: false } }
+            else { slow_down(count.to_u64()) }
+            if needs_client && !request.is_open { return .Broken }
         }
     }
 }

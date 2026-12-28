@@ -84,6 +84,8 @@ struct Job { fd: i32, proxy: Option<Proxy> }
 fn serve_connection(move fd: std.os.Fd)
     needs { Traffic, Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
 {
+    if !Traffic.enter() { std.sys.Net.close_quiet(move fd); return }
+    defer Traffic.leave()
     let rest = std.bytes.Bytes.new()
     let .Some(head) = read_head(fd, mut rest, REQUEST_TIMEOUT_MS) else { std.sys.Net.close_quiet(move fd); return }
     if preview_token(head.get("host") ?? "", Settings.preview_domain()) is .Some(token) {
@@ -114,8 +116,6 @@ fn serve_connection(move fd: std.os.Fd)
         std.sys.Net.close_quiet(move fd)
         return
     }
-    if !Traffic.enter() { std.sys.Net.close_quiet(move fd); return }
-    defer Traffic.leave()
     let socket = http.Socket.from_fd(move fd) catch { _ => return }
     if read_request(mut socket, move rx) is .Some(req) {
         let path = std.text.from_utf8_lossy(req.path())
@@ -205,7 +205,7 @@ fn follow_program(fd: std.os.Fd, id: str, program: u32) -> Option<http.Response>
         if !next.output.is_empty() {
             if !send_all(fd, std.bytes.of_str("${std.text.fmt_hex_u64(next.output.len(), 1)}\r\n${next.output}\r\n")) { return .None }
         } else if !next.running { break }
-        // A client that left can be read, because it has nothing more to say.
+        // A client that closed its side has left. The Rust version sees it the same way.
         if wait_readable(fd, 0) { return .None }
         next = (try { read_program(id, program, next.next_offset, 5)? }).ok() ?? break
     }
