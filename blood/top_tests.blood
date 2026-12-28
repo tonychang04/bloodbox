@@ -1,0 +1,68 @@
+namespace bloodbox
+
+fn sandbox_called(name: str, state: str) -> Sandbox {
+    Sandbox { id: "${name}000000000000000000000000000000000"[..32].clone(), name: name.clone(), state: state.clone(), created_at: "2026-12-28T09:00:00Z", expires_at: "2026-12-28T09:30:00Z" }
+}
+
+fn some_info() -> ServerInfo {
+    ServerInfo { images: ["default"], limits: Limits {}, used: Usage { sandboxes: 1, cpus: 1, memory_mb: 512, saved: 1 }, can_save: true, can_filter: true }
+}
+
+fn two_sandboxes() -> TopMsg { .Loaded { info: some_info(), all: [sandbox_called("alpha", "running"), sandbox_called("beta", "paused")] } }
+
+fn key(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+test "top shows the sandboxes and does what the keys say" {
+    let work: std.sync.Channel<TopWork> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move work)
+    let watch: std.sync.Channel<str> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move watch)
+    let s = TopState { url: "http://127.0.0.1:8080" }
+    let _ = update_top(mut s, two_sandboxes(), work, watch)
+    let (alpha, beta) = (s.all[0].id.clone(), s.all[1].id.clone())
+    assert watch.try_recv() == .Ok(alpha.clone())
+
+    let app = tui.TestApp.new<TopMsg>(100, 30)
+    let _ = update_top(mut s, .Output { id: alpha.clone(), title: "serve (running)", text: "one\n\x1b[31mtwo" }, work, watch)
+    app.draw { mut v => draw_top(s, mut v) }
+    for text in ["alpha", "running", "beta", "paused", "512 of 8192 MB", "09:30 UTC", "serve (running)", "two", "pause or resume"] { assert app.contains(text) }
+
+    // Output of a sandbox that isn't selected anymore is dropped.
+    let _ = update_top(mut s, .Output { id: beta.clone(), title: "wrong", text: "wrong" }, work, watch)
+    assert s.title == "serve (running)"
+
+    let _ = press_top(mut s, key('p'), 20, work, watch)
+    assert work.try_recv() == .Ok(.Pause { id: alpha.clone() })
+    let _ = press_top(mut s, key(terminal.KEY_DOWN), 20, work, watch)
+    assert watch.try_recv() == .Ok(beta.clone()) && s.output == ""
+    let _ = press_top(mut s, key('p'), 20, work, watch)
+    assert work.try_recv() == .Ok(.Resume { id: beta.clone() })
+
+    // Deleting needs a second step.
+    let _ = press_top(mut s, key('d'), 20, work, watch)
+    assert work.try_recv().is_err()
+    app.draw { mut v => draw_top(s, mut v) }
+    assert app.contains("Delete beta?")
+    let _ = press_top(mut s, key('n'), 20, work, watch)
+    assert s.deleting is .None && work.try_recv().is_err()
+    let _ = press_top(mut s, key('d'), 20, work, watch)
+    let _ = press_top(mut s, key('y'), 20, work, watch)
+    assert work.try_recv() == .Ok(.Delete { id: beta.clone() }) && s.deleting is .None
+}
+
+test "top keeps the selected sandbox when the list changes" {
+    let work: std.sync.Channel<TopWork> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move work)
+    let watch: std.sync.Channel<str> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move watch)
+    let s = TopState { url: "" }
+    let _ = update_top(mut s, two_sandboxes(), work, watch)
+    let _ = press_top(mut s, key(terminal.KEY_DOWN), 20, work, watch)
+    let _ = update_top(mut s, .Loaded { info: some_info(), all: [sandbox_called("beta", "running")] }, work, watch)
+    assert s.table.selected == 0 && s.selected_id().starts_with("beta")
+    let _ = update_top(mut s, .Loaded { info: some_info(), all: [] }, work, watch)
+    assert s.selected_id() == ""
+    let app = tui.TestApp.new<TopMsg>(60, 20)
+    app.draw { mut v => draw_top(s, mut v) }
+    assert app.contains("No sandboxes yet")
+}

@@ -107,6 +107,11 @@ resumed by the other version. Only with Docker, the Rust server needs the Rust a
 CI runs the same checks on both: more than 80 API checks, a comparison of every page of the website, the
 same agent tests, and the same tests with real microVMs.
 
+The Blood version also has `bloodbox top`, a terminal dashboard to watch and control all sandboxes. It works with
+either server.
+
+<img src="docs/top.png" alt="bloodbox top: server use, a list of sandboxes, and the output of a program" width="640">
+
 **For a real server, use the Rust version.** Blood is still pre-alpha. The Blood version also has a few limits:
 
 - Requests with secrets go through `openssl`, and the command line uses `curl`, because Blood's own TLS isn't

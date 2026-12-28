@@ -15,6 +15,7 @@ const HELP: str = """
           --allow-host HOST                     Only allow this host. Can be repeated
           --secret HOST:HEADER=NAME             Add the environment variable NAME as a header. Can be repeated
       ls                                        List sandboxes
+      top                                       Watch and control all sandboxes on one screen
       exec [-e NAME=VALUE] [-c FOLDER] [-t SECONDS] ID COMMAND...
                                                 Run a command and exit with its exit code
       shell ID                                  Open a shell. It ends when you type `exit`
@@ -39,7 +40,7 @@ struct CliError { message: str, code: u8 = 1 }
 
 fn stop_with(message: str) -> CliError { CliError { message: message.clone() } }
 
-struct Client { url: str, key: str }
+struct Client { url: str, key: str, temporary: str }
 
 fn client() -> Client needs { std.sys.Env } fails { CliError } {
     let url = std.sys.Env.var("BLOODBOX_URL") ?? "http://127.0.0.1:8080"
@@ -47,7 +48,7 @@ fn client() -> Client needs { std.sys.Env } fails { CliError } {
     if !valid_api_key(key) || url.contains("\n") || url.contains("\"") { fail stop_with("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid") }
     if !url.starts_with("https://") && !is_local(url) { fail stop_with("BLOODBOX_URL must start with https://, or your key could be read on the way") }
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
-    Client { url, key }
+    Client { url, key, temporary: std.sys.Env.var("TMPDIR") ?? "/tmp" }
 }
 
 /// Looks at the whole host, because `http://localhost:80@example.com` leads to example.com.
@@ -78,9 +79,9 @@ fn encode(text: str) -> str {
 
 /// The key and the body go through stdin, so other users of this machine can't see them in the list of
 /// processes. Redirects aren't followed, because they could send files or commands somewhere else.
-fn call(c: Client, method: str, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+fn call(c: Client, method: str, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
     let random = std.sys.Random.bytes(8) catch { _ => fail stop_with("no random name") }
-    let file = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodbox-${std.enc.hex_str(random)}"
+    let file = "${c.temporary}/bloodbox-${std.enc.hex_str(random)}"
     let has_body = body.len() > 0
     if has_body {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600) catch { e => fail stop_with("$file: ${std.text.show(e.kind)}") }
@@ -110,7 +111,7 @@ fn call(c: Client, method: str, path: str, body: [u8]) -> Vec<u8> needs { std.sy
     fail stop_with(known.message)
 }
 
-fn call_json<T: std.Json>(c: Client, method: str, path: str, body: str) -> T needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CliError } {
+fn call_json<T: std.Json>(c: Client, method: str, path: str, body: str) -> T needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
     let answer = call(c, method, path, std.bytes.of_str(body))?
     std.json.decode<T>(std.text.from_utf8_lossy(answer)) catch { bad => fail stop_with("unexpected answer: ${std.text.show(bad)}") }
 }
@@ -227,7 +228,7 @@ fn show_sandboxes(all: Vec<Sandbox>) needs { std.sys.Stdio } fails { CliError } 
 
 /// Runs a client command and returns the exit code.
 fn run_client(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc } fails { CliError }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { CliError }
 {
     let name = args[0].clone()
     let rest = args.slice(1, args.len())
@@ -254,6 +255,10 @@ fn run_client(args: Vec<str>) -> u8
         },
         "ls" => show_sandboxes(call_json<Vec<Sandbox>>(c, "GET", "/sandboxes", "")?)?,
         "exec" => return exec_command(c, rest)?,
+        "top" => {
+            if !rest.is_empty() { fail CliError { message: "use bloodbox top", code: 2 } }
+            return run_top(c)?
+        },
         "shell" => {
             if rest.len() != 1 { fail CliError { message: "use bloodbox shell ID", code: 2 } }
             return run_shell(c, rest[0])?
