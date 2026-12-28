@@ -16,13 +16,15 @@ $ bloodbox rm "$id"
 
 - **Sandboxes:** create one in about a second, choose its size and image, and give it a time limit.
 - **Commands and files:** run anything, with a time limit, and read or write files.
+- **Pause, save and fork:** freeze a sandbox with its running programs, continue it later, or start
+  copies of it. Needs the Firecracker backend.
 - **A closed network:** microVMs reach the internet, but not your server, each other or your private
   network. The Docker backend, for machines without KVM, doesn't have this protection.
 - **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
 - **Three ways to use it:** an HTTP API, a control panel in the browser, and a command-line tool.
 - **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
 
-It doesn't have snapshots, GPUs, user accounts, several servers or incoming connections to
+It doesn't have GPUs, user accounts, several servers or incoming connections to
 sandboxes.
 
 ## Try it

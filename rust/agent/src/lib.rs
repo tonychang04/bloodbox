@@ -6,11 +6,14 @@
 mod exec;
 mod files;
 pub mod protocol;
+mod setup;
 
 use std::io;
 
 use protocol::{Reply, Request, Response, read_message, write_message};
 use tokio::io::{AsyncRead, AsyncWrite};
+
+pub use setup::serve_setup;
 
 /// Answers one request.
 ///

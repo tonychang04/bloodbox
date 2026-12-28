@@ -43,6 +43,9 @@ A backend starts and stops sandboxes. Implement `Orchestrator` from
 | `images` | The images a sandbox can start from |
 | `connect` | Open a connection to the agent |
 
+Pausing, snapshots and forks are optional. To offer them, also implement `can_save`, `pause`, `resume`,
+`snapshot`, `saved` and `delete_saved`. Without them, the API answers `not_supported`.
+
 Then add its name to the `match` in [`main.rs`](../rust/server/src/main.rs). Limits, overselling,
 expiry, clean-up, commands, files, the API and the website work without changes.
 [`docker.rs`](../rust/server/src/docker.rs) is a short example.
@@ -65,7 +68,8 @@ Commands and files go through the agent in each sandbox. To add an action:
 3. Add a function in [`sandboxes.rs`](../rust/server/src/sandboxes.rs), then a route in
    [`api.rs`](../rust/server/src/api.rs).
 
-Firecracker images contain the agent, so rebuild them afterwards. Docker sandboxes use the binary from
+Firecracker images contain the agent, so rebuild them afterwards. Snapshots and paused sandboxes keep the
+old agent, so the server should still understand its answers. Docker sandboxes use the binary from
 `BLOODBOX_AGENT`, so rebuilding that is enough.
 
 ## Use the API
@@ -76,12 +80,17 @@ server is up, works without it.
 
 | Action | Route | Body |
 |---|---|---|
-| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional |
+| Create | `POST /v1/sandboxes` | `name`, `image`, `cpus`, `memory_mb`, `timeout_minutes`, `internet`, all optional. Or `snapshot`, with `name` and `timeout_minutes`. |
 | List, get, delete | `GET /v1/sandboxes`, `GET` or `DELETE /v1/sandboxes/{id}` | |
 | Run a command | `POST /v1/sandboxes/{id}/exec` | `command`, and optionally `env`, `cwd`, `timeout_seconds` |
 | Read or write a file | `GET` or `PUT /v1/sandboxes/{id}/files?path=/...` | The file, up to 5 MB |
 | List a folder | `GET /v1/sandboxes/{id}/files/list?path=/...` | |
 | Keep it for at least this long from now | `POST /v1/sandboxes/{id}/extend` | `timeout_minutes` |
+| Pause | `POST /v1/sandboxes/{id}/pause` | |
+| Resume | `POST /v1/sandboxes/{id}/resume` | `timeout_minutes`, optional |
+| Copy a running sandbox | `POST /v1/sandboxes/{id}/fork` | `count`, `name`, `timeout_minutes`, all optional |
+| Save a snapshot | `POST /v1/sandboxes/{id}/snapshot` | `name`, optional |
+| List, get, delete snapshots | `GET /v1/snapshots`, `GET` or `DELETE /v1/snapshots/{id}` | |
 | Images, limits and use | `GET /v1/server` | |
 
 Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can

@@ -22,6 +22,7 @@ const LIMITS: Limits = Limits {
     cpus: 16,
     memory_mb: 16_000,
     min_free_memory_mb: 0,
+    max_saved: 4,
 };
 
 /// The parts of a backend that most fakes don't care about.
@@ -452,6 +453,18 @@ async fn a_delete_finishes_even_if_the_client_disconnects_and_shutdown_waits_for
 }
 
 #[tokio::test]
+async fn a_backend_that_cant_save_says_so() {
+    let (api, _) = api(Down);
+    for action in ["pause", "resume", "fork", "snapshot"] {
+        let answer = call(&api, "POST", &format!("/v1/sandboxes/x/{action}"), "").await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (StatusCode::NOT_IMPLEMENTED, "not_supported")
+        );
+    }
+}
+
+#[tokio::test]
 async fn sandboxes_are_listed_oldest_first() {
     let store = Store::in_memory().unwrap();
     insert(&store, "b").await;
@@ -635,6 +648,7 @@ async fn sandboxes_are_never_promised_more_than_the_limits() {
         cpus: 6,
         memory_mb: 2048,
         min_free_memory_mb: 0,
+        max_saved: 4,
     };
     let sandboxes = Sandboxes::new(store.clone(), FakeOrchestrator::default(), limits);
     let api = serve(&sandboxes);
@@ -654,7 +668,7 @@ async fn sandboxes_are_never_promised_more_than_the_limits() {
     let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
     assert_eq!(
         info["used"],
-        serde_json::json!({ "sandboxes": 4, "cpus": 4, "memory_mb": 2048 })
+        serde_json::json!({ "sandboxes": 4, "cpus": 4, "memory_mb": 2048, "saved": 0 })
     );
 
     // A failed sandbox has no VM, so its CPU and memory can be promised again.
@@ -867,6 +881,7 @@ fn spec(id: &str) -> VmSpec {
         cpus: 1,
         memory_mb: 512,
         internet: false,
+        snapshot: None,
     }
 }
 
@@ -887,5 +902,8 @@ async fn insert_expiring(store: &Store, id: &str, expires_at: &str) {
         memory_mb: 512,
         internet: true,
     };
-    assert_eq!(store.insert(sandbox, LIMITS).await.unwrap(), Insert::Added);
+    assert_eq!(
+        store.insert(vec![sandbox], LIMITS).await.unwrap(),
+        Insert::Added
+    );
 }

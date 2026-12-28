@@ -27,7 +27,7 @@ code reviewers catch, miss or get wrong on the same pull requests.
 | Part | Job |
 |---|---|
 | Server (`rust/server`) | API, website, key check, limits, records, and starting and stopping sandboxes |
-| Backends (`firecracker.rs`, `docker.rs`) | Run the sandboxes. Five functions each. |
+| Backends (`firecracker.rs`, `docker.rs`) | Run the sandboxes. Five functions each, and five more for saving. |
 | Agent (`rust/agent`) | Runs commands and handles files inside each sandbox |
 | Network script (`deploy/network.sh`) | Sets up network devices and firewall rules as root, once per boot |
 
@@ -49,11 +49,37 @@ A sandbox that can't start, or that crashes, becomes `failed` and keeps its reas
 - Creates and deletes finish even if the client disconnects or the server is asked to stop.
 - If a delete fails, the record stays `stopping` and deletion is tried again.
 
+### Pausing, snapshots and forks
+
+`running -> pausing -> paused -> starting -> running`
+
+Only the Firecracker backend can do these. All three save the sandbox's memory, disk and CPU state.
+
+| Action | What happens |
+|---|---|
+| Pause | The VM is saved and ends. Its CPUs, memory and network device are free for others. It doesn't expire. |
+| Resume | The saved VM continues in a new process, possibly on another network device. |
+| Snapshot | A copy is saved. The sandbox stops for a moment while its memory is written. |
+| Fork | A temporary snapshot, and new sandboxes that start from it. Makes all copies or none. |
+
+- **After an error, the server looks at what really exists**, not at what should have happened. If the VM
+  still runs, a failed pause changes nothing. If the save is still complete, a failed resume can be tried
+  again.
+- **A save gets its final name last**, so a crash never leaves half a save that looks complete.
+- **A restored VM has the old time and address.** A small root helper inside the VM corrects both. It
+  only accepts connections from the server, not from programs in the sandbox.
+- **Copies share memory** until they change it, because they map the same file.
+- Open connections end, and a command that is running during a save loses its answer. Programs in the
+  background go on.
+- The kernel's random numbers are renewed in every copy. A program that keeps its own random state has
+  the same state in all copies, so start such programs after forking.
+- A save only works with the same Firecracker version and the same kind of CPU.
+
 **Only one server** can use a database or a data folder at a time.
 
 **Clean-up** runs at startup and every 15 seconds. It compares the records with the VMs that are really
-running, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes. Restarting
-the server stops all microVMs.
+running or saved, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes.
+Restarting the server stops all microVMs, but paused sandboxes and snapshots stay.
 
 ## Limits
 
@@ -64,6 +90,7 @@ the server stops all microVMs.
 | Memory per sandbox | 512 MB | 16 GB |
 | Disk per sandbox | 4 GB | Set when the image is built |
 | Lifetime | 30 minutes | 24 hours |
+| Paused sandboxes and snapshots | 10 | Set by the admin |
 | Command time | 60 seconds | 10 minutes |
 | Command output | 1 MB each for stdout and stderr | Same |
 | File size | 5 MB | 5 MB |
@@ -73,7 +100,7 @@ the server stops all microVMs.
 The server promises more CPU and memory than it has, because most sandboxes are idle most of the time.
 A new sandbox has to pass two checks:
 
-1. **Promises:** the CPUs and memory of all sandboxes that haven't failed, plus the new one, stay within
+1. **Promises:** the CPUs and memory of all sandboxes that haven't failed and aren't paused, plus the new one, stay within
    the server's total times a ratio (4 for CPU, 1.5 for memory). This check and the insert are one
    transaction, so parallel requests can't pass it together.
 2. **Reality:** the server really has at least 512 MB of free memory.
@@ -108,5 +135,5 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 
 ## Not in v0.1
 
-Billing, user accounts, more than one server, snapshots, GPUs, a live terminal and incoming connections
+Billing, user accounts, more than one server, GPUs, a live terminal and incoming connections
 to sandboxes.

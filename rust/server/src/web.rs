@@ -20,10 +20,10 @@ use serde::Deserialize;
 use crate::api::ApiKey;
 use crate::orchestrator::Orchestrator;
 use crate::sandboxes::{
-    CommandResult, DEFAULT_TIMEOUT_MINUTES, Error, MAX_TIMEOUT_MINUTES, NewCommand, NewSandbox,
-    Sandboxes, ServerInfo, random_hex,
+    CommandResult, DEFAULT_TIMEOUT_MINUTES, Error, Fork, MAX_TIMEOUT_MINUTES, NewCommand,
+    NewSandbox, NewSnapshot, Sandboxes, ServerInfo, random_hex,
 };
-use crate::store::{Sandbox, State as SandboxState};
+use crate::store::{Sandbox, Snapshot, State as SandboxState};
 
 const COOKIE: &str = "bloodbox_session";
 const SESSION: Duration = Duration::from_hours(12);
@@ -179,6 +179,12 @@ pub fn router<O: Orchestrator>(
         .route("/app", get(overview::<O>).post(create::<O>))
         .route("/app/sandboxes/{id}", get(sandbox::<O>).post(run::<O>))
         .route("/app/sandboxes/{id}/extend", post(extend::<O>))
+        .route("/app/sandboxes/{id}/pause", post(pause::<O>))
+        .route("/app/sandboxes/{id}/resume", post(resume::<O>))
+        .route("/app/sandboxes/{id}/fork", post(fork::<O>))
+        .route("/app/sandboxes/{id}/snapshot", post(snapshot::<O>))
+        .route("/app/snapshots/{id}/start", post(start_snapshot::<O>))
+        .route("/app/snapshots/{id}/delete", post(delete_snapshot::<O>))
         .route("/app/sandboxes/{id}/delete", post(delete::<O>))
         .route("/app/sandboxes/{id}/file", get(download::<O>))
         .route_layer(middleware::from_fn_with_state(
@@ -355,6 +361,10 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
                 p { "Sandboxes reach the internet, but not your server, each other or your private network." }
             }
             div {
+                h2 { "Pause, save and fork" }
+                p { "Save a sandbox with its running programs, continue it later, or start copies of it." }
+            }
+            div {
                 h2 { "More from one server" }
                 p { "Idle sandboxes use little memory, so bloodbox can promise more than the server has." }
             }
@@ -426,10 +436,14 @@ fn badge(state: SandboxState) -> Html {
 }
 
 fn display_name(sandbox: &Sandbox) -> &str {
-    if sandbox.name.is_empty() {
-        &sandbox.id[..sandbox.id.len().min(8)]
+    name_or_id(&sandbox.name, &sandbox.id)
+}
+
+fn name_or_id<'a>(name: &'a str, id: &'a str) -> &'a str {
+    if name.is_empty() {
+        &id[..id.len().min(8)]
     } else {
-        &sandbox.name
+        name
     }
 }
 
@@ -447,10 +461,12 @@ fn usage(info: &ServerInfo) -> Html {
         ("Sandboxes", used.sandboxes, limits.max_sandboxes, ""),
         ("CPUs promised", used.cpus, limits.cpus, ""),
         ("Memory promised", used.memory_mb, limits.memory_mb, " MB"),
+        ("Paused and saved", used.saved, limits.max_saved, ""),
     ];
+    let shown = if info.can_save { 4 } else { 3 };
     html! {
         section.usage aria-label="Server use" {
-            @for (label, used, limit, unit) in rows {
+            @for (label, used, limit, unit) in rows.into_iter().take(shown) {
                 div {
                     span { (label) }
                     strong { (used) " of " (limit) (unit) }
@@ -464,6 +480,7 @@ fn usage(info: &ServerInfo) -> Html {
 async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError> {
     let info = web.sandboxes.info().await?;
     let all = web.sandboxes.list().await?;
+    let snapshots = web.sandboxes.snapshots().await?;
     let body = html! {
         h1 { "Sandboxes" }
         (usage(&info))
@@ -485,6 +502,7 @@ async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError
                 }
             } }
         }
+        @if !snapshots.is_empty() { (snapshot_list(&snapshots)) }
         section.card {
             h2 { "New sandbox" }
             form.grid method="post" action="/app" {
@@ -513,6 +531,35 @@ async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError
     Ok(page("Sandboxes · bloodbox", true, &body))
 }
 
+fn snapshot_list(all: &[Snapshot]) -> Html {
+    html! {
+        h2 { "Snapshots" }
+        div.scroll { table {
+            thead { tr { th { "Name" } th { "Size" } th { "Image" } th { "Saved" } th { "" } } }
+            tbody {
+                @for found in all {
+                    @let name = name_or_id(&found.name, &found.id);
+                    @let path = format!("/app/snapshots/{}", found.id);
+                    tr {
+                        td { (name) }
+                        td { (found.cpus) " CPU, " (found.memory_mb) " MB" }
+                        td { (found.image) }
+                        td { (time(&found.created_at)) }
+                        td.buttons {
+                            form method="post" action={ (path) "/start" } {
+                                button.quiet aria-label={ "Start a sandbox from " (name) } { "Start" }
+                            }
+                            form method="post" action={ (path) "/delete" } {
+                                button.danger aria-label={ "Delete snapshot " (name) } { "Delete" }
+                            }
+                        }
+                    }
+                }
+            }
+        } }
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateForm {
     name: String,
@@ -531,17 +578,47 @@ async fn create<O: Orchestrator>(
     let Form(form) = form?;
     let new = NewSandbox {
         name: form.name,
-        image: form.image,
-        cpus: form.cpus,
-        memory_mb: form.memory_mb,
-        timeout_minutes: form.timeout_minutes,
-        internet: form.internet.is_some(),
+        image: Some(form.image),
+        cpus: Some(form.cpus),
+        memory_mb: Some(form.memory_mb),
+        timeout_minutes: Some(form.timeout_minutes),
+        internet: Some(form.internet.is_some()),
+        snapshot: None,
     };
     let made = web.sandboxes.create(new).await?;
     Ok(Redirect::to(&format!("/app/sandboxes/{}", made.id)))
 }
 
-fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) -> Html {
+/// Pausing, saving and forking a running sandbox.
+fn save_card(path: &str) -> Html {
+    html! {
+        section.card {
+            h2 { "Pause, save or copy" }
+            form.row method="post" action={ (path) "/pause" } {
+                button.quiet { "Pause" }
+                span.small { "Frees its CPUs and memory. Its programs continue when you resume it." }
+            }
+            form.row method="post" action={ (path) "/snapshot" } {
+                label for="snapshot-name" { "Snapshot name" }
+                input #snapshot-name name="name" maxlength="40" pattern="[a-z0-9\\-]*"
+                    placeholder="ready-to-work" title="Lowercase letters, digits and hyphens";
+                button.quiet { "Save snapshot" }
+            }
+            form.row method="post" action={ (path) "/fork" } {
+                label for="count" { "Copies" }
+                input #count type="number" name="count" value="1" min="1" required;
+                button.quiet { "Fork" }
+            }
+        }
+    }
+}
+
+fn sandbox_page(
+    found: &Sandbox,
+    can_save: bool,
+    command: &str,
+    result: Option<&CommandResult>,
+) -> Html {
     let path = format!("/app/sandboxes/{}", found.id);
     let body = html! {
         p { a href="/app" { "← All sandboxes" } }
@@ -586,6 +663,19 @@ fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) 
                     button.quiet { "Extend" }
                 }
             }
+            @if can_save { (save_card(&path)) }
+        }
+        @if found.state == SandboxState::Paused {
+            section.card {
+                h2 { "Paused" }
+                p { "Everything is saved, and its programs continue when you resume it." }
+                form.row method="post" action={ (path) "/resume" } {
+                    label for="minutes" { "Minutes until it's deleted" }
+                    input #minutes type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
+                        min="1" max=(MAX_TIMEOUT_MINUTES) required;
+                    button { "Resume" }
+                }
+            }
         }
         form method="post" action={ (path) "/delete" } {
             button.danger { "Delete sandbox" }
@@ -613,7 +703,8 @@ fn output(result: &CommandResult) -> Html {
 
 async fn sandbox<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Html, WebError> {
     let Path(id) = id?;
-    Ok(sandbox_page(&web.sandboxes.get(&id).await?, "", None))
+    let found = web.sandboxes.get(&id).await?;
+    Ok(sandbox_page(&found, web.sandboxes.can_save(), "", None))
 }
 
 #[derive(Deserialize)]
@@ -636,7 +727,8 @@ async fn run<O: Orchestrator>(
     };
     let result = web.sandboxes.exec(&id, new).await?;
     let found = web.sandboxes.get(&id).await?;
-    Ok(sandbox_page(&found, &command, Some(&result)))
+    let can_save = web.sandboxes.can_save();
+    Ok(sandbox_page(&found, can_save, &command, Some(&result)))
 }
 
 #[derive(Deserialize)]
@@ -652,6 +744,73 @@ async fn extend<O: Orchestrator>(
     let (Path(id), Form(ExtendForm { timeout_minutes })) = (id?, form?);
     let found = web.sandboxes.extend(&id, timeout_minutes).await?;
     Ok(Redirect::to(&format!("/app/sandboxes/{}", found.id)))
+}
+
+async fn pause<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Redirect, WebError> {
+    let Path(id) = id?;
+    let found = web.sandboxes.pause(&id).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{}", found.id)))
+}
+
+async fn resume<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<ExtendForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(ExtendForm { timeout_minutes })) = (id?, form?);
+    let found = web.sandboxes.resume(&id, Some(timeout_minutes)).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{}", found.id)))
+}
+
+#[derive(Deserialize)]
+struct ForkForm {
+    count: u32,
+}
+
+async fn fork<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<ForkForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(ForkForm { count })) = (id?, form?);
+    let copies = Fork {
+        count: Some(count),
+        ..Fork::default()
+    };
+    web.sandboxes.fork(&id, copies).await?;
+    Ok(Redirect::to("/app"))
+}
+
+async fn snapshot<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<NewSnapshot>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(new)) = (id?, form?);
+    web.sandboxes.snapshot(&id, new).await?;
+    Ok(Redirect::to("/app"))
+}
+
+async fn start_snapshot<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+) -> Result<Redirect, WebError> {
+    let Path(id) = id?;
+    let new = NewSandbox {
+        snapshot: Some(id),
+        ..NewSandbox::default()
+    };
+    let made = web.sandboxes.create(new).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{}", made.id)))
+}
+
+async fn delete_snapshot<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+) -> Result<Redirect, WebError> {
+    let Path(id) = id?;
+    web.sandboxes.delete_snapshot(&id).await?;
+    Ok(Redirect::to("/app"))
 }
 
 async fn delete<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Redirect, WebError> {

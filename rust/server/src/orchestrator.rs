@@ -32,6 +32,8 @@ pub struct VmSpec {
     pub cpus: u32,
     pub memory_mb: u32,
     pub internet: bool,
+    /// Start from this snapshot instead of the image.
+    pub snapshot: Option<String>,
 }
 
 /// A connection to the agent in a sandbox.
@@ -53,6 +55,45 @@ pub trait Orchestrator: Send + Sync + 'static {
     fn images(&self) -> impl Future<Output = Result<Vec<String>, VmError>> + Send;
 
     fn connect(&self, id: &str) -> impl Future<Output = Result<Box<dyn Stream>, VmError>> + Send;
+
+    /// Whether the functions below work. A backend without them leaves them out.
+    fn can_save(&self) -> bool {
+        false
+    }
+
+    /// Saves a running sandbox with its memory, under its own ID, and stops it. If this fails, `list`
+    /// tells whether the sandbox is still running. `stop` also deletes what was saved.
+    fn pause(&self, _id: &str) -> impl Future<Output = Result<(), VmError>> + Send {
+        async { Err(cannot_save()) }
+    }
+
+    /// Continues a paused sandbox. If this fails, `saved` tells whether it can be tried again.
+    fn resume(&self, _spec: &VmSpec) -> impl Future<Output = Result<(), VmError>> + Send {
+        async { Err(cannot_save()) }
+    }
+
+    /// Saves a copy of a running sandbox under a new ID. The sandbox keeps running.
+    fn snapshot(
+        &self,
+        _id: &str,
+        _snapshot: &str,
+    ) -> impl Future<Output = Result<(), VmError>> + Send {
+        async { Err(cannot_save()) }
+    }
+
+    /// The IDs of everything that is completely saved: paused sandboxes and snapshots.
+    fn saved(&self) -> impl Future<Output = Result<Vec<String>, VmError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Succeeds if it's already gone. Sandboxes made from it keep working.
+    fn delete_saved(&self, _id: &str) -> impl Future<Output = Result<(), VmError>> + Send {
+        async { Ok(()) }
+    }
+}
+
+fn cannot_save() -> VmError {
+    VmError("this backend can't save sandboxes".into())
 }
 
 /// The files in each fake sandbox.
@@ -62,11 +103,16 @@ type FakeFiles = HashMap<String, BTreeMap<String, Vec<u8>>>;
 #[derive(Clone, Default)]
 pub struct FakeOrchestrator {
     files: Arc<Mutex<FakeFiles>>,
+    saved: Arc<Mutex<FakeFiles>>,
 }
 
 impl FakeOrchestrator {
     fn sandboxes(&self) -> MutexGuard<'_, FakeFiles> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn saves(&self) -> MutexGuard<'_, FakeFiles> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn answer(&self, id: &str, request: Request, body: Vec<u8>) -> (Response, Vec<u8>) {
@@ -140,14 +186,54 @@ impl FakeOrchestrator {
     }
 }
 
+fn missing() -> VmError {
+    VmError("no such sandbox".into())
+}
+
 impl Orchestrator for FakeOrchestrator {
     async fn start(&self, spec: &VmSpec) -> Result<(), VmError> {
-        self.sandboxes().insert(spec.id.clone(), BTreeMap::new());
+        let files = match &spec.snapshot {
+            Some(snapshot) => self.saves().get(snapshot).cloned().ok_or_else(missing)?,
+            None => BTreeMap::new(),
+        };
+        self.sandboxes().insert(spec.id.clone(), files);
         Ok(())
     }
 
     async fn stop(&self, id: &str) -> Result<(), VmError> {
         self.sandboxes().remove(id);
+        self.saves().remove(id);
+        Ok(())
+    }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    async fn pause(&self, id: &str) -> Result<(), VmError> {
+        let files = self.sandboxes().remove(id).ok_or_else(missing)?;
+        self.saves().insert(id.to_owned(), files);
+        Ok(())
+    }
+
+    async fn resume(&self, spec: &VmSpec) -> Result<(), VmError> {
+        let files = self.saves().remove(&spec.id).ok_or_else(missing)?;
+        self.sandboxes().insert(spec.id.clone(), files);
+        Ok(())
+    }
+
+    async fn snapshot(&self, id: &str, snapshot: &str) -> Result<(), VmError> {
+        let files = self.sandboxes().get(id).cloned().ok_or_else(missing)?;
+        self.saves().insert(snapshot.to_owned(), files);
+        Ok(())
+    }
+
+    async fn saved(&self) -> Result<Vec<String>, VmError> {
+        Ok(self.saves().keys().cloned().collect())
+    }
+
+    async fn delete_saved(&self, id: &str) -> Result<(), VmError> {
+        self.saves().remove(id);
         Ok(())
     }
 

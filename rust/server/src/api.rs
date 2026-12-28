@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::orchestrator::Orchestrator;
-use crate::sandboxes::{CommandResult, Error, NewCommand, NewSandbox, Sandboxes, ServerInfo};
-use crate::store::Sandbox;
+use crate::sandboxes::{
+    CommandResult, Error, Fork, NewCommand, NewSandbox, NewSnapshot, Sandboxes, ServerInfo,
+};
+use crate::store::{Sandbox, Snapshot};
 
 const MIN_KEY_LEN: usize = 32;
 const MAX_JSON_BYTES: usize = 256 * 1024;
@@ -50,9 +52,11 @@ impl Error {
         match self {
             Self::Invalid { .. } => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::LimitReached(_) | Self::NoCapacity(_) | Self::Conflict { .. } => {
-                StatusCode::CONFLICT
-            }
+            Self::LimitReached(_)
+            | Self::SaveLimitReached(_)
+            | Self::NoCapacity(_)
+            | Self::Conflict { .. } => StatusCode::CONFLICT,
+            Self::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::StartFailed { .. } | Self::StopFailed { .. } | Self::Backend(_) => {
                 StatusCode::BAD_GATEWAY
             }
@@ -65,6 +69,8 @@ impl Error {
             Self::Invalid { code, .. } | Self::Conflict { code, .. } => code,
             Self::NotFound(_) => "not_found",
             Self::LimitReached(_) => "limit_reached",
+            Self::SaveLimitReached(_) => "save_limit_reached",
+            Self::NotSupported(_) => "not_supported",
             Self::NoCapacity(_) => "no_capacity",
             Self::StartFailed { .. } => "start_failed",
             Self::StopFailed { .. } => "stop_failed",
@@ -92,6 +98,15 @@ pub fn router<O: Orchestrator>(sandboxes: Sandboxes<O>, key: ApiKey) -> Router {
         .route("/v1/sandboxes", get(list::<O>).post(create::<O>))
         .route("/v1/sandboxes/{id}", get(show::<O>).delete(delete::<O>))
         .route("/v1/sandboxes/{id}/extend", post(extend::<O>))
+        .route("/v1/sandboxes/{id}/pause", post(pause::<O>))
+        .route("/v1/sandboxes/{id}/resume", post(resume::<O>))
+        .route("/v1/sandboxes/{id}/fork", post(fork::<O>))
+        .route("/v1/sandboxes/{id}/snapshot", post(snapshot::<O>))
+        .route("/v1/snapshots", get(list_snapshots::<O>))
+        .route(
+            "/v1/snapshots/{id}",
+            get(show_snapshot::<O>).delete(delete_snapshot::<O>),
+        )
         .route("/v1/sandboxes/{id}/exec", post(exec::<O>))
         .route("/v1/sandboxes/{id}/files", files)
         .route("/v1/sandboxes/{id}/files/list", get(list_files::<O>))
@@ -132,6 +147,15 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))
 }
 
+/// Like [`parse`], but no body means all defaults.
+fn parse_optional<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, ApiError> {
+    if body.is_empty() {
+        Ok(T::default())
+    } else {
+        parse(body)
+    }
+}
+
 async fn info<O: Orchestrator>(State(api): Service<O>) -> Result<Json<ServerInfo>, ApiError> {
     Ok(Json(api.info().await?))
 }
@@ -149,12 +173,7 @@ async fn create<O: Orchestrator>(
     State(api): Service<O>,
     body: Body,
 ) -> Result<(StatusCode, Json<Sandbox>), ApiError> {
-    let body = body?;
-    let new = if body.is_empty() {
-        NewSandbox::default()
-    } else {
-        parse(&body)?
-    };
+    let new: NewSandbox = parse_optional(&body?)?;
     Ok((StatusCode::CREATED, Json(api.create(new).await?)))
 }
 
@@ -178,6 +197,70 @@ async fn extend<O: Orchestrator>(
     let Path(id) = id?;
     let ExtendRequest { timeout_minutes } = parse(&body?)?;
     Ok(Json(api.extend(&id, timeout_minutes).await?))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct ResumeRequest {
+    timeout_minutes: Option<u32>,
+}
+
+async fn pause<O: Orchestrator>(State(api): Service<O>, id: Id) -> Result<Json<Sandbox>, ApiError> {
+    let Path(id) = id?;
+    Ok(Json(api.pause(&id).await?))
+}
+
+async fn resume<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+    body: Body,
+) -> Result<Json<Sandbox>, ApiError> {
+    let Path(id) = id?;
+    let ResumeRequest { timeout_minutes } = parse_optional(&body?)?;
+    Ok(Json(api.resume(&id, timeout_minutes).await?))
+}
+
+async fn fork<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+    body: Body,
+) -> Result<(StatusCode, Json<Vec<Sandbox>>), ApiError> {
+    let Path(id) = id?;
+    let fork: Fork = parse_optional(&body?)?;
+    Ok((StatusCode::CREATED, Json(api.fork(&id, fork).await?)))
+}
+
+async fn snapshot<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+    body: Body,
+) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
+    let Path(id) = id?;
+    let new: NewSnapshot = parse_optional(&body?)?;
+    Ok((StatusCode::CREATED, Json(api.snapshot(&id, new).await?)))
+}
+
+async fn list_snapshots<O: Orchestrator>(
+    State(api): Service<O>,
+) -> Result<Json<Vec<Snapshot>>, ApiError> {
+    Ok(Json(api.snapshots().await?))
+}
+
+async fn show_snapshot<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+) -> Result<Json<Snapshot>, ApiError> {
+    let Path(id) = id?;
+    Ok(Json(api.get_snapshot(&id).await?))
+}
+
+async fn delete_snapshot<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+) -> Result<StatusCode, ApiError> {
+    let Path(id) = id?;
+    api.delete_snapshot(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn exec<O: Orchestrator>(

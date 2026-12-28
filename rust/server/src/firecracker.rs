@@ -2,16 +2,25 @@
 //!
 //! The server needs access to `/dev/kvm`, but not root. `deploy/network.sh` prepares one network
 //! device per slot as root when the machine boots, and sandboxes take the free ones.
+//!
+//! A running microVM has a folder in `vms`, and a paused one or a snapshot has one in `saved`. A saved
+//! folder holds the disk, the memory and the state of the VM. It gets its name last, so a crash never
+//! leaves half a save that looks complete.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use bloodbox_agent::protocol::VSOCK_PORT;
+use bloodbox_agent::protocol::{
+    Address, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message, write_message,
+};
+use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -24,6 +33,16 @@ use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const COPY_TIMEOUT: Duration = Duration::from_mins(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Saving writes all of the sandbox's memory to the disk.
+const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Saving is refused if less than this would be left for running sandboxes.
+const KEEP_FREE_DISK_MB: u64 = 1024;
+const DISK: &str = "disk.ext4";
+const MEMORY: &str = "memory";
+const STATE: &str = "state";
+/// The end of the name of a save that isn't complete.
+const PART: &str = ".part";
 /// If the server runs out of memory, Linux should stop a sandbox and not the server.
 const OOM_SCORE: &str = "500";
 /// 50 MB/s each way, with a short burst.
@@ -33,12 +52,16 @@ pub struct Firecracker {
     kernel: PathBuf,
     images: PathBuf,
     vms: PathBuf,
+    saved: PathBuf,
     slots: u32,
     running: Mutex<HashMap<String, Vm>>,
+    /// Held while saving, so two saves can't both count on the same free disk space.
+    saving: tokio::sync::Mutex<()>,
 }
 
 struct Vm {
     slot: u32,
+    memory_mb: u32,
     /// `None` while the VM's disk is still being copied.
     process: Option<Child>,
 }
@@ -61,11 +84,16 @@ impl Firecracker {
             kernel: data_dir.join("vmlinux"),
             images: data_dir.join("images"),
             vms: data_dir.join("vms"),
+            saved: data_dir.join("saved"),
             slots,
             running: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
         };
         fs::metadata(&found.kernel).map_err(|error| failed("kernel", &error))?;
-        fs::create_dir_all(&found.vms).map_err(|error| failed("vms folder", &error))?;
+        for folder in [&found.vms, &found.saved] {
+            fs::create_dir_all(folder)
+                .map_err(|error| failed(&folder.display().to_string(), &error))?;
+        }
         found
             .remove_leftovers()
             .map_err(|error| failed("leftover VMs", &error))?;
@@ -82,19 +110,26 @@ impl Firecracker {
             kill_leftover(&folder);
             fs::remove_dir_all(&folder)?;
         }
+        for entry in fs::read_dir(&self.saved)? {
+            let folder = entry?.path();
+            if !is_complete(&folder) {
+                fs::remove_dir_all(&folder)?;
+            }
+        }
         Ok(())
     }
 
     /// Reserves a network slot, so two sandboxes never share one.
-    fn take_slot(&self, id: &str) -> Result<u32, VmError> {
+    fn take_slot(&self, spec: &VmSpec) -> Result<u32, VmError> {
         let mut running = self.running();
         let slot = (0..self.slots)
             .find(|slot| running.values().all(|vm| vm.slot != *slot))
             .ok_or_else(|| VmError("no free network slot".into()))?;
         running.insert(
-            id.to_owned(),
+            spec.id.clone(),
             Vm {
                 slot,
+                memory_mb: spec.memory_mb,
                 process: None,
             },
         );
@@ -106,18 +141,33 @@ impl Firecracker {
         tokio::fs::create_dir(&folder)
             .await
             .map_err(|error| failed("VM folder", &error))?;
+        if let Some(snapshot) = &spec.snapshot {
+            let saved = self.saved.join(snapshot);
+            copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
+            link_memory(&saved, &folder)?;
+            self.restore(spec, slot).await?;
+            return self.run_restored(spec, slot).await;
+        }
         copy_disk(
             &self.images.join(format!("{}.ext4", spec.image)),
-            &folder.join("disk.ext4"),
+            &folder.join(DISK),
         )
         .await?;
         let config = vm_config(&self.kernel, spec, slot).to_string();
         tokio::fs::write(folder.join("config.json"), config)
             .await
             .map_err(|error| failed("VM config", &error))?;
-        // Paths in the config are relative to the VM's folder, which keeps socket paths short.
+        let console = self.launch(spec, &["--config-file", "config.json"])?;
+        self.wait_for_agent(&spec.id, &console).await
+    }
+
+    /// Starts the Firecracker process. Paths are relative to the VM's folder, which keeps socket paths
+    /// short and lets a snapshot be restored in another folder.
+    fn launch(&self, spec: &VmSpec, args: &[&str]) -> Result<Console, VmError> {
+        let folder = self.vms.join(&spec.id);
         let mut process = Command::new("firecracker")
-            .args(["--no-api", "--config-file", "config.json", "--id", &spec.id])
+            .args(["--api-sock", "api.sock", "--id", &spec.id])
+            .args(args)
             .current_dir(&folder)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin")
@@ -143,16 +193,208 @@ impl Firecracker {
                 .map_err(|error| failed("VM process ID", &error))?;
             let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), OOM_SCORE);
         }
+        Ok(console)
+    }
 
+    /// Loads the saved memory and state into a new process, but doesn't let it run yet. Until then, the
+    /// disk stays unchanged and everything can be tried again.
+    async fn restore(&self, spec: &VmSpec, slot: u32) -> Result<(), VmError> {
+        let console = self.launch(spec, &[])?;
+        let socket = self.vms.join(&spec.id).join("api.sock");
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while UnixStream::connect(&socket).await.is_err() {
+            if Instant::now() > deadline || !self.is_alive(&spec.id) {
+                return Err(VmError(format!(
+                    "firecracker did not start: {}",
+                    console.last_line()
+                )));
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let mut load = json!({
+            "snapshot_path": STATE,
+            "mem_backend": { "backend_type": "File", "backend_path": MEMORY },
+        });
+        if spec.internet {
+            let device = SlotNetwork::new(slot).device;
+            load["network_overrides"] = json!([{ "iface_id": "eth0", "host_dev_name": device }]);
+        }
+        self.request(&spec.id, "PUT", "/snapshot/load", &load, SAVE_TIMEOUT)
+            .await
+    }
+
+    /// Lets a restored VM run, then corrects its clock and its address.
+    async fn run_restored(&self, spec: &VmSpec, slot: u32) -> Result<(), VmError> {
+        self.set_running(&spec.id, true).await?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let network = SlotNetwork::new(slot);
+        let setup = Setup {
+            now_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
+            address: spec.internet.then_some(Address {
+                guest: network.guest,
+                prefix: 30,
+                gateway: network.host,
+            }),
+        };
+        let asking = async {
+            let mut stream = self
+                .connect_to(&spec.id, SETUP_PORT)
+                .await
+                .map_err(|error| io::Error::other(error.0))?;
+            write_message(&mut stream, &setup, &[]).await?;
+            read_message(&mut stream).await
+        };
+        match timeout(REQUEST_TIMEOUT, asking).await {
+            Ok(Ok((Response::Written, _))) => {}
+            Ok(Ok((Response::Error { message, .. }, _))) => {
+                return Err(VmError(format!("setup after restoring: {message}")));
+            }
+            Ok(Ok(_)) => return Err(VmError("setup after restoring: unexpected answer".into())),
+            Ok(Err(error)) => return Err(failed("setup after restoring", &error)),
+            Err(_) => return Err(VmError("setup after restoring: no answer".into())),
+        }
+        self.connect(&spec.id).await.map(drop)
+    }
+
+    /// Pauses or continues the VM's CPUs.
+    async fn set_running(&self, id: &str, running: bool) -> Result<(), VmError> {
+        let state = json!({ "state": if running { "Resumed" } else { "Paused" } });
+        self.request(id, "PATCH", "/vm", &state, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Writes the memory and state of a VM whose CPUs are paused.
+    async fn write_memory(&self, id: &str, into: &Path) -> Result<(), VmError> {
+        let paths = json!({
+            "snapshot_type": "Full",
+            "snapshot_path": into.join(STATE),
+            "mem_file_path": into.join(MEMORY),
+        });
+        self.request(id, "PUT", "/snapshot/create", &paths, SAVE_TIMEOUT)
+            .await
+    }
+
+    /// Sends one request to Firecracker's API.
+    async fn request(
+        &self,
+        id: &str,
+        method: &str,
+        path: &str,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<(), VmError> {
+        let socket = self.vms.join(id).join("api.sock");
+        let body = body.to_string();
+        let asking = async {
+            let mut stream = UnixStream::connect(socket).await?;
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await?;
+            read_answer(&mut stream).await
+        };
+        match timeout(limit, asking).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(reason))) => Err(VmError(format!("firecracker: {reason}"))),
+            Ok(Err(error)) => Err(failed("firecracker", &error)),
+            Err(_) => Err(VmError(format!("firecracker: {path} took too long"))),
+        }
+    }
+
+    /// Refuses to save if the disk could fill up, because running sandboxes write to it too.
+    fn check_disk_space(&self, id: &str) -> Result<(), VmError> {
+        let memory_mb = self.running().get(id).map_or(0, |vm| vm.memory_mb);
+        let disk =
+            fs::metadata(self.vms.join(id).join(DISK)).map_err(|error| failed("disk", &error))?;
+        let space = statvfs(&self.saved).map_err(|error| failed("free space", &error.into()))?;
+        let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
+        let needed_mb = u64::from(memory_mb) + disk.blocks() * 512 / (1024 * 1024);
+        if free_mb < needed_mb + KEEP_FREE_DISK_MB {
+            return Err(VmError(format!(
+                "not enough free disk space: this needs {needed_mb} MB"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Makes the folder that a save is written to. [`Self::finish_save`] gives it its real name.
+    fn begin_save(&self, saved: &str) -> Result<PathBuf, VmError> {
+        let part = self.saved.join(format!("{saved}{PART}"));
+        fs::create_dir(&part).map_err(|error| failed("saved folder", &error))?;
+        Ok(part)
+    }
+
+    async fn finish_save(&self, part: &Path, saved: &str) -> Result<(), VmError> {
+        // Unused memory is all zeros. Without this, it would take real disk space.
+        let digging = Command::new("fallocate")
+            .args(["--dig-holes", MEMORY])
+            .current_dir(part)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        if !matches!(timeout(SAVE_TIMEOUT, digging).await, Ok(Ok(output)) if output.status.success())
+        {
+            eprintln!("bloodbox: the memory of {saved} takes more disk space than it needs");
+        }
+        fs::rename(part, self.saved.join(saved)).map_err(|error| failed("saved folder", &error))
+    }
+
+    async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
+        self.set_running(id, false).await?;
+        if let Err(error) = self.write_memory(id, part).await {
+            self.set_running(id, true).await?;
+            return Err(error);
+        }
+        self.end_process(id).await?;
+        fs::rename(self.vms.join(id).join(DISK), part.join(DISK))
+            .map_err(|error| failed("disk", &error))
+    }
+
+    async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
+        self.set_running(id, false).await?;
+        let saved = async {
+            self.write_memory(id, part).await?;
+            copy_disk(&self.vms.join(id).join(DISK), &part.join(DISK)).await
+        }
+        .await;
+        // Whatever happened, the sandbox has to go on.
+        self.set_running(id, true).await?;
+        saved
+    }
+
+    async fn end_process(&self, id: &str) -> Result<(), VmError> {
+        let process = self.running().get_mut(id).and_then(|vm| vm.process.take());
+        if let Some(mut process) = process {
+            process
+                .kill()
+                .await
+                .map_err(|error| failed("stop", &error))?;
+        }
+        Ok(())
+    }
+
+    /// Removes everything of a VM that isn't running anymore.
+    async fn forget(&self, id: &str) -> Result<(), VmError> {
+        remove_folder(&self.vms.join(id)).await?;
+        // Only now can another sandbox use the network slot.
+        self.running().remove(id);
+        Ok(())
+    }
+
+    async fn wait_for_agent(&self, id: &str, console: &Console) -> Result<(), VmError> {
         let deadline = Instant::now() + BOOT_TIMEOUT;
         while Instant::now() < deadline {
-            if !self.is_alive(&spec.id) {
+            if !self.is_alive(id) {
                 return Err(VmError(format!(
                     "the VM stopped while booting: {}",
                     console.last_line()
                 )));
             }
-            if self.connect(&spec.id).await.is_ok() {
+            if self.connect(id).await.is_ok() {
                 return Ok(());
             }
             sleep(Duration::from_millis(20)).await;
@@ -170,7 +412,7 @@ impl Firecracker {
 
 impl Orchestrator for Firecracker {
     async fn start(&self, spec: &VmSpec) -> Result<(), VmError> {
-        let slot = self.take_slot(&spec.id)?;
+        let slot = self.take_slot(spec)?;
         if let Err(error) = self.boot(spec, slot).await {
             self.stop(&spec.id).await?;
             return Err(error);
@@ -179,22 +421,84 @@ impl Orchestrator for Firecracker {
     }
 
     async fn stop(&self, id: &str) -> Result<(), VmError> {
-        let process = self.running().get_mut(id).and_then(|vm| vm.process.take());
-        if let Some(mut process) = process {
-            process
-                .kill()
-                .await
-                .map_err(|error| failed("stop", &error))?;
+        self.end_process(id).await?;
+        self.delete_saved(id).await?;
+        self.forget(id).await
+    }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    async fn pause(&self, id: &str) -> Result<(), VmError> {
+        let _saving = self.saving.lock().await;
+        self.check_disk_space(id)?;
+        let part = self.begin_save(id)?;
+        let paused = match self.pause_into(id, &part).await {
+            Ok(()) => self.finish_save(&part, id).await,
+            Err(error) => Err(error),
+        };
+        if paused.is_err() {
+            remove_folder(&part).await?;
+            return paused;
         }
-        match tokio::fs::remove_dir_all(self.vms.join(id)).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(failed("VM folder", &error));
+        self.forget(id).await
+    }
+
+    async fn resume(&self, spec: &VmSpec) -> Result<(), VmError> {
+        let slot = self.take_slot(spec)?;
+        let folder = self.vms.join(&spec.id);
+        let saved = self.saved.join(&spec.id);
+        let loading = async {
+            fs::create_dir(&folder).map_err(|error| failed("VM folder", &error))?;
+            link_memory(&saved, &folder)?;
+            fs::rename(saved.join(DISK), folder.join(DISK))
+                .map_err(|error| failed("disk", &error))?;
+            self.restore(spec, slot).await
+        };
+        if let Err(error) = loading.await {
+            self.end_process(&spec.id).await?;
+            // The VM never ran, so its disk still fits the saved memory.
+            if folder.join(DISK).exists() {
+                fs::rename(folder.join(DISK), saved.join(DISK))
+                    .map_err(|error| failed("disk", &error))?;
             }
-            _ => {}
+            self.forget(&spec.id).await?;
+            return Err(error);
         }
-        // Only now can another sandbox use the network slot.
-        self.running().remove(id);
-        Ok(())
+        if let Err(error) = self.run_restored(spec, slot).await {
+            self.stop(&spec.id).await?;
+            return Err(error);
+        }
+        self.delete_saved(&spec.id).await
+    }
+
+    async fn snapshot(&self, id: &str, snapshot: &str) -> Result<(), VmError> {
+        let _saving = self.saving.lock().await;
+        self.check_disk_space(id)?;
+        let part = self.begin_save(snapshot)?;
+        let saved = match self.snapshot_into(id, &part).await {
+            Ok(()) => self.finish_save(&part, snapshot).await,
+            Err(error) => Err(error),
+        };
+        if saved.is_err() {
+            remove_folder(&part).await?;
+        }
+        saved
+    }
+
+    async fn saved(&self) -> Result<Vec<String>, VmError> {
+        let folders = fs::read_dir(&self.saved).map_err(|error| failed("saved", &error))?;
+        Ok(folders
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                is_complete(&entry.path()).then(|| entry.file_name().into_string().ok())?
+            })
+            .collect())
+    }
+
+    async fn delete_saved(&self, id: &str) -> Result<(), VmError> {
+        remove_folder(&self.saved.join(id)).await
     }
 
     async fn list(&self) -> Result<Vec<String>, VmError> {
@@ -222,11 +526,18 @@ impl Orchestrator for Firecracker {
     }
 
     async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, VmError> {
+        Ok(Box::new(self.connect_to(id, VSOCK_PORT).await?))
+    }
+}
+
+impl Firecracker {
+    /// Connects to a vsock port in the VM.
+    async fn connect_to(&self, id: &str, port: u32) -> Result<UnixStream, VmError> {
         let path = self.vms.join(id).join("agent.sock");
         let connecting = async {
             let mut stream = UnixStream::connect(path).await?;
             stream
-                .write_all(format!("CONNECT {VSOCK_PORT}\n").as_bytes())
+                .write_all(format!("CONNECT {port}\n").as_bytes())
                 .await?;
             // Firecracker answers with "OK <port>". Read one byte at a time, because everything
             // after the line belongs to the agent.
@@ -241,7 +552,7 @@ impl Orchestrator for Firecracker {
             }
         };
         match timeout(CONNECT_TIMEOUT, connecting).await {
-            Ok(Ok(stream)) => Ok(Box::new(stream)),
+            Ok(Ok(stream)) => Ok(stream),
             Ok(Err(error)) => Err(failed("agent", &error)),
             Err(_) => Err(VmError("agent: no answer".into())),
         }
@@ -276,7 +587,7 @@ fn vm_config(kernel: &Path, spec: &VmSpec, slot: u32) -> Value {
         "boot-source": { "kernel_image_path": kernel, "boot_args": boot_args },
         "drives": [{
             "drive_id": "rootfs",
-            "path_on_host": "disk.ext4",
+            "path_on_host": DISK,
             "is_root_device": true,
             "is_read_only": false,
         }],
@@ -289,22 +600,82 @@ fn vm_config(kernel: &Path, spec: &VmSpec, slot: u32) -> Value {
 /// Must match `deploy/network.sh`: slot N uses the N-th block of four addresses in 172.30.0.0/16.
 struct SlotNetwork {
     device: String,
-    host: String,
-    guest: String,
+    host: Ipv4Addr,
+    guest: Ipv4Addr,
     mac: String,
 }
 
 impl SlotNetwork {
     fn new(slot: u32) -> Self {
         let first = slot * 4;
-        let (high, low) = (first / 256, first % 256);
+        // The installer allows at most 16384 slots, so this always fits.
+        let [_, _, high, low] = first.to_be_bytes();
         Self {
             device: format!("bloodbox{slot}"),
-            host: format!("172.30.{high}.{}", low + 1),
-            guest: format!("172.30.{high}.{}", low + 2),
+            host: Ipv4Addr::new(172, 30, high, low + 1),
+            guest: Ipv4Addr::new(172, 30, high, low + 2),
             mac: format!("06:00:ac:1e:{high:02x}:{:02x}", low + 2),
         }
     }
+}
+
+fn is_complete(saved: &Path) -> bool {
+    let is_part = saved.extension().is_some_and(|end| end == &PART[1..]);
+    !is_part
+        && [DISK, MEMORY, STATE]
+            .iter()
+            .all(|file| saved.join(file).exists())
+}
+
+/// Shares the saved memory with a new VM. The VM never changes these files, and they stay until nobody
+/// uses them, so the saved folder can be deleted while the VM runs.
+fn link_memory(saved: &Path, folder: &Path) -> Result<(), VmError> {
+    for file in [MEMORY, STATE] {
+        fs::hard_link(saved.join(file), folder.join(file))
+            .map_err(|error| failed("saved memory", &error))?;
+    }
+    Ok(())
+}
+
+async fn remove_folder(folder: &Path) -> Result<(), VmError> {
+    match tokio::fs::remove_dir_all(folder).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(failed(&folder.display().to_string(), &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Reads an HTTP answer. The inner error is what Firecracker says went wrong.
+async fn read_answer(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Result<(), String>> {
+    const LONGEST: usize = 64 * 1024;
+    let unexpected = || io::Error::other("unexpected answer");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > LONGEST {
+            return Err(unexpected());
+        }
+        head.push(stream.read_u8().await?);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    let status: u16 = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .ok_or_else(unexpected)?;
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(Ok(0), |length| length.trim().parse())
+        .map_err(|_| unexpected())?;
+    let mut body = vec![0; length.min(LONGEST)];
+    stream.read_exact(&mut body).await?;
+    if (200..300).contains(&status) {
+        return Ok(Ok(()));
+    }
+    let answer: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let reason = answer["fault_message"].as_str().unwrap_or("unknown error");
+    Ok(Err(reason.to_owned()))
 }
 
 /// Copies only the used parts, and shares them on filesystems that can (such as XFS and Btrfs).
@@ -384,7 +755,37 @@ mod tests {
             cpus: 2,
             memory_mb: 512,
             internet,
+            snapshot: None,
         }
+    }
+
+    #[tokio::test]
+    async fn answers_from_firecracker_are_understood() {
+        let good = b"HTTP/1.1 204 No Content\r\nServer: x\r\n\r\n";
+        assert_eq!(read_answer(&mut good.as_slice()).await.ok(), Some(Ok(())));
+        let bad =
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 24\r\n\r\n{\"fault_message\":\"nope\"}";
+        let answer = read_answer(&mut bad.as_slice()).await.ok();
+        assert_eq!(answer, Some(Err("nope".into())));
+        for cut in [&b"HTTP/1.1 2"[..], b"hello\r\n\r\n"] {
+            assert!(read_answer(&mut { cut }).await.is_err());
+        }
+    }
+
+    #[test]
+    fn half_a_save_is_not_complete() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let saved = folder.path().join("abc");
+        fs::create_dir(&saved)?;
+        fs::write(saved.join(DISK), "")?;
+        fs::write(saved.join(MEMORY), "")?;
+        assert!(!is_complete(&saved));
+        fs::write(saved.join(STATE), "")?;
+        assert!(is_complete(&saved));
+        let part = folder.path().join("abc.part");
+        fs::rename(&saved, &part)?;
+        assert!(!is_complete(&part));
+        Ok(())
     }
 
     #[tokio::test]
@@ -403,13 +804,13 @@ mod tests {
     fn slots_have_their_own_addresses() {
         let first = SlotNetwork::new(0);
         assert_eq!(
-            (first.host.as_str(), first.guest.as_str()),
-            ("172.30.0.1", "172.30.0.2")
+            (first.host, first.guest),
+            (Ipv4Addr::new(172, 30, 0, 1), Ipv4Addr::new(172, 30, 0, 2))
         );
         let later = SlotNetwork::new(65);
         assert_eq!(
-            (later.host.as_str(), later.guest.as_str()),
-            ("172.30.1.5", "172.30.1.6")
+            (later.host, later.guest),
+            (Ipv4Addr::new(172, 30, 1, 5), Ipv4Addr::new(172, 30, 1, 6))
         );
         assert_eq!(
             (later.device.as_str(), later.mac.as_str()),

@@ -17,6 +17,7 @@ const LIMITS: Limits = Limits {
     cpus: 16,
     memory_mb: 16_000,
     min_free_memory_mb: 0,
+    max_saved: 4,
 };
 
 struct Browser {

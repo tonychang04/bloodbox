@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::Ipv4Addr;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The vsock port the agent listens on inside a microVM.
 pub const VSOCK_PORT: u32 = 5000;
+/// The vsock port for [`Setup`]. Only root can listen on ports below 1024.
+pub const SETUP_PORT: u32 = 1000;
 /// The largest file that can be read or written.
 pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 /// How much of stdout and of stderr is kept.
@@ -24,6 +27,22 @@ pub enum Request {
     ReadFile { path: String },
     WriteFile { path: String },
     ListFiles { path: String },
+}
+
+/// What a microVM has to change after it was restored: its clock stood still, and it may have moved to
+/// another network device. The answer is [`Response::Written`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    /// Milliseconds since 1970.
+    pub now_ms: u64,
+    pub address: Option<Address>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub guest: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -63,6 +63,7 @@ impl Config {
                 cpus: oversold(cpus, ratio("BLOODBOX_CPU_OVERSELL", 4.0)?),
                 memory_mb: oversold(memory_mb, ratio("BLOODBOX_MEMORY_OVERSELL", 1.5)?),
                 min_free_memory_mb: setting("BLOODBOX_MIN_FREE_MEMORY_MB", 512)?,
+                max_saved: setting("BLOODBOX_MAX_SAVED", 10)?,
             },
         })
     }

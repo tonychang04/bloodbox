@@ -18,5 +18,7 @@ export HOME=/home/sandbox USER=sandbox
 # The image's own PATH may not have the tools below.
 PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 . /etc/bloodbox-workdir
+# Lets the server correct the clock and the address after a pause. Only root can do that.
+bloodbox-agent --setup &
 exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
   /usr/local/bin/bloodbox-agent --vsock

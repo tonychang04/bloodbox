@@ -16,7 +16,7 @@ use ureq::http::{Request, Response};
 use ureq::{Agent, Body};
 
 use crate::sandboxes::CommandResult;
-use crate::store::Sandbox;
+use crate::store::{Sandbox, Snapshot};
 
 /// Longer than the longest command a server runs.
 const TIMEOUT: Duration = Duration::from_mins(11);
@@ -36,7 +36,46 @@ pub enum Command {
     Cp { from: String, to: String },
     /// Keep a sandbox for at least this many minutes from now
     Extend { id: String, minutes: u32 },
+    /// Save a sandbox with its memory and free its CPUs and memory
+    Pause { id: String },
+    /// Continue a paused sandbox
+    Resume {
+        id: String,
+        /// Minutes until the sandbox is deleted
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+    },
+    /// Copy a running sandbox, with its files and running programs, and print the new IDs
+    Fork {
+        id: String,
+        /// How many copies to make
+        #[arg(short = 'n', long, default_value_t = 1)]
+        count: u32,
+        /// Minutes until the copies are deleted
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+    },
+    /// Save, list and delete snapshots
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
     /// Delete sandboxes
+    Rm {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SnapshotCommand {
+    /// Save a copy of a running sandbox and print the snapshot's ID
+    Save {
+        id: String,
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+    /// List snapshots
+    Ls,
+    /// Delete snapshots
     Rm {
         #[arg(required = true)]
         ids: Vec<String>,
@@ -47,13 +86,18 @@ pub enum Command {
 pub struct Create {
     #[arg(long, default_value = "")]
     name: String,
-    #[arg(long, default_value = "default")]
-    image: String,
-    #[arg(long, default_value_t = 1)]
-    cpus: u32,
-    /// Memory in MB
-    #[arg(long, default_value_t = 512)]
-    memory: u32,
+    /// The image to start from [default: default]
+    #[arg(long)]
+    image: Option<String>,
+    /// [default: 1]
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// Memory in MB [default: 512]
+    #[arg(long)]
+    memory: Option<u32>,
+    /// Start from this snapshot, which already decides the image, size and internet access
+    #[arg(long, conflicts_with_all = ["image", "cpus", "memory", "no_internet"])]
+    snapshot: Option<String>,
     /// Minutes until the sandbox is deleted
     #[arg(long, default_value_t = 30)]
     minutes: u32,
@@ -129,7 +173,7 @@ impl Client {
         }
         let request = Request::builder()
             .method(method)
-            .uri(format!("{}/v1/sandboxes{path}", self.url))
+            .uri(format!("{}/v1{path}", self.url))
             .header("Authorization", format!("Bearer {}", self.key))
             .body(body)
             .map_err(|error| format!("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid: {error}"))?;
@@ -182,19 +226,22 @@ fn try_run(command: Command) -> Result<ExitCode> {
     match command {
         Command::Serve => return Err("serve isn't a client command".into()),
         Command::Create(new) => {
-            let body = json!({
+            let mut body = json!({
                 "name": new.name,
                 "image": new.image,
                 "cpus": new.cpus,
                 "memory_mb": new.memory,
                 "timeout_minutes": new.minutes,
-                "internet": !new.no_internet,
+                "snapshot": new.snapshot,
             });
-            let made: Sandbox = client.json("POST", "", &body)?;
+            if new.no_internet {
+                body["internet"] = false.into();
+            }
+            let made: Sandbox = client.json("POST", "/sandboxes", &body)?;
             println!("{}", made.id);
         }
         Command::Ls => {
-            let all: Vec<Sandbox> = client.json("GET", "", &Value::Null)?;
+            let all: Vec<Sandbox> = client.json("GET", "/sandboxes", &Value::Null)?;
             println!(
                 "{:<32}  {:<16}  {:<8}  {:>4}  {:>6}  EXPIRES",
                 "ID", "NAME", "STATE", "CPUS", "MB"
@@ -219,16 +266,68 @@ fn try_run(command: Command) -> Result<ExitCode> {
         Command::Cp { from, to } => copy(&client, &from, &to)?,
         Command::Extend { id, minutes } => {
             let body = json!({ "timeout_minutes": minutes });
-            let found: Sandbox = client.json("POST", &format!("/{}/extend", encode(&id)), &body)?;
+            let path = format!("{}/extend", sandbox(&id));
+            let found: Sandbox = client.json("POST", &path, &body)?;
             println!("{}", found.expires_at);
         }
+        Command::Pause { id } => {
+            client.send("POST", &format!("{}/pause", sandbox(&id)), &[])?;
+        }
+        Command::Resume { id, minutes } => {
+            let body = json!({ "timeout_minutes": minutes });
+            let path = format!("{}/resume", sandbox(&id));
+            let found: Sandbox = client.json("POST", &path, &body)?;
+            println!("{}", found.expires_at);
+        }
+        Command::Fork { id, count, minutes } => {
+            let body = json!({ "count": count, "timeout_minutes": minutes });
+            let path = format!("{}/fork", sandbox(&id));
+            for made in client.json::<Vec<Sandbox>>("POST", &path, &body)? {
+                println!("{}", made.id);
+            }
+        }
+        Command::Snapshot(command) => snapshots(&client, command)?,
         Command::Rm { ids } => {
             for id in ids {
-                client.send("DELETE", &format!("/{}", encode(&id)), &[])?;
+                client.send("DELETE", &sandbox(&id), &[])?;
             }
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn snapshots(client: &Client, command: SnapshotCommand) -> Result<()> {
+    match command {
+        SnapshotCommand::Save { id, name } => {
+            let path = format!("{}/snapshot", sandbox(&id));
+            let made: Snapshot = client.json("POST", &path, &json!({ "name": name }))?;
+            println!("{}", made.id);
+        }
+        SnapshotCommand::Ls => {
+            let all: Vec<Snapshot> = client.json("GET", "/snapshots", &Value::Null)?;
+            println!(
+                "{:<32}  {:<16}  {:>4}  {:>6}  SAVED",
+                "ID", "NAME", "CPUS", "MB"
+            );
+            for found in all {
+                println!(
+                    "{:<32}  {:<16}  {:>4}  {:>6}  {}",
+                    found.id, found.name, found.cpus, found.memory_mb, found.created_at
+                );
+            }
+        }
+        SnapshotCommand::Rm { ids } => {
+            for id in ids {
+                client.send("DELETE", &format!("/snapshots/{}", encode(&id)), &[])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The API path of a sandbox.
+fn sandbox(id: &str) -> String {
+    format!("/sandboxes/{}", encode(id))
 }
 
 fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
@@ -246,7 +345,7 @@ fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
         "cwd": exec.cwd,
         "timeout_seconds": exec.timeout,
     });
-    let path = format!("/{}/exec", encode(&exec.id));
+    let path = format!("{}/exec", sandbox(&exec.id));
     let result: CommandResult = client.json("POST", &path, &body)?;
     print!("{}", result.stdout);
     eprint!("{}", result.stderr);
@@ -306,7 +405,7 @@ fn read_limited(from: impl Read) -> io::Result<Vec<u8>> {
 fn remote(text: &str) -> Option<String> {
     let (id, path) = text.split_once(":/")?;
     let is_id = id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
-    is_id.then(|| format!("/{id}/files?path={}", encode(&format!("/{path}"))))
+    is_id.then(|| format!("{}/files?path={}", sandbox(id), encode(&format!("/{path}"))))
 }
 
 /// Percent-encodes everything that isn't always safe in a URL.
@@ -333,7 +432,7 @@ mod tests {
     #[test]
     fn sandbox_paths_are_recognized_and_encoded() {
         let id = "0123456789abcdef0123456789abcdef";
-        let path = format!("/{id}/files?path=%2Fwork%2Fa%20b%26c");
+        let path = format!("/sandboxes/{id}/files?path=%2Fwork%2Fa%20b%26c");
         assert_eq!(remote(&format!("{id}:/work/a b&c")), Some(path));
         for local in ["/work/file", "file", "./a:/b", ":/a", "C:/file"] {
             assert_eq!(remote(local), None, "{local}");

@@ -111,6 +111,67 @@ if [ "$backend" = firecracker ]; then
   check "a sandbox can reach itself" reached "$(reach "$second" "http://$(address "$second"):9124/")"
   check "sandboxes can't reach each other" blocked "$(reach "$first" "http://$(address "$second"):9124/")"
 
+  base=$(create '{"name":"base","memory_mb":256}')
+  # This program only exists in memory, so it shows whether memory really survives.
+  run "$base" "cat >count.py <<'CODE'
+import http.server
+class Count(http.server.BaseHTTPRequestHandler):
+    seen = 0
+    def do_GET(self):
+        Count.seen += 1
+        self.send_response(200); self.end_headers(); self.wfile.write(str(Count.seen).encode())
+http.server.HTTPServer(('127.0.0.1', 9125), Count).serve_forever()
+CODE
+nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
+  count() { run "$1" 'curl -s -m 5 http://127.0.0.1:9125/; echo' | head -1; }
+  clock() { local ahead; ahead=$(($(run "$1" 'date +%s' | head -1) - $(date +%s))); [ "${ahead#-}" -le 2 ] && echo right || echo "$ahead s off"; }
+  vms() { pgrep -xc firecracker || true; }
+  check "a program counts in memory" 1 "$(count "$base")"
+  before=$(vms)
+  started=$(date +%s%N)
+  check "a sandbox can be paused" paused "$(api POST "/sandboxes/$base/pause" | jq -r '.state // .message')"
+  echo "      pausing took $((($(date +%s%N) - started) / 1000000)) ms"
+  check "its VM is gone" $((before - 1)) "$(vms)"
+  check "commands are refused while it's paused" paused "$(run "$base" 'true')"
+  sleep 5 # Long enough to see a clock that stood still.
+  # Takes the old network slot, so the sandbox has to move to another one.
+  other=$(create '{"name":"other","memory_mb":128}')
+  started=$(date +%s%N)
+  check "and resumed" running "$(api POST "/sandboxes/$base/resume" | jq -r '.state // .message')"
+  echo "      resuming took $((($(date +%s%N) - started) / 1000000)) ms"
+  check "its program goes on" 2 "$(count "$base")"
+  check "its clock is right" right "$(clock "$base")"
+  check "it can reach the internet" reached "$(reach "$base" https://example.com)"
+  check "it has a new address" different "$([ "$(address "$base")" = "$(address "$other")" ] && echo same || echo different)"
+  check "it still can't reach the server" blocked "$(reach "$base" "http://$own:22/")"
+  status DELETE "/sandboxes/$other" >/dev/null
+
+  copies=$(api POST "/sandboxes/$base/fork" -d '{"count":2}')
+  jq -r '.[].id' <<<"$copies" >>"$work/created" || { echo "fork failed: $copies" >&2; exit 1; }
+  one=$(jq -r '.[0].id' <<<"$copies")
+  two=$(jq -r '.[1].id' <<<"$copies")
+  check "a fork has the running program" "3 3" "$(count "$one") $(count "$two")"
+  check "the original goes on" 3 "$(count "$base")"
+  run "$one" 'echo one >only-here' >/dev/null
+  check "forks don't share files" "exit 1" "$(run "$two" 'test -e only-here')"
+  check "forks can reach the internet" "reached reached" "$(reach "$one" https://example.com) $(reach "$two" https://example.com)"
+  check "forks can't reach each other" blocked "$(reach "$one" "http://$(address "$two"):9125/")"
+  random() { run "$1" 'head -c 16 /dev/urandom | od -An -tx1' | head -1; }
+  check "forks have their own random numbers" different "$([ "$(random "$one")" = "$(random "$two")" ] && echo same || echo different)"
+  for id in "$one" "$two"; do status DELETE "/sandboxes/$id" >/dev/null; done
+
+  snapshot=$(api POST "/sandboxes/$base/snapshot" -d '{"name":"ready"}' | jq -r '.id // .message')
+  copy=$(create "{\"snapshot\":\"$snapshot\"}")
+  check "a sandbox starts from a snapshot" 4 "$(count "$copy")"
+  check "deleting the snapshot works" 204 "$(status DELETE "/snapshots/$snapshot")"
+  check "and doesn't break the sandbox" 5 "$(count "$copy")"
+  check "a sandbox from a snapshot can be paused too" paused "$(api POST "/sandboxes/$copy/pause" | jq -r '.state // .message')"
+  api POST "/sandboxes/$copy/resume" >/dev/null
+  check "and resumed again" 6 "$(count "$copy")"
+  status DELETE "/sandboxes/$copy" >/dev/null
+  # Stays paused while the server restarts below.
+  api POST "/sandboxes/$base/pause" >/dev/null
+
   limits=$(api GET /server)
   real=$(sed -n 's/^BLOODBOX_MEMORY_MB=//p' /etc/bloodbox/bloodbox.env)
   if [ -n "$real" ]; then
@@ -126,13 +187,16 @@ if [ "$backend" = firecracker ]; then
   systemctl restart bloodbox
   for _ in $(seq 50); do curl -fs -o /dev/null "$url/healthz" && break; sleep 0.2; done
   check "a restart stops running sandboxes" failed "$(state "$first")"
+  check "but not paused ones" paused "$(state "$base")"
+  api POST "/sandboxes/$base/resume" >/dev/null
+  check "their programs go on after a restart" 5 "$(count "$base")"
 fi
 
 remove_created
 check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
 if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
-  check "no disk is left" "" "$(ls /var/lib/bloodbox/vms)"
+  check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
 else
   check "no container is left" "" "$(docker ps -aq --filter label=bloodbox)"
 fi

@@ -68,7 +68,7 @@ Never forward port 8080 directly. The API key would cross the internet unencrypt
 ## Settings
 
 Change `/etc/bloodbox/bloodbox.env`, then run
-`sudo systemctl restart bloodbox-network bloodbox`. **A restart stops all running sandboxes.**
+`sudo systemctl restart bloodbox-network bloodbox`. **A restart stops all running sandboxes.** Paused ones stay.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -79,6 +79,7 @@ Change `/etc/bloodbox/bloodbox.env`, then run
 | `BLOODBOX_CPU_OVERSELL` | 4 | How many times each CPU is sold |
 | `BLOODBOX_MEMORY_OVERSELL` | 1.5 | How many times the memory is sold. 1 turns overselling off. |
 | `BLOODBOX_MIN_FREE_MEMORY_MB` | 512 | New sandboxes are refused below this much free memory |
+| `BLOODBOX_MAX_SAVED` | 10 | Paused sandboxes and snapshots together |
 | `BLOODBOX_PUBLIC_URL` | none | The address of the website for other machines |
 | `BLOODBOX_PORT` | 8080 | The port on `127.0.0.1` |
 | `BLOODBOX_BACKEND` | `fake` | `firecracker`, `docker` or `fake`. The installer sets `firecracker`. |
@@ -95,7 +96,10 @@ they were promised. With 16 GB and a ratio of 1.5, bloodbox promises up to 24 GB
 - **Memory** is not. If sandboxes really use more than the server has, Linux stops one of them. It
   becomes `failed` and its files are lost. The server itself is protected.
 - **Disk** isn't limited by a setting. Each sandbox can grow to 4 GB, so keep
-  `4 GB x BLOODBOX_MAX_SANDBOXES` free.
+  `4 GB x BLOODBOX_MAX_SANDBOXES` free. Each paused sandbox or snapshot takes up to its memory plus its
+  disk. Saving is refused if it would leave less than 1 GB free.
+
+Pausing idle sandboxes frees all of their CPU and memory, so it's the safest way to fit more on a server.
 
 Start with the defaults, watch `free -m` while your real work runs, and raise the ratio slowly.
 
@@ -104,7 +108,7 @@ Start with the defaults, watch `free -m` while your real work runs, and raise th
 | Task | Command |
 |---|---|
 | See what's happening | `journalctl -u bloodbox -f` |
-| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh` |
+| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh`. [Rebuild your own images](EXTENDING.md#add-an-image) too, because they contain the agent. If Firecracker's version changed, resume paused sandboxes first: old saves may not load. |
 | Change the API key | Edit `/etc/bloodbox/bloodbox.env`, then restart |
 | Back up | Copy `/etc/bloodbox/bloodbox.env`. Sandboxes are temporary and aren't backed up. |
 
