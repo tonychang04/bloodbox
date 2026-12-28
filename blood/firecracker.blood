@@ -399,8 +399,11 @@ fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str
     std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail io_failed("VM folder", e) }
     Proxies.open(spec, "$folder/agent.sock_$PROXY_VSOCK_PORT")?
     let source = if spec.snapshot.is_empty() { "$data/images/${spec.image}.ext4" } else { "$data/saved/${spec.snapshot}/$DISK" }
-    check_disk_space(data, disk_mb(source)?)?
-    copy_disk(source, "$folder/$DISK")?
+    if spec.last_use { rename(source, "$folder/$DISK")? }
+    else {
+        check_disk_space(data, disk_mb(source)?)?
+        copy_disk(source, "$folder/$DISK")?
+    }
     if spec.snapshot.is_empty() {
         std.sys.write_text("$folder/config.json", vm_config("$data/vmlinux", spec, slot)) catch { e => fail io_failed("VM config", e) }
         launch(vms, folder, spec.id, ["--config-file", "config.json"])?

@@ -36,6 +36,8 @@ pub struct VmSpec {
     pub internet: bool,
     /// Start from this snapshot instead of the image.
     pub snapshot: Option<String>,
+    /// Nobody needs the snapshot after this start, so a backend can take its files instead of copying them.
+    pub last_use: bool,
     /// What the proxy lets through. Only used by backends where `can_filter` is true.
     pub rules: Rules,
 }

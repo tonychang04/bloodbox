@@ -15,6 +15,8 @@ pub struct VmSpec {
     pub internet: bool = true,
     /// Start from this snapshot instead of the image. Empty means the image.
     pub snapshot: str = "",
+    /// Nobody needs the snapshot after this start, so a backend can take its files instead of copying them.
+    pub last_use: bool = false,
     /// What the proxy lets through.
     pub allow_hosts: Vec<str> = [],
     pub secrets: Vec<Secret> = [],

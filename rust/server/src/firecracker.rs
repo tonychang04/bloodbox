@@ -163,8 +163,13 @@ impl Firecracker {
             .map_err(|error| failed("VM folder", &error))?;
         if let Some(snapshot) = &spec.snapshot {
             let saved = self.saved.join(snapshot);
-            self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
-            copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
+            if spec.last_use {
+                fs::rename(saved.join(DISK), folder.join(DISK))
+                    .map_err(|error| failed("disk", &error))?;
+            } else {
+                self.check_disk_space(disk_mb(&saved.join(DISK))?)?;
+                copy_disk(&saved.join(DISK), &folder.join(DISK)).await?;
+            }
             link_memory(&saved, &folder)?;
             self.restore(spec, slot).await?;
             return self.run_restored(spec, slot).await;
@@ -931,6 +936,7 @@ mod tests {
             memory_mb: 512,
             internet,
             snapshot: None,
+            last_use: false,
             rules: Rules::default(),
         }
     }

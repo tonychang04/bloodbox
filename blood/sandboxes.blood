@@ -531,8 +531,10 @@ fn fork_into(id: str, copies: Vec<Sandbox>, secrets: Vec<Secret>, saved: str) ne
     try {
         no_room(Records.insert(copies, secrets, Settings.limits())?, Settings.limits())?
         save_copy(id, saved)?
-        for copy in copies {
-            Vm.start(spec_of(copy, secrets, saved)) catch { VmError { reason } => fail start_failed(copy.id, reason) }
+        for i in 0..copies.len() {
+            let copy = copies[i].clone()
+            let spec = VmSpec { last_use: i + 1 == copies.len(), ..spec_of(copy, secrets, saved) }
+            Vm.start(spec) catch { VmError { reason } => fail start_failed(copy.id, reason) }
         }
         for copy in copies { finish_start(copy.id)? }
     } catch {

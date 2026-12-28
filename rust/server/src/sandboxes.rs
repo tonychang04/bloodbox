@@ -654,8 +654,11 @@ impl<O: Orchestrator> Sandboxes<O> {
 
     /// Nobody can use a copy before all of them run, so nothing is lost if they have to be removed again.
     async fn start_copies(&self, copies: &[Sandbox], saved: &str) -> Result<Vec<Sandbox>, Error> {
-        for copy in copies {
-            let spec = vm_spec(copy, Some(saved.to_owned()));
+        for (left, copy) in (0..copies.len()).rev().zip(copies) {
+            let spec = VmSpec {
+                last_use: left == 0,
+                ..vm_spec(copy, Some(saved.to_owned()))
+            };
             let started = self.0.orchestrator.start(&spec).await;
             started.map_err(|VmError(reason)| Error::StartFailed {
                 id: copy.id.clone(),
@@ -1007,6 +1010,7 @@ fn vm_spec(sandbox: &Sandbox, snapshot: Option<String>) -> VmSpec {
         memory_mb: sandbox.memory_mb,
         internet: sandbox.internet,
         snapshot,
+        last_use: false,
         rules: rules(sandbox),
     }
 }
