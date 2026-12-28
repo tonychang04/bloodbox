@@ -15,33 +15,40 @@ fn put_frame(mut out: std.bytes.Bytes, content: [u8]) {
     out.push_bytes(content)
 }
 
-/// Adds to `rx` until it has at least `size` bytes.
-fn fill(mut socket: http.Socket, mut rx: std.bytes.Bytes, size: u64, deadline: u64)
+/// Adds to `rx` until it has at least `size` bytes. Nobody closes a connection that a save has cut, so it asks
+/// `is_cut` every second. What arrived before that is still read.
+fn fill(mut socket: http.Socket, mut rx: std.bytes.Bytes, size: u64, deadline: u64, is_cut: () -> bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VmError }
 {
     while rx.len() < size {
-        let count = socket.read(mut rx, std.num.min(size - rx.len(), 65536), deadline) catch {
-            _ => fail VmError { reason: "the sandbox did not answer in time" },
+        let until = std.num.min(deadline, std.sys.Clock.now() + 1000 * NS_PER_MS)
+        let count = socket.read(mut rx, std.num.min(size - rx.len(), 65536), until) catch {
+            _ => {
+                let now = std.sys.Clock.now()
+                if now >= deadline || now < until { fail VmError { reason: "the sandbox did not answer in time" } }
+                if is_cut() { fail VmError { reason: "the sandbox did not answer: a save cut the connection" } }
+                continue
+            },
         }
         if count == 0 { fail VmError { reason: "the sandbox did not answer: the connection was closed" } }
     }
 }
 
 /// Sandboxes are not trusted, so this never makes room for more than what has really arrived.
-fn take_frame(mut socket: http.Socket, most: u64, deadline: u64) -> Vec<u8>
+fn take_frame(mut socket: http.Socket, most: u64, deadline: u64, is_cut: () -> bool) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VmError }
 {
     let head = std.bytes.Bytes.new()
-    fill(mut socket, mut head, 4, deadline)?
+    fill(mut socket, mut head, 4, deadline, is_cut)?
     let length = u32_be(head.view_of(), 0)
     if length > most { fail VmError { reason: "the sandbox did not answer: message is too large" } }
     let content = std.bytes.Bytes.new()
-    fill(mut socket, mut content, length, deadline)?
+    fill(mut socket, mut content, length, deadline, is_cut)?
     std.bytes.Bytes.into_vec(move content)
 }
 
 /// Sends one request and reads its answer. The socket can carry something else afterwards.
-fn exchange(mut socket: http.Socket, request: str, body: [u8], wait_ms: u64) -> AgentAnswer
+fn exchange(mut socket: http.Socket, request: str, body: [u8], wait_ms: u64, is_cut: () -> bool) -> AgentAnswer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VmError }
 {
     let deadline = std.sys.Clock.now() + wait_ms * NS_PER_MS
@@ -49,20 +56,20 @@ fn exchange(mut socket: http.Socket, request: str, body: [u8], wait_ms: u64) -> 
     put_frame(mut tx, std.bytes.of_str(request))
     put_frame(mut tx, body)
     socket.write_all(tx, deadline) catch { _ => fail VmError { reason: "the sandbox did not answer: it stopped listening" } }
-    let json = take_frame(mut socket, MAX_REPLY_JSON, deadline)?
-    let content = take_frame(mut socket, MAX_FILE_BYTES, deadline)?
+    let json = take_frame(mut socket, MAX_REPLY_JSON, deadline, is_cut)?
+    let content = take_frame(mut socket, MAX_FILE_BYTES, deadline, is_cut)?
     let text = std.bytes.to_str(json) catch { _ => fail VmError { reason: "the sandbox sent an unexpected answer" } }
     let reply = std.json.decode<AgentReply>(text) catch { _ => fail VmError { reason: "the sandbox sent an unexpected answer" } }
     AgentAnswer { reply, body: content }
 }
 
 /// Asks once over a connection that was just opened.
-fn ask_over(move fd: std.os.Fd, request: str, body: [u8], wait_ms: u64) -> AgentAnswer
+fn ask_over(move fd: std.os.Fd, request: str, body: [u8], wait_ms: u64, is_cut: () -> bool) -> AgentAnswer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VmError }
 {
     let socket = http.Socket.from_fd(move fd) catch { _ => fail VmError { reason: "agent: no connection" } }
     defer http.Socket.close(move socket)
-    exchange(mut socket, request, body, wait_ms)?
+    exchange(mut socket, request, body, wait_ms, is_cut)?
 }
 
 fn connect_unix(path: str) -> std.os.Fd needs { std.os.Libc } fails { VmError } {

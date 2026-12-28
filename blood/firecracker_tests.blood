@@ -8,11 +8,28 @@ test "nothing waits for a frozen VM that has ended" {
         let is_waiting = is_frozen(vms, "abc")
         // Without this check, the next step would never end.
         assert !is_waiting
-        let is_refused = match move (try connect_agent(vms, "/tmp/bbx-no-such-folder", "abc")) {
+        let cuts: u64 = 0
+        let is_refused = match move (try connect_agent(vms, "/tmp/bbx-no-such-folder", "abc", mut cuts)) {
             .Ok(fd) => { std.sys.Net.close_quiet(move fd); false },
             .Err(_) => true,
         }
         std.sync.Shared.release_mutex(move vms)
         assert is_refused
+    }
+}
+
+test "a request ends when a save cut its connection" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The other side stays open, but never says anything.
+        let (here, there) = pair("cut")?
+        let start = std.sys.Clock.now()
+        let problem = match try ask_over(std.os.from_raw(here), "{}", [], 30_000, { => true }) {
+            .Ok(_) => "",
+            .Err(VmError { reason }) => reason,
+        }
+        let took = std.sys.Clock.now() - start
+        close_all([there])
+        assert problem.contains("a save cut the connection")
+        assert took < 5_000_000_000
     }
 }

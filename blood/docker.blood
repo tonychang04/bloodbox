@@ -68,9 +68,10 @@ pub layer Vm.Docker(agent_path: str, sockets: str, label: str): Vm
     fn images() -> Vec<str> fails { VmError } { docker(["images", "bloodbox", "--format", "{{.Tag}}"])?.lines() }
 
     fn ask(id: str, request: AgentRequest, body: [u8], wait_ms: u64) -> AgentAnswer fails { VmError } {
-        ask_over(connect_unix("$sockets/$id/agent.sock")?, std.json.encode(request), body, wait_ms)?
+        ask_over(connect_unix("$sockets/$id/agent.sock")?, std.json.encode(request), body, wait_ms, { => false })?
     }
     fn connect(id: str) -> std.os.Fd fails { VmError } { connect_unix("$sockets/$id/agent.sock")? }
+    fn cuts(id: str) -> u64 { let _ = id; 0 }
     fn can_filter() -> bool { false }
     fn can_save() -> bool { false }
     fn pause(id: str) fails { VmError } { let _ = id; fail cannot_save() }
