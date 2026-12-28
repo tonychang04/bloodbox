@@ -61,7 +61,7 @@ fn top_columns() -> Vec<tui.kit.TableCol> {
         tui.kit.TableCol { title: "STATE", width: .Fixed(10) },
         tui.kit.TableCol { title: "CPUS", width: .Fixed(5), align: .End },
         tui.kit.TableCol { title: "MEMORY", width: .Fixed(9), align: .End },
-        tui.kit.TableCol { title: "DELETED AT", width: .Fixed(12), align: .End },
+        tui.kit.TableCol { title: "TIME UP AT", width: .Fixed(12), align: .End },
     ]
 }
 
