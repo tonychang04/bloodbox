@@ -1,7 +1,9 @@
-# bloodbox
+<p align="center"><a href="https://bloodbox.vercel.app"><img src="docs/banner.jpg" alt="bloodbox: run code you don't trust on a server you own" width="100%"></a></p>
 
-Self-hosted sandboxes for AI agents. On a Linux server with KVM, each one is a Firecracker microVM
-with its own kernel.
+<p align="center"><b>Fast. Open source. Bring your own compute.</b><br>
+Sandboxes for AI agents. Each one is a real Linux microVM on your own server.</p>
+
+<p align="center"><a href="#try-it">Try it</a> · <a href="docs/DEPLOY.md">Install it</a> · <a href="#how-fast-is-it">Numbers</a> · <a href="sdk">Python, TypeScript and MCP</a> · <a href="docs/EXTENDING.md">API</a></p>
 
 ```console
 $ id=$(bloodbox create --name demo)
@@ -10,23 +12,47 @@ $ bloodbox exec "$id" python3 -c 'print(6 * 7)'
 $ bloodbox rm "$id"
 ```
 
-> **This is an experiment. Don't use it for anything that matters yet.**
+> **This is an experiment. Don't use it for anything that matters yet.** No person has done a
+> [security review](SECURITY.md) so far.
 
-## What it does
+## How fast is it?
 
-- **Sandboxes:** create one in about a second, choose its size and image, and give it a time limit.
-- **Commands and files:** run anything, with a time limit, and read or write files.
-- **A live terminal:** open a shell in your browser or with `bloodbox shell`.
-- **Background programs and links:** start a web server, follow its output, and share it with a secret link.
-- **Pause, save and fork:** freeze a sandbox with its running programs, continue it later, or start
-  copies of it. Needs the Firecracker backend.
-- **A closed network:** microVMs reach the internet, but not your server, each other or your private
-  network. The Docker backend, for machines without KVM, doesn't have this protection.
-- **Limits and secrets:** allow only some websites, and let code use an API without seeing its key.
-- **Overselling:** promise more CPU and memory than the server has, with limits that protect it.
-- **Many ways to use it:** an HTTP API, a control panel in the browser, a command-line tool,
-  [Python and TypeScript SDKs, and an MCP server](sdk) for AI agents.
-- **Your own images and backends:** images are Dockerfiles, and a VM backend is five functions.
+| | Rust version | Blood version |
+|---|---|---|
+| **Run a command** in a running sandbox | **3 ms** | **2 ms** |
+| **Resume** a paused sandbox, with its memory and programs | **77 to 91 ms** | **78 to 96 ms** |
+| Create a sandbox | 1.0 s | 1.0 s |
+| Run a small Python script | 30 to 38 ms | 32 to 37 ms |
+| Write a 1 MB file | 6 to 7 ms | 6 to 7 ms |
+| Pause, with 512 MB of memory | 2.5 to 2.7 s | 2.5 to 2.7 s |
+| Copy a running sandbox | 5.9 to 7.7 s | 6.5 to 8.2 s |
+| API requests per second | 3700 to 4200 | 3900 to 4400 |
+| **Memory of an idle sandbox** that was promised 512 MB | **62 MB** | **68 MB** |
+| Memory of the server itself | 16 to 21 MB | 66 to 101 MB |
+
+These are medians of 30 rounds with real microVMs, on three cloud machines with 4 CPUs and 16 GB. The range shows the
+fastest and the slowest machine. The time is what a client on the same server waits, so add your network. Copying is
+slow because it copies the whole disk.
+
+Measure your own server with [`scripts/bench.py`](scripts/bench.py).
+
+## What's in the box
+
+| | |
+|---|---|
+| **Real microVMs** | Every sandbox has its own Linux kernel, with [Firecracker](https://firecracker-microvm.github.io) |
+| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later |
+| **Copy and save** | Start copies of a running sandbox, or new ones from a snapshot |
+| **Live terminal** | In your browser, or with `bloodbox shell` |
+| **Background programs** | Start a server, follow its output, and share it with a secret link |
+| **A closed network** | Sandboxes reach the internet, but not your server, each other or your private network |
+| **Limits and secrets** | Allow only some websites, and let code use an API without seeing its key |
+| **Overselling** | Promise more CPU and memory than the server has, with limits that protect it |
+| **Your own images** | An image is a Dockerfile |
+| **Many ways to use it** | HTTP API, control panel, command line, [Python, TypeScript and MCP](sdk) |
+
+Pausing, copying and the closed network need the Firecracker backend. There's also a Docker backend for machines without
+KVM, but only for code you trust.
 
 It doesn't have GPUs, user accounts or several servers.
 
@@ -87,7 +113,7 @@ same agent tests, and the same tests with real microVMs.
 - It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
   internet access can have 32 connections open, and all of them together 180.
 
-To try it, you need Git and Clang 16 or newer: `sudo apt install clang git` on Ubuntu 24.04 or Debian 13. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
+To try it, you need curl, Git and Clang 16 or newer: `sudo apt install clang curl git` on Ubuntu 24.04 or Debian 13. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
 line installs [Blood](https://github.com/anomalyco/blood) 0.0.25 in your home folder.
 
 ```sh
@@ -114,7 +140,8 @@ For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) 
 | These guides | `scripts/test-docs.sh rust` or `scripts/test-docs.sh blood`, on a clean Ubuntu machine that you can throw away |
 | Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |
 
-CI runs all of them for every pull request, including real microVMs.
+CI runs all of them for every pull request, including real microVMs. [`scripts/bench.py`](scripts/bench.py) measures the
+speed.
 
 ## License
 

@@ -28,7 +28,7 @@ jobs:
           mkdir ../out
           cp target/release/bloodbox ../out/rust
           cp target/x86_64-unknown-linux-musl/release/bloodbox-agent ../out/rust-agent
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          curl -fsSL --retry 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
           cd ../blood
           export PATH="$HOME/.blood/bin:$PATH"
           blood pkg fetch
