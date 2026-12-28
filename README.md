@@ -95,6 +95,7 @@ To run it, install [Blood 0.0.25](https://github.com/anomalyco/blood#get-started
 | Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
 | Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
 | Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
+| Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |
 
 CI runs all of them for every pull request, including real microVMs.
 
