@@ -12,7 +12,7 @@ const MAX_SESSIONS: u64 = 100
 const MAX_FORM_BYTES: u64 = 1_048_576
 const REPOSITORY: str = "https://github.com/tonychang04/bloodbox"
 /// Pages load nothing but their own stylesheet and can't be framed.
-const POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+const POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 /// Only the terminal page runs scripts. xterm.js sets styles from its script.
 const TERMINAL_POLICY: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 

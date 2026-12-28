@@ -42,7 +42,7 @@ const XTERM: &str = include_str!("assets/xterm.js");
 const XTERM_FIT: &str = include_str!("assets/addon-fit.js");
 const XTERM_STYLE: &str = include_str!("assets/xterm.css");
 /// Pages load nothing but their own stylesheet and can't be framed.
-const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; \
+const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; \
                       base-uri 'none'; frame-ancestors 'none'";
 
 /// Only the terminal page runs scripts. xterm.js sets styles from its script.
