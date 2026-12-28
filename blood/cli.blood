@@ -257,7 +257,7 @@ fn run_client(args: Vec<str>) -> u8
         "exec" => return exec_command(c, rest)?,
         "top" => {
             if !rest.is_empty() { fail CliError { message: "use bloodbox top", code: 2 } }
-            return run_top(c)?
+            return provide { Watching.Memory } { run_top(c)? }
         },
         "shell" => {
             if rest.len() != 1 { fail CliError { message: "use bloodbox shell ID", code: 2 } }

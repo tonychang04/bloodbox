@@ -41,6 +41,8 @@ struct TopState {
     is_bad: bool = false,
     /// The sandbox to delete, while the question is on the screen.
     deleting: Option<Sandbox> = .None,
+    /// How many sandboxes fit on the screen.
+    rows: u64 = 5,
 }
 
 fn ink(hex: u32) -> tui.Color { tui.Color.hex(hex) }
@@ -52,6 +54,8 @@ fn TopState.selected_id(s: TopState) -> str { match s.selected() { .Some(found) 
 
 fn top_columns() -> Vec<tui.kit.TableCol> {
     [
+        // A copy has the same name as its original.
+        tui.kit.TableCol { title: "ID", width: .Fixed(8) },
         tui.kit.TableCol { title: "NAME", width: .Fill },
         tui.kit.TableCol { title: "STATE", width: .Fixed(10) },
         tui.kit.TableCol { title: "CPUS", width: .Fixed(5), align: .End },
@@ -84,15 +88,18 @@ fn draw_table(s: TopState, mut v: tui.View<TopMsg>, rows: u64) {
         let found = s.all[i].clone()
         let is_selected = i == s.table.selected
         tui.kit.table_row(mut v, i, is_selected, 2) { mut v =>
-            tui.kit.table_cell(mut v, name_or_id(found.name, found.id), cols[0], ink(PALE), 0)
-            tui.kit.table_cell(mut v, "● ${found.state}", cols[1], ink(state_color(found.state)), 0)
-            tui.kit.table_cell(mut v, "${found.cpus}", cols[2], ink(PALE), 0)
-            tui.kit.table_cell(mut v, "${found.memory_mb} MB", cols[3], ink(PALE), 0)
-            tui.kit.table_cell(mut v, clock_time(found.expires_at), cols[4], ink(QUIET), 0)
+            tui.kit.table_cell(mut v, short_id(found.id), cols[0], ink(QUIET), 0)
+            tui.kit.table_cell(mut v, found.name, cols[1], ink(PALE), 0)
+            tui.kit.table_cell(mut v, "● ${found.state}", cols[2], ink(state_color(found.state)), 0)
+            tui.kit.table_cell(mut v, "${found.cpus}", cols[3], ink(PALE), 0)
+            tui.kit.table_cell(mut v, "${found.memory_mb} MB", cols[4], ink(PALE), 0)
+            tui.kit.table_cell(mut v, clock_time(found.expires_at), cols[5], ink(QUIET), 0)
         }
     }
     if s.all.is_empty() { v.text("No sandboxes yet. Press n to create one.", .{ foreground: ink(QUIET) }) }
 }
+
+fn short_id(id: str) -> str { if id.len() > 8 { id[..8].clone() } else { id.clone() } }
 
 /// The last lines that fit.
 fn last_lines(text: str, count: u64) -> Vec<str> {
@@ -102,9 +109,12 @@ fn last_lines(text: str, count: u64) -> Vec<str> {
 
 fn top_rows(height: u16) -> u64 { std.num.clamp(height.to_u64() / 2, 5, 40) - 3 }
 
-fn draw_top(s: TopState, mut v: tui.View<TopMsg>) {
+fn draw_top(mut s: TopState, mut v: tui.View<TopMsg>) {
     let height = v.height()
     let rows = top_rows(height)
+    s.rows = rows
+    let count = s.all.len()
+    s.table.clamp(count, rows)
     v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0), gap: 1 }) { mut v =>
         v.row(.{ width: .Fill, background: ink(DEEP), padding: .x(1), justify: .SpaceBetween }) { mut v =>
             v.text("▀▄ bloodbox", .{ foreground: ink(0xffffff), bold: true })
@@ -136,16 +146,25 @@ fn draw_top(s: TopState, mut v: tui.View<TopMsg>) {
         }
     }
     if s.deleting is .Some(found) {
-        tui.kit.confirm_dialog(mut v, "delete", "Delete ${name_or_id(found.name, found.id)}?", "Its files are gone afterwards.", .Confirmed, .Cancelled, .{ ok_label: "Delete (y)", cancel_label: "Keep it (n)" })
+        tui.kit.confirm_dialog(mut v, "delete", "Delete ${short_id(found.id)} ${found.name}?", "Its files are gone afterwards.", .Confirmed, .Cancelled, .{ ok_label: "Delete (y)", cancel_label: "Keep it (n)" })
     }
 }
 
-/// Tells the refreshing task whose output to show. If it's busy, it will hear about the next change.
-fn watch_selected(s: TopState, watch: std.sync.Channel<str>) {
-    let _ = watch.try_send(s.selected_id())
+/// The sandbox whose output is wanted. Only the newest wish counts, so none can get lost behind older ones.
+shareable service Watching {
+    fn watch(id: str)
+    fn watched() -> str
 }
 
-fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>, watch: std.sync.Channel<str>) -> tui.Action {
+fn nothing_watched() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex<str>("") }
+
+layer Watching.Memory: Watching {
+    let wanted: std.sync.Shared<std.sync.Mutex<str>> = nothing_watched()
+    fn watch(id: str) { std.sync.Shared.with_mutex(wanted, { mut w => w = id.clone() }) }
+    fn watched() -> str { std.sync.Shared.with_mutex(wanted, { mut w => w.clone() }) }
+}
+
+fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>) -> tui.Action needs { Watching } {
     match move msg {
         .Loaded { info, all } => {
             // The list can change, so this follows the sandbox and not its row.
@@ -156,7 +175,10 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
             let count = s.all.len()
             for i in 0..count { if s.all[i].id == before { s.table.selected = i } }
             if s.table.selected >= count { s.table.selected = if count == 0 { 0 } else { count - 1 } }
-            if s.selected_id() != before { s.title = ""; s.output = ""; watch_selected(s, watch) }
+            // A paused or deleted sandbox has no running programs, so what was shown isn't true anymore.
+            let is_running = match s.selected() { .Some(found) => found.state == "running", .None => false }
+            if !is_running { s.title = ""; s.output = "" }
+            if s.selected_id() != before { s.title = ""; s.output = ""; Watching.watch(s.selected_id()) }
         },
         .Output { id, title, text } => {
             // The selection may have changed since this was asked for.
@@ -165,48 +187,50 @@ fn update_top(mut s: TopState, move msg: TopMsg, work: std.sync.Channel<TopWork>
         .Notice { text, bad } => { s.notice = text; s.is_bad = bad },
         .Confirmed => {
             let doomed = match s.deleting { .Some(found) => found.id.clone(), .None => return .None }
-            ask_for(mut s, .Delete { id: doomed }, "Deleting...", work)
-            s.deleting = .None
+            if ask_for(mut s, .Delete { id: doomed }, "Deleting...", work) { s.deleting = .None }
         },
         .Cancelled => { s.deleting = .None },
     }
     .Redraw
 }
 
-fn ask_for(mut s: TopState, move wanted: TopWork, notice: str, work: std.sync.Channel<TopWork>) {
-    if work.try_send(move wanted).is_ok() { s.notice = notice.clone(); s.is_bad = false }
-    else { s.notice = "Still busy with the last request"; s.is_bad = true }
+/// Returns false if too much is waiting already.
+fn ask_for(mut s: TopState, move wanted: TopWork, notice: str, work: std.sync.Channel<TopWork>) -> bool {
+    let is_accepted = work.try_send(move wanted).is_ok()
+    s.notice = if is_accepted { notice.clone() } else { "Still busy with the last request" }
+    s.is_bad = !is_accepted
+    is_accepted
 }
 
 fn is_key(ev: terminal.Event, key: u8) -> bool { tui.matches_chord(tui.chord(key.to_u32(), 0), ev) }
 
-fn press_top(mut s: TopState, ev: terminal.Event, rows: u64, work: std.sync.Channel<TopWork>, watch: std.sync.Channel<str>) -> tui.Action {
+fn press_top(mut s: TopState, ev: terminal.Event, work: std.sync.Channel<TopWork>) -> tui.Action needs { Watching } {
     if s.deleting.is_some() {
-        if is_key(ev, 'y') { return update_top(mut s, .Confirmed, work, watch) }
-        if is_key(ev, 'n') || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { return update_top(mut s, .Cancelled, work, watch) }
+        if is_key(ev, 'y') { return update_top(mut s, .Confirmed, work) }
+        if is_key(ev, 'n') || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { return update_top(mut s, .Cancelled, work) }
         return .None
     }
     if is_key(ev, 'q') { return .Quit }
-    if is_key(ev, 'n') { ask_for(mut s, .Create, "Creating...", work); return .Redraw }
-    let before = s.table.selected
-    if s.table.handle_key(ev, s.all.len(), rows) {
-        if s.table.selected != before { s.title = ""; s.output = ""; watch_selected(s, watch) }
+    if is_key(ev, 'n') { let _ = ask_for(mut s, .Create, "Creating...", work); return .Redraw }
+    let (before, count) = (s.table.selected, s.all.len())
+    if s.table.handle_key(ev, count, s.rows) {
+        if s.table.selected != before { s.title = ""; s.output = ""; Watching.watch(s.selected_id()) }
         return .Redraw
     }
     let .Some(found) = s.selected() else { return .None }
     if is_key(ev, 'p') {
-        if found.state == "paused" { ask_for(mut s, .Resume { id: found.id }, "Resuming...", work) }
-        else { ask_for(mut s, .Pause { id: found.id }, "Pausing...", work) }
+        if found.state == "paused" { let _ = ask_for(mut s, .Resume { id: found.id }, "Resuming...", work) }
+        else { let _ = ask_for(mut s, .Pause { id: found.id }, "Pausing...", work) }
         return .Redraw
     }
-    if is_key(ev, 'c') { ask_for(mut s, .Fork { id: found.id }, "Copying...", work); return .Redraw }
+    if is_key(ev, 'c') { let _ = ask_for(mut s, .Fork { id: found.id }, "Copying...", work); return .Redraw }
     if is_key(ev, 'd') { s.deleting = .Some(found); return .Redraw }
     .None
 }
 
 fn do_work(c: Client, wanted: TopWork) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
     match wanted {
-        .Create => { let made = call_json<Sandbox>(c, "POST", "/sandboxes", "{}")?; "Created ${made.id[..8]}" },
+        .Create => { let made = call_json<Sandbox>(c, "POST", "/sandboxes", "{}")?; "Created ${short_id(made.id)}" },
         .Pause { id } => { let _ = call(c, "POST", "/sandboxes/$id/pause", [])?; "Paused" },
         .Resume { id } => { let _ = call(c, "POST", "/sandboxes/$id/resume", std.bytes.of_str("{}"))?; "Resumed" },
         .Fork { id } => { let _ = call(c, "POST", "/sandboxes/$id/fork", std.bytes.of_str("{\"count\":1}"))?; "Copied" },
@@ -214,22 +238,24 @@ fn do_work(c: Client, wanted: TopWork) -> str needs { std.sys.Process, std.sys.F
     }
 }
 
-/// What the newest program of a sandbox printed last.
-fn newest_output(c: Client, id: str) -> TopMsg needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
+/// The newest program of a sandbox, and the end of what it printed.
+struct Followed { sandbox: str = "", program: u32 = 0, title: str = "", text: str = "", offset: u64 = 0 }
+
+/// Reads only what is new.
+fn follow_newest(c: Client, id: str, mut f: Followed) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
     let programs = call_json<Vec<Program>>(c, "GET", "/sandboxes/$id/processes", "")?
-    if programs.is_empty() { return .Output { id: id.clone(), title: "", text: "" } }
+    if programs.is_empty() { f = Followed { sandbox: id.clone() }; return }
     let program = programs[programs.len() - 1].clone()
-    let (text, offset) = ("", 0u64)
+    if f.sandbox != id || f.program != program.id { f = Followed { sandbox: id.clone(), program: program.id } }
+    f.title = "${program.command} (${if program.running { "running" } else { "ended" }})"
     // A program can print faster than this reads.
     for _ in 0..16 {
-        let next = call_json<ProgramOutput>(c, "GET", "/sandboxes/$id/processes/${program.id}?offset=$offset", "")?
+        let next = call_json<ProgramOutput>(c, "GET", "/sandboxes/$id/processes/${program.id}?offset=${f.offset}", "")?
         if next.output.is_empty() { break }
-        text.push(next.output)
-        offset = next.next_offset
+        f.text.push(next.output)
+        f.offset = next.next_offset
+        if f.text.len() > TOP_OUTPUT { f.text = f.text[f.text.floor_char_boundary(f.text.len() - TOP_OUTPUT)..].clone() }
     }
-    if text.len() > TOP_OUTPUT { text = text[text.floor_char_boundary(text.len() - TOP_OUTPUT)..].clone() }
-    let state = if program.running { "running" } else { "ended" }
-    .Output { id: id.clone(), title: "${program.command} ($state)", text }
 }
 
 fn load(c: Client) -> TopMsg needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { CliError } {
@@ -237,22 +263,23 @@ fn load(c: Client) -> TopMsg needs { std.sys.Process, std.sys.Fs, std.sys.Random
 }
 
 /// Loads everything again every second, and at once if another sandbox is selected.
-fn keep_loading(c: Client, watch: std.sync.Channel<str>, inbox: std.sync.Channel<TopMsg>, waker: terminal.Waker)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Random, terminal.TermWakeSys }
+fn keep_loading(c: Client, inbox: std.sync.Channel<TopMsg>, waker: terminal.Waker)
+    needs { Watching, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, terminal.TermWakeSys }
 {
-    let watched = ""
+    let followed = Followed {}
     loop {
         let news = try load(c)
         let loaded = match move news { .Ok(all) => all, .Err(CliError { message, .. }) => TopMsg.Notice { text: message, bad: true } }
         if inbox.send(loaded).is_err() { return }
-        // A sandbox that was just deleted or paused has no programs to show. The list says so already.
-        if !watched.is_empty() {
-            if (try newest_output(c, watched)).ok() is .Some(output) { if inbox.send(output).is_err() { return } }
+        let id = Watching.watched()
+        // A paused sandbox has no programs to show, which is an error here. The list says so already.
+        if !id.is_empty() && (try follow_newest(c, id, mut followed)).is_ok() {
+            if inbox.send(.Output { id: id.clone(), title: followed.title.clone(), text: followed.text.clone() }).is_err() { return }
         }
         let _ = waker.wake()
-        match watch.recv_timeout(TOP_REFRESH_MS * NS_PER_MS) {
-            .Ok(id) => watched = id,
-            .Err(problem) => if problem is .Closed { return },
+        for _ in 0..TOP_REFRESH_MS / 50 {
+            if Watching.watched() != id { break }
+            std.sys.Clock.sleep(std.time.millis(50))
         }
     }
 }
@@ -274,7 +301,7 @@ fn keep_working(c: Client, work: std.sync.Channel<TopWork>, inbox: std.sync.Chan
 
 /// Runs until q is pressed.
 fn run_top(c: Client) -> u8
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    needs { Watching, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
     fails { CliError }
 {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail stop_with("this needs a terminal. Use `bloodbox ls` in scripts") }
@@ -288,26 +315,23 @@ fn run_top(c: Client) -> u8
     defer std.sync.Channel.release(move inbox)
     let work: std.sync.Channel<TopWork> = std.sync.Channel.new(4)
     defer std.sync.Channel.release(move work)
-    let watch: std.sync.Channel<str> = std.sync.Channel.new(8)
-    defer std.sync.Channel.release(move watch)
     let state = TopState { url: c.url.clone() }
-    let _ = update_top(mut state, move first, work, watch)
+    let _ = update_top(mut state, move first, work)
     let waker = wake.waker()
     let status: i32 = 0
     scope {
-        let loading = fork { keep_loading(c, watch, inbox, waker) }
+        let loading = fork { keep_loading(c, inbox, waker) }
         let working = fork { keep_working(c, work, inbox, waker) }
         status = tui.run(
             mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw_top(s, mut v) },
-            { mut s, move msg => update_top(mut s, msg, work, watch) },
-            { mut s, ev, _ => press_top(mut s, ev, 20, work, watch) },
+            { mut s, mut v => draw_top(mut s, mut v) },
+            { mut s, move msg => update_top(mut s, msg, work) },
+            { mut s, ev, _ => press_top(mut s, ev, work) },
         )
-        std.sync.Channel.close(inbox)
-        std.sync.Channel.close(work)
-        std.sync.Channel.close(watch)
+        // Don't wait for requests. The server finishes what it was asked to do, even if nobody waits for it.
+        std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         std.tasks.Task.join_ok(move loading)
         std.tasks.Task.join_ok(move working)
     }
-    if status == 0 { 0 } else { fail stop_with("the terminal stopped working") }
+    0
 }
