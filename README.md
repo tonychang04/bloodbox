@@ -32,7 +32,8 @@ It doesn't have GPUs, user accounts or several servers.
 
 ## Try it
 
-You need [rustup](https://rustup.rs). This starts the whole server with a fake backend, which
+You need [rustup](https://rustup.rs), Git and a C compiler. On Ubuntu or Debian,
+`sudo apt install build-essential git` installs the last two. This starts the whole server with a fake backend, which
 doesn't start VMs and only repeats your commands back:
 
 ```sh
@@ -86,7 +87,7 @@ same agent tests, and the same tests with real microVMs.
 - It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
   internet access can have 32 connections open, and all of them together 180.
 
-To try it, you need Clang 16 or newer. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
+To try it, you need Git and Clang 16 or newer: `sudo apt install clang git` on Ubuntu 24.04 or Debian 13. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
 line installs [Blood](https://github.com/anomalyco/blood) 0.0.25 in your home folder.
 
 ```sh
