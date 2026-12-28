@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 
 use crate::orchestrator::{Orchestrator, VmError};
 use crate::sandboxes::{Error, Inner, Sandboxes, timestamp};
-use crate::store::{Sandbox, State};
+use crate::store::{CRASHED_WHILE_PAUSING, STOPPED_WHILE_PAUSING, Sandbox, State};
 
 /// How long a sandbox goes on if it could not be paused when its time was up.
 const PAUSE_AGAIN_MINUTES: u32 = 5;
@@ -34,12 +34,17 @@ impl<O: Orchestrator> Sandboxes<O> {
             };
             // Read it now that nothing else can start or stop it. An older answer could be from before
             // the sandbox finished starting.
-            let state = store.get(id.clone()).await?.map(|found| found.state);
+            let found = store.get(id.clone()).await?;
             // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
             // delete what was saved.
-            let is_left_over = matches!(state, None | Some(State::Starting | State::Failed));
-            // Only if it still runs: stopping one that just ended while it was being paused would delete its save.
-            if is_left_over && orchestrator.list().await?.contains(id) {
+            let is_left_over = found.is_none_or(|found| match found.state {
+                State::Starting => true,
+                State::Failed => {
+                    ![STOPPED_WHILE_PAUSING, CRASHED_WHILE_PAUSING].contains(&found.reason.as_str())
+                }
+                _ => false,
+            });
+            if is_left_over {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
@@ -131,7 +136,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                 return Ok(());
             }
             State::Starting => "the server stopped while this was starting",
-            State::Pausing => "the server stopped while this was being paused",
+            State::Pausing => CRASHED_WHILE_PAUSING,
             State::Paused => "what was saved is missing",
             _ => "the sandbox stopped unexpectedly",
         };

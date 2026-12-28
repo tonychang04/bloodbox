@@ -520,6 +520,7 @@ async fn only_a_sandbox_that_may_be_saved_outlives_its_time() {
     for (id, reason) in [
         ("crashed", "the VM stopped"),
         ("saved", "the sandbox stopped while it was being paused"),
+        ("crash", "the server stopped while this was being paused"),
     ] {
         let over = Sandbox {
             id: id.into(),
@@ -531,7 +532,11 @@ async fn only_a_sandbox_that_may_be_saved_outlives_its_time() {
         let failed = server.store.finish_start(id.into(), Err(reason.into()));
         failed.await.unwrap();
     }
+    let fake = &server.backend.fake;
+    fake.snapshot(&made.id, "saved").await.unwrap();
     server.sandboxes.clean_up().await.unwrap();
     assert!(server.store.get("crashed".into()).await.unwrap().is_none());
-    assert_eq!(server.state("saved").await, State::Failed);
+    assert_eq!(server.state("crash").await, State::Failed);
+    // The clean-up found the save, so nothing is lost.
+    assert_eq!(server.state("saved").await, State::Paused);
 }

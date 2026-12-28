@@ -21,8 +21,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
 )";
 
 /// Each step runs once. `user_version` counts the steps a database already has.
-/// The reason of a sandbox that may be completely saved, which the next start of the server finds out.
+/// The reasons of a failed sandbox that may be completely saved, which the next start of the server finds out.
 pub(crate) const STOPPED_WHILE_PAUSING: &str = "the sandbox stopped while it was being paused";
+pub(crate) const CRASHED_WHILE_PAUSING: &str = "the server stopped while this was being paused";
 
 const MIGRATIONS: [&str; 5] = [
     "
@@ -691,14 +692,15 @@ impl Store {
         self.run(move |db| {
             db.execute(
                 "UPDATE sandboxes SET state = ?2, reason = ''
-                 WHERE (state = ?3 AND NOT pause_on_timeout OR state = ?4 AND NOT (pause_on_timeout AND reason = ?5))
+                 WHERE (state = ?3 AND NOT pause_on_timeout OR state = ?4 AND NOT (pause_on_timeout AND reason IN (?5, ?6)))
                  AND expires_at <> '' AND expires_at <= ?1",
                 params![
                     now,
                     State::Stopping,
                     State::Running,
                     State::Failed,
-                    STOPPED_WHILE_PAUSING
+                    STOPPED_WHILE_PAUSING,
+                    CRASHED_WHILE_PAUSING
                 ],
             )?;
             Ok(())
