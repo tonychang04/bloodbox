@@ -148,6 +148,12 @@ test "a lost answer is explained" {
         assert why_lost(id, saves, "the connection was closed")?.code == "backend_failed"
         save_copy(id, "copy")?
         assert why_lost(id, saves, "the connection was closed")?.code == "interrupted"
+        // A save that is still going on also explains it, but not one that was refused.
+        let after = Records.saves(id)
+        Records.begin_save(id)
+        assert why_lost(id, Records.saves(id), "the connection was closed")?.code == "interrupted"
+        Records.end_save(id, false)
+        assert why_lost(id, after, "the connection was closed")?.code == "backend_failed"
         let _ = pause_sandbox(id)?
         assert why_lost(id, saves, "the connection was closed")?.code == "paused"
         delete_sandbox(id)?
