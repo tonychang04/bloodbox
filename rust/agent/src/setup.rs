@@ -10,10 +10,21 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use crate::protocol::{Response, Setup, read_message, write_message};
+use crate::protocol::{Address, Response, Setup, read_message, write_message};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-static APPLYING: Mutex<()> = Mutex::const_new(());
+
+/// What the last request changed. After a restore, this still fits, because the system was saved with it.
+#[derive(Default)]
+struct Applied {
+    now_ms: u64,
+    address: Option<Address>,
+}
+
+static APPLIED: Mutex<Applied> = Mutex::const_new(Applied {
+    now_ms: 0,
+    address: None,
+});
 
 /// Answers one [`Setup`] request.
 ///
@@ -21,9 +32,9 @@ static APPLYING: Mutex<()> = Mutex::const_new(());
 /// Fails if the connection breaks or stays silent, or the request can't be understood.
 pub async fn serve_setup<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<()> {
     let (setup, _): (Setup, _) = timeout(READ_TIMEOUT, read_message(&mut stream)).await??;
-    // The server asks again if an answer takes long. Two at once would undo each other's steps.
-    let _one_at_a_time = APPLYING.lock().await;
-    let response = match apply(&setup).await {
+    // The server asks again if an answer takes long, so copies of one request can arrive late or out of order.
+    let mut applied = APPLIED.lock().await;
+    let response = match apply(&setup, &mut applied).await {
         Ok(()) => Response::Written,
         Err(error) => Response::Error {
             kind: error.kind().into(),
@@ -33,20 +44,27 @@ pub async fn serve_setup<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io
     write_message(&mut stream, &response, &[]).await
 }
 
-async fn apply(setup: &Setup) -> io::Result<()> {
+async fn apply(setup: &Setup, applied: &mut Applied) -> io::Result<()> {
     let too_large = |_| io::Error::from(io::ErrorKind::InvalidInput);
     let now = Timespec {
         tv_sec: i64::try_from(setup.now_ms / 1000).map_err(too_large)?,
         tv_nsec: i64::try_from(setup.now_ms % 1000 * 1_000_000).map_err(too_large)?,
     };
-    clock_settime(ClockId::Realtime, now)?;
-    if let Some(address) = &setup.address {
+    if setup.now_ms > applied.now_ms {
+        clock_settime(ClockId::Realtime, now)?;
+        applied.now_ms = setup.now_ms;
+    }
+    if let Some(address) = &setup.address
+        && applied.address.as_ref() != Some(address)
+    {
+        applied.address = None;
         let guest = format!("{}/{}", address.guest, address.prefix);
         let gateway = address.gateway.to_string();
         // Removing the old address also removes the old route.
         ip(&["address", "flush", "dev", "eth0"]).await?;
         ip(&["address", "add", &guest, "dev", "eth0"]).await?;
         ip(&["route", "replace", "default", "via", &gateway]).await?;
+        applied.address = Some(address.clone());
     }
     Ok(())
 }
