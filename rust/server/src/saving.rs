@@ -36,8 +36,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             Move::WrongState => return Err(self.why_not(&id).await),
             Move::Full(_) => return Err(Error::SaveLimitReached(limits.max_saved)),
         }
-        self.note_save(&id);
+        self.begin_save(&id);
         let paused = orchestrator.pause(&id).await;
+        self.end_save(&id, paused.is_ok());
         if let Err(VmError(reason)) = paused {
             // It may still be running, for example because the disk is full.
             if orchestrator.list().await?.contains(&id) {
@@ -267,8 +268,9 @@ impl<O: Orchestrator> Sandboxes<O> {
     }
 
     async fn save(&self, id: &str, saved: &str) -> Result<(), Error> {
-        self.note_save(id);
+        self.begin_save(id);
         let result = self.0.orchestrator.snapshot(id, saved).await;
+        self.end_save(id, result.is_ok());
         result.map_err(|VmError(reason)| Error::Backend(format!("could not save: {reason}")))
     }
 }

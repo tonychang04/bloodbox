@@ -42,6 +42,8 @@ const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a frozen VM gets to go on before it's ended.
 const UNFREEZE_TIMEOUT: Duration = Duration::from_mins(5);
+/// The same if Firecracker answers, but always refuses.
+const MAX_REFUSED: u32 = 50;
 /// Saving is refused if less than this would be left for running sandboxes.
 const KEEP_FREE_DISK_MB: u64 = 1024;
 const DISK: &str = "disk.ext4";
@@ -90,6 +92,8 @@ struct Vm {
     process: Option<Child>,
     /// The proxy that lets a limited sandbox out.
     proxy: Option<AbortOnDropHandle<()>>,
+    /// It's being saved, so it can't answer.
+    is_frozen: bool,
 }
 
 impl Firecracker {
@@ -168,6 +172,7 @@ impl Firecracker {
                 memory_mb: spec.memory_mb,
                 process: None,
                 proxy: None,
+                is_frozen: false,
             },
         );
         Ok(slot)
@@ -368,16 +373,32 @@ impl Firecracker {
             .await
     }
 
+    fn set_frozen(&self, id: &str, is_frozen: bool) {
+        if let Some(vm) = self.running().get_mut(id) {
+            vm.is_frozen = is_frozen;
+        }
+    }
+
+    fn is_frozen(&self, id: &str) -> bool {
+        self.running().get(id).is_some_and(|vm| vm.is_frozen)
+    }
+
     /// Lets a VM go on after saving. If that's impossible, ends it, so that it doesn't look like it runs.
     async fn unfreeze(&self, id: &str) -> Result<(), VmError> {
         // Firecracker does one thing after another, so it only answers once a slow save is done.
         let deadline = Instant::now() + UNFREEZE_TIMEOUT;
+        let mut refused = 0;
         loop {
+            let asked = Instant::now();
             let result = self.set_running(id, true).await;
             if result.is_ok() {
+                self.set_frozen(id, false);
                 return result;
             }
-            if Instant::now() > deadline || !self.is_alive(id) {
+            if asked.elapsed() < Duration::from_secs(1) {
+                refused += 1;
+            }
+            if refused >= MAX_REFUSED || Instant::now() > deadline || !self.is_alive(id) {
                 self.end_process(id).await?;
                 return result;
             }
@@ -507,6 +528,7 @@ impl Firecracker {
     }
 
     async fn pause_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
+        self.set_frozen(id, true);
         let moved = async {
             self.set_running(id, false).await?;
             self.move_into(id, part).await
@@ -533,6 +555,7 @@ impl Firecracker {
     }
 
     async fn snapshot_into(&self, id: &str, part: &Path) -> Result<(), VmError> {
+        self.set_frozen(id, true);
         let saved = async {
             self.set_running(id, false).await?;
             self.write_memory(id, part).await?;
@@ -720,7 +743,17 @@ impl Orchestrator for Firecracker {
     }
 
     async fn connect(&self, id: &str) -> Result<Box<dyn Stream>, VmError> {
-        Ok(Box::new(self.connect_to(id, VSOCK_PORT).await?))
+        loop {
+            while self.is_frozen(id) {
+                sleep(Duration::from_millis(50)).await;
+            }
+            match self.connect_to(id, VSOCK_PORT).await {
+                Ok(stream) => return Ok(Box::new(stream)),
+                // Nothing was sent yet, so it can be tried again once the VM goes on.
+                Err(error) if !self.is_frozen(id) => return Err(error),
+                Err(_) => {}
+            }
+        }
     }
 }
 
@@ -1059,8 +1092,30 @@ mod tests {
             assert!(result.is_err_and(|error| error.0.contains("took too long")));
             assert!(firecracker.is_alive("abc"), "slow {slow}, pause {pause}");
             assert!(frozen.lock().is_ok_and(|frozen| !*frozen));
+            assert!(!firecracker.is_frozen("abc"));
             assert!(vm.join(DISK).exists());
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_until_a_frozen_vm_goes_on() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        let vm = firecracker.vms.join("abc");
+        fs::create_dir_all(&vm)?;
+        assert!(firecracker.take_slot(&spec(false)).is_ok());
+        let agent = UnixListener::bind(vm.join("agent.sock"))?;
+        firecracker.set_frozen("abc", true);
+        let goes_on = async {
+            sleep(Duration::from_secs(20)).await;
+            firecracker.set_frozen("abc", false);
+            let (mut stream, _) = agent.accept().await?;
+            stream.write_all(b"OK 1\n").await?;
+            io::Result::Ok(stream)
+        };
+        let (connected, stream) = tokio::join!(firecracker.connect("abc"), goes_on);
+        assert!(connected.is_ok() && stream.is_ok());
         Ok(())
     }
 
