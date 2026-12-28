@@ -21,16 +21,16 @@ $ bloodbox rm "$id"
 |---|---|---|
 | **Run a command** in a running sandbox | **2 to 3 ms** | **2 ms** |
 | **Resume** a paused sandbox, with its memory and programs | **0.08 to 0.18 s** | **0.08 to 0.19 s** |
-| Create a sandbox | 1.0 to 1.1 s | 1.0 to 1.2 s |
+| Create a sandbox | 1.0 to 1.2 s | 1.0 to 1.2 s |
 | Run a small Python script | 31 to 41 ms | 32 to 43 ms |
 | Write a 1 MB file | 6 to 8 ms | 6 to 8 ms |
-| Pause, with 512 MB of memory | 1.4 to 2.7 s | 1.4 to 2.9 s |
-| Copy a running sandbox | 4.9 to 8.3 s | 4.9 to 9.2 s |
+| Pause, with 512 MB of memory | 1.4 to 2.8 s | 1.4 to 2.9 s |
+| Copy a running sandbox | 4.9 to 8.6 s | 4.9 to 9.3 s |
 | API requests per second | 2400 to 4100 | 2600 to 4400 |
 | **Memory of an idle sandbox** that was promised 512 MB | **61 to 63 MB** | **68 to 69 MB** |
 | Memory of the server itself | 15 to 20 MB | 85 to 100 MB |
 
-Each number is the median of 30 rounds with real microVMs, and the range goes from the fastest to the slowest of seven
+Each number is the median of 30 rounds with real microVMs, and the range goes from the fastest to the slowest of eleven
 cloud machines with 4 CPUs and 16 GB. The time is what a client on the same server waits, so add your network. Copying
 is slow because it copies the whole disk.
 
