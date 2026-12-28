@@ -36,7 +36,6 @@ use crate::outbound::{self, Rules};
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const COPY_TIMEOUT: Duration = Duration::from_mins(1);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(20);
-const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Saving writes all of the sandbox's memory to the disk.
 const SAVE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -330,7 +329,7 @@ impl Firecracker {
             write_message(&mut stream, &setup, &[]).await?;
             read_message(&mut stream).await
         };
-        let (answer, _) = timeout(SETUP_TIMEOUT, asking).await??;
+        let (answer, _) = timeout(REQUEST_TIMEOUT, asking).await??;
         Ok(answer)
     }
 

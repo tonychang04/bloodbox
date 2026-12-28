@@ -377,7 +377,7 @@ fn set_up(folder: str, spec: VmSpec, slot: u32) -> AgentAnswer needs { std.sys.N
     let network = slot_network(slot)
     let address = if spec.internet { "{\"guest\":\"${network.guest}\",\"prefix\":30,\"gateway\":\"${network.host}\"}" } else { "null" }
     let setup = "{\"now_ms\":${std.sys.Clock.wall().ns / 1_000_000},\"address\":$address}"
-    ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], 5000)?
+    ask_over(connect_vm(folder, SETUP_PORT)?, setup, [], 10_000)?
 }
 
 /// Without this, a program could think that it has the proxy and get no answer.
