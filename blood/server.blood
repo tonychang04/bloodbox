@@ -154,16 +154,19 @@ fn work(queue: std.sync.Channel<Job>)
     }
 }
 
-fn hand_over(move fd: std.os.Fd, proxy: Option<Proxy>, queue: std.sync.Channel<Job>) needs { std.sys.Net } {
+/// Returns false if no worker will ever get the connection.
+fn hand_over(move fd: std.os.Fd, proxy: Option<Proxy>, queue: std.sync.Channel<Job>) -> bool needs { std.sys.Net } {
     let raw = std.os.into_raw(move fd)
     // The queue is only full or closed if something is very wrong. Then the client just loses its connection.
-    if queue.send(Job { fd: raw, proxy: proxy.clone() }).is_err() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    if queue.send(Job { fd: raw, proxy: proxy.clone() }).is_ok() { return true }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    false
 }
 
 fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock } {
     loop {
         match move (try std.sys.Net.accept(listener)) {
-            .Ok(fd) => hand_over(move fd, .None, queue),
+            .Ok(fd) => { let _ = hand_over(move fd, .None, queue) },
             // Usually too many open files. Trying again at once would keep a CPU busy.
             .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
         }
@@ -187,7 +190,9 @@ fn accept_proxies(queue: std.sync.Channel<Job>) needs { Proxies, std.sys.Net, st
                 let raw = Proxies.accept(all[start * 16 + i].id)
                 if raw < 0 { continue }
                 let fd = std.os.from_raw(raw)
-                if Proxies.enter(all[start * 16 + i].id) { hand_over(move fd, .Some(all[start * 16 + i].clone()), queue) }
+                if Proxies.enter(all[start * 16 + i].id) {
+                    if !hand_over(move fd, .Some(all[start * 16 + i].clone()), queue) { Proxies.leave(all[start * 16 + i].id) }
+                }
                 else {
                     let _ = send_all(fd, std.bytes.of_str(plain_answer("503 Service Unavailable", "bloodbox: this sandbox has too many connections open")))
                     std.sys.Net.close_quiet(move fd)
