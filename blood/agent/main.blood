@@ -200,10 +200,16 @@ struct Setup { now_ms: u64, address: Option<NewAddress> = .None }
 
 /// Gives a restored microVM the right time and address. This part runs as root, so it only looks for programs in
 /// folders that the sandbox user can't change.
-fn set_up(setup: Setup) needs { Vsock, std.sys.Process } fails { bloodbox.VmError } {
+fn set_up(setup: Setup, mut applied: Applied) needs { Vsock, std.sys.Process } fails { bloodbox.VmError } {
     let time = WallTime { seconds: (setup.now_ms / 1000).to_i64(), nanoseconds: (setup.now_ms % 1000 * NS_PER_MS).to_i64() }
-    let _ = Vsock.clock_settime(0, time) catch { std.os.Errno { code } => fail bloodbox.VmError { reason: "clock: errno $code" } }
+    if setup.now_ms > applied.now_ms {
+        let _ = Vsock.clock_settime(0, time) catch { std.os.Errno { code } => fail bloodbox.VmError { reason: "clock: errno $code" } }
+        applied.now_ms = setup.now_ms
+    }
     let .Some(address) = setup.address else { return }
+    let wanted = "${address.guest}/${address.prefix} ${address.gateway}"
+    if applied.address == wanted { return }
+    applied.address = ""
     let safe_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     // Removing the old address also removes the old route.
     let steps: Vec<Vec<str>> = [
@@ -216,22 +222,26 @@ fn set_up(setup: Setup) needs { Vsock, std.sys.Process } fails { bloodbox.VmErro
         args.append_cloned(step)
         let _ = bloodbox.run_tool("/usr/bin/env", args, 10)?
     }
+    applied.address = wanted
 }
 
-fn one_at_a_time() -> std.sync.Shared<std.sync.Mutex<u8>> { std.sync.Shared.new_mutex<u8>(0) }
+/// What the last request changed. After a restore, this still fits, because the system was saved with it.
+struct Applied { now_ms: u64 = 0, address: str = "" }
+
+fn nothing_applied() -> std.sync.Shared<std.sync.Mutex<Applied>> { std.sync.Shared.new_mutex<Applied>(Applied {}) }
 
 /// A connection from before a pause can look open for a while. With several workers, it doesn't hold up the
 /// next one.
 fn listen_for_setup() -> u8 needs { Vsock, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let listener = vsock_listen(SETUP_PORT) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodbox-agent: vsock: errno $code"); return 1 } }
-    let applying = one_at_a_time()
+    let applying = nothing_applied()
     defer std.sync.Shared.release_mutex(move applying)
     std.tasks.parallel_for(8) { _ => answer_setups(listener, applying) }
     1
 }
 
 /// Only the server may change the clock and the address, not programs in the sandbox.
-fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<u8>>) needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<Applied>>) needs { Vsock, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let failures: u64 = 0
     loop {
         let from = vsock_address(0, 0)
@@ -253,8 +263,9 @@ fn answer_setups(listener: i32, applying: std.sync.Shared<std.sync.Mutex<u8>>) n
                 let json = bloodbox.raw_exact_or_fail(fd, MAX_REQUEST, deadline)?
                 let _ = bloodbox.raw_exact_or_fail(fd, MAX_FILE, deadline)?
                 let setup = std.json.decode<Setup>(std.text.from_utf8_lossy(json))?
-                // The server asks again if an answer takes long. Two at once would undo each other's steps.
-                std.sync.Shared.with_mutex(applying, { mut _held => set_up(setup)? })
+                // The server asks again if an answer takes long, so copies of one request can arrive late or
+                // out of order.
+                std.sync.Shared.with_mutex(applying, { mut applied => set_up(setup, mut applied)? })
                 answer("written", [])
             } catch {
                 bloodbox.VmError { reason } => bloodbox.AgentAnswer { reply: bloodbox.AgentReply { kind: "error", error_kind: "other", message: reason }, body: [] },
