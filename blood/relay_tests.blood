@@ -90,3 +90,39 @@ test "a client that stops reading can't keep a worker" {
         assert took < 12_000
     }
 }
+
+/// Waits for the end of the request before it answers, like many programs do.
+fn answer_after_the_end(raw: i32) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let _ = count_all(raw)
+    let fd = std.os.from_raw(raw)
+    let _ = send_all(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhi"))
+    let _ = std.os.into_raw(move fd)
+}
+
+test "a client that only stopped sending still gets its answer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (client, a) = pair("half")?
+        let (program, b) = pair("half2")?
+        let visitor = std.os.from_raw(client)
+        let is_half_closed = (try std.sys.Net.shutdown_write(visitor)).is_ok()
+        let _ = std.os.into_raw(move visitor)
+        assert is_half_closed
+        let status = ""
+        let after = std.bytes.Bytes.new()
+        scope {
+            let answering = fork { answer_after_the_end(program) }
+            let inside = std.os.from_raw(a)
+            let request = flow_of("GET / HTTP/1.1\r\n\r\n", [])
+            let ends = Ends { input: b, output: b, is_socket: true }
+            match move wait_for_answer(inside, ends, mut request, mut after, { => false }, { _ => {} }) {
+                .Whole(head) => status = head.word(1).clone(),
+                _ => {},
+            }
+            let _ = std.os.into_raw(move inside)
+            std.tasks.Task.join_ok(move answering)
+        }
+        assert status == "200"
+        assert std.text.from_utf8_lossy(after.view_of()) == "hi"
+        close_all([client, a, program, b])
+    }
+}

@@ -5,6 +5,9 @@
 //! browser keeps them apart.
 
 use std::collections::HashMap;
+use std::future::ready;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,7 +18,7 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use hyper::body::Body as _;
 use hyper::client::conn::http1;
 use hyper::upgrade;
@@ -215,14 +218,27 @@ async fn show<O: Orchestrator>(
         .entry(header::REFERRER_POLICY)
         .or_insert(HeaderValue::from_static("same-origin"));
     let (sandboxes, token) = (previews.sandboxes.clone(), token.to_owned());
-    let removed = async move { removed(&sandboxes, &token).await };
+    let was_removed = Arc::new(AtomicBool::new(false));
+    let removed = {
+        let was_removed = Arc::clone(&was_removed);
+        async move {
+            removed(&sandboxes, &token).await;
+            was_removed.store(true, Ordering::Relaxed);
+        }
+    };
+    // Half a download must not look like a whole one.
+    let end = stream::once(async move {
+        let error = || Err(axum::Error::new(io::Error::other("the link was removed")));
+        was_removed.load(Ordering::Relaxed).then(error)
+    })
+    .filter_map(ready);
     // The connection counts until the whole answer was sent.
     Ok(response.map(|body| {
         let parts = Body::new(body).into_data_stream().map(move |part| {
             let _still_open = &open;
             part
         });
-        Body::from_stream(parts.take_until(removed))
+        Body::from_stream(parts.take_until(removed).chain(end))
     }))
 }
 

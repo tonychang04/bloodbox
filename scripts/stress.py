@@ -208,8 +208,11 @@ def everything_works(when):
 
 
 def delete_all(when):
-    for found in sandboxes():
-        ask("delete", "DELETE", f"/sandboxes/{found['id']}")
+    # Clean-up can be busy with one for a moment, which is refused.
+    deadline = time.monotonic() + 30
+    while (left := sandboxes()) and time.monotonic() < deadline:
+        for found in left:
+            ask("delete", "DELETE", f"/sandboxes/{found['id']}")
     if left := sandboxes():
         problems.append(f"{when}: couldn't be deleted: {left}")
     info = json.loads(call("GET", "/server")[1])
@@ -251,9 +254,9 @@ if second[0] > first[0] * 1.5 + 20 or second[1] > first[1] + 20:
     problems.append(f"the server keeps growing: {first}, then {second}")
 
 for round_number in range(4):
-    before = len(problems)
     threads = storm(SECONDS / 12, 12, 2)
     time.sleep(SECONDS / 24)
+    before = len(problems)
     server.crash()
     for thread in threads:
         thread.join()

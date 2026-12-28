@@ -100,6 +100,9 @@ pub shareable service Records {
     /// Records all of these sandboxes, or none if there isn't room for all.
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError }
     fn find(id: str) -> Option<Sandbox> fails { RecordError }
+    /// Counts how often a sandbox was paused or copied since the server started. Each time cuts its connections.
+    fn note_save(id: str)
+    fn saves(id: str) -> u64
     /// Oldest first.
     fn list() -> Vec<Sandbox> fails { RecordError }
     /// The only operation that returns secret values.
@@ -319,6 +322,11 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     let lock: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = lock_records(path)?
     defer close_records(move lock)
 
+    let counts: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = no_counts()
+
+    fn note_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 0) + 1) }) }
+    fn saves(id: str) -> u64 { std.sync.Shared.with_mutex(counts, { mut all => all.get_cloned(id) ?? 0 }) }
+
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError } {
         try {
             std.sync.Shared.with_mutex(lock, { mut db => insert_all(mut db, all, secrets, limits)? })
@@ -412,6 +420,7 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     }
 
     fn remove(id: str) fails { RecordError } {
+        std.sync.Shared.with_mutex(counts, { mut all => let _ = all.remove(id) })
         try {
             std.sync.Shared.with_mutex(lock, { mut db => remove_with_links(mut db, id)? })
         } catch { e => fail broken(e) }

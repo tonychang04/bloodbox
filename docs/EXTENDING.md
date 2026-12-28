@@ -109,7 +109,8 @@ server is up, works without it.
 | Images, limits and use | `GET /v1/server` | |
 
 Errors look like `{"code": "no_capacity", "message": "..."}`. Codes stay the same, but messages can
-change.
+change. `interrupted` means that the sandbox was copied or saved while your request ran, which cuts its
+connections. A command may still have run, so check before you send it again.
 
 ### Limit internet access
 
