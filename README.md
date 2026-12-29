@@ -95,6 +95,7 @@ The server doesn't run as root. A small script sets up the network once, when th
 - [Use it from Python, TypeScript or an AI agent](sdk)
 - [Extend it](docs/EXTENDING.md) with images, backends and new actions, and the full API
 - [The design](docs/SPEC.md)
+- [How the AI code reviewers did](docs/REVIEWERS.md)
 
 ## Two languages
 
