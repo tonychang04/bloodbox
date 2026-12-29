@@ -1,89 +1,77 @@
 # AI code reviewers: scores
 
 Bloodbox was built with several AI code reviewers on its pull requests. This is how they did.
-Measured on 2026-12-29 from pull requests here, in [InsForge](https://github.com/InsForge/InsForge)
-and in private repos.
+Everything here comes from this repo: pull requests 1 to 23, on 2026-12-29.
 
-**Result:** Devin Review behaves most like a senior infrastructure engineer, with Greptile
-effectively tied. Those two are the ones we would keep for risky changes.
+**Result:** Devin Review was the best, and behaved most like a senior infrastructure engineer.
+Greptile was close behind.
 
 ## Scores
 
-| Rank | Reviewer | Score | Correct | Serious | Confidence |
-|---|---|---|---|---|---|
-| 1 | Devin | 79 | 29 of 30 | 12 (40%) | Medium |
-| 2 | Greptile | 78 | 24 of 28 | 15 (54%) | Medium |
-| 3 | CodeRabbit | 72 | 26 of 28 | 4 (14%) | Medium |
-| 4 | Cubic | 71 | 40 of 48 | 1 (2%) | Medium-high |
-| 5 | Macroscope | 67 | 20 of 28 | 6 (21%) | Low; mostly older reviews |
-| - | Graphite | not scored | - | - | Never used |
+| Rank | Reviewer | Score | Checked | Right | Partly right | Wrong | Serious |
+|---|---|---|---|---|---|---|---|
+| 1 | Devin | 89 | 14 | 14 | 0 | 0 | 8 |
+| 2 | Greptile | 85 | 14 | 12 | 2 | 0 | 8 |
+| 3 | CodeRabbit | 80 | 14 | 14 | 0 | 0 | 3 |
+| 4 | Macroscope | 75 | 14 | 11 | 3 | 0 | 2 |
+| 5 | Cubic | 68 | 14 | 11 | 1 | 2 | 0 |
+| 6 | Cursor Bugbot | 62 | 10 | 8 | 1 | 1 | 1 |
 
-Gaps of a few points are ties. "Correct" leaves out comments that were only partly right. "Serious"
-is a real bug users or operators would hit, a security hole, lost data or lost money.
+"Serious" is a real bug users or operators would hit, a security hole or lost data. The samples are
+small, so gaps of a few points are ties. Graphify also reviewed some pull requests but wasn't scored.
 
-| Criterion (weight) | Devin | Greptile | CodeRabbit | Cubic | Macroscope |
-|---|---|---|---|---|---|
-| Technical correctness (20) | 98 | 93 | 96 | 88 | 80 |
-| Architecture (20) | 79 | 83 | 72 | 68 | 65 |
-| Suggestions (15) | 84 | 54 | 86 | 86 | 82 |
-| Production failures (15) | 80 | 94 | 54 | 42 | 61 |
-| Unique value (10) | 62 | 52 | 49 | 65 | 60 |
-| Knows our preferences (10) | 50 | 75 | 60 | 75 | 40 |
-| Signal to noise (5) | 97 | 96 | 75 | 58 | 75 |
-| Cost (5) | 55 | 65 | 60 | 75 | 60 |
+| Criterion (weight) | Devin | Greptile | CodeRabbit | Macroscope | Cubic | Bugbot |
+|---|---|---|---|---|---|---|
+| Correct (20) | 100 | 93 | 100 | 89 | 82 | 85 |
+| Understands the whole system (20) | 83 | 85 | 81 | 61 | 59 | 88 |
+| Suggested fixes (15) | 86 | 82 | 89 | 96 | 82 | 0 |
+| Serious problems (15) | 97 | 97 | 61 | 54 | 40 | 50 |
+| Found what others missed (10) | 62 | 52 | 49 | 60 | 79 | 63 |
+| Few trivial comments (5) | 100 | 93 | 86 | 100 | 64 | 80 |
+
+The score is the weighted average of these rows.
 
 ## How it was measured
 
-- We took 172 random comments and removed the reviewer names. AI checkers (Claude) then checked each
-  one against the code at the commit it was made on. 10 were from Cursor Bugbot, too few to rank.
-- Suggested fixes were rated in a second pass, with the full comment text.
-- Comments that were partly right count half towards correctness.
-- "Knows our preferences", cost, and Cubic's unique value are our judgment. The other rows are scaled
-  from the checks.
+- We took 80 random comments and removed the reviewer names. AI checkers (Claude) then checked each
+  one against the code at the commit it was made on. Partly right counts half.
+- Suggested fixes were rated in a second pass, with the full comment text. Bugbot's comments don't
+  include any.
+- "Found what others missed" uses pull requests 3 to 5, where we grouped every comment by problem.
 
 ## Strengths and weaknesses
 
-- **Devin:** finds failure-order and lifecycle bugs. Best: a failed resume destroyed the only saved
-  copy of a sandbox ([#5](https://github.com/tonychang04/bloodbox/pull/5)). We saw no sign that it
-  uses past feedback.
-- **Greptile:** the highest share of serious findings. Best: a failed rename also deleted the
-  replacement container ([InsForge #2076](https://github.com/InsForge/InsForge/pull/2076)). It often
-  gives no fix.
-- **CodeRabbit:** accurate, with good fixes, but mostly minor points. Best: clean-up could delete a
-  paused sandbox's only save ([#5](https://github.com/tonychang04/bloodbox/pull/5)). It often skipped
-  or paused reviews.
-- **Cubic:** the widest coverage. Best: a missing file broke every standard install of a new service
-  ([InsForge #1949](https://github.com/InsForge/InsForge/pull/1949)). A third of its sample was
-  trivial.
-- **Macroscope:** fast, with a few excellent finds, but the most wrong claims.
-
-## Cost
-
-List prices on 2026-12-29. The last column is an estimate: the list price of the reviews, divided by
-all comments times the "Serious" share above.
-
-- **Greptile, CodeRabbit and Cubic:** from 162 InsForge pull requests that all three reviewed.
-  Greptile did 262 reviews and left 275 comments. CodeRabbit did 301 reviews, counted at $1 each, and
-  left 473. Cubic left 1,405 on 132,734 changed lines, each counted once at $1 per 1,000.
-- **Macroscope:** 6 reviews here with 14 comments, at its own average of $0.76 per review.
-
-| Reviewer | List price | Per serious finding |
-|---|---|---|
-| [Devin](https://devin.ai/pricing) | $20 to $200 a month, then usage | No per-review price published |
-| [Greptile](https://www.greptile.com/pricing) | $1 per standard review | about $2 |
-| [CodeRabbit](https://www.coderabbit.ai/pricing) | $1 per 25 files; free on public repos | about $4 to $5 |
-| [Cubic](https://www.cubic.dev/pricing) | $40 per seat a month, 40,000 lines each | about $4 to $5, very uncertain |
-| [Macroscope](https://macroscope.com/pricing) | $0.05 per KB | about $2, weak data |
-| [Graphite](https://graphite.com/pricing) | $20 to $40 per seat a month | Unknown |
+- **Devin:** finds failure-order and lifecycle bugs, and left almost twice as many comments as
+  Greptile with the same share of serious ones. Best: a failed resume destroyed the only saved copy
+  of a sandbox ([#5](https://github.com/tonychang04/bloodbox/pull/5)).
+- **Greptile:** few comments, and more than half of those checked were serious.
+- **CodeRabbit:** accurate, with good fixes. Best: clean-up could delete a paused sandbox's only save
+  ([#5](https://github.com/tonychang04/bloodbox/pull/5)). It hit its review limit on 14 of the 23 pull
+  requests.
+- **Macroscope:** good fixes, but it only reviewed pull requests 1 to 4.
+- **Cubic:** found by far the most, but nothing serious in the sample. It reviewed pull requests 1
+  to 5, then reached its limit.
+- **Bugbot:** understands how parts work together, but suggests no fixes.
 
 ## Is more than one worth it?
 
-Two are, a third is not. On pull requests 3 to 5 here, all reviewers together raised 130 separate
-problems, right or wrong. Devin and Greptile covered 43. Cubic would add 71, but only 1 of its 48
-checked comments was serious.
+Two are. On pull requests 3 to 5, all reviewers together raised 130 separate problems, right or wrong.
+Devin and Greptile covered 43. Cubic would add 71, but none of its 14 checked comments was serious.
+
+## List prices
+
+On 2026-12-29. Check for free plans for open source before paying.
+
+| Reviewer | List price |
+|---|---|
+| [Devin](https://devin.ai/pricing) | $20 to $200 a month, then usage |
+| [Greptile](https://www.greptile.com/pricing) | $1 per standard review |
+| [CodeRabbit](https://www.coderabbit.ai/pricing) | $1 per 25 files; free on public repos |
+| [Macroscope](https://macroscope.com/pricing) | $0.05 per KB |
+| [Cubic](https://www.cubic.dev/pricing) | $40 per seat a month, 40,000 lines each |
 
 ## Limits
 
-- The samples are small, and bugs that every reviewer missed are not measured.
-- The reviewers did not all see the same pull requests.
-- These are results on our code, with the settings and plans we had.
+- The reviewers didn't all see the same pull requests, and plans and limits affected how much each
+  one reviewed.
+- Bugs that every reviewer missed are not measured.
