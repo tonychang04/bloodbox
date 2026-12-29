@@ -59,8 +59,13 @@ is a real bug users or operators would hit, a security hole, lost data or lost m
 
 ## Cost
 
-List prices on 2026-12-29. The last column divides them by the serious findings we estimate from the
-sample, so treat it as rough.
+List prices on 2026-12-29. The last column is an estimate: the list price of the reviews, divided by
+all comments times the "Serious" share above.
+
+- **Greptile, CodeRabbit and Cubic:** from 162 InsForge pull requests that all three reviewed.
+  Greptile did 262 reviews and left 275 comments. CodeRabbit did 301 reviews, counted at $1 each, and
+  left 473. Cubic left 1,405 on 132,734 changed lines, each counted once at $1 per 1,000.
+- **Macroscope:** 6 reviews here with 14 comments, at its own average of $0.76 per review.
 
 | Reviewer | List price | Per serious finding |
 |---|---|---|
